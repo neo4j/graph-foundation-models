@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environment
+.venv/
+.env
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Data, checkpoints and experiment outputs
+data/
+checkpoints/
+outputs/
+runs/
+wandb/
+*.pt
+*.ckpt
+*.safetensors
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Local agent settings
+.claude/settings.local.json
