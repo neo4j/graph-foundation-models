@@ -8,14 +8,19 @@ TabICL follows the protocol of TALENT's `tabicl_v2` method (`SklearnFoundationMe
 - TabICL uses 32 estimators, AMP, and `random_state` = seed. TALENT runs seeds 0 to 14.
 
 The linear baselines (logistic regression or ridge) use the same preprocessed data:
-- LR on TabICL embeddings: out-of-fold embeddings for train rows, and train rows as context
-  for val and test rows. The embeddings are standardized.
+- LR on TabICL embeddings. The embeddings are the decoder input of TabICL, standardized.
+  With `--embedding label-free` (default), no task labels are used: feature columns act as
+  pseudo-targets, and all rows are embedded out of fold (see embedding/pseudo_targets.py).
+  With `--embedding task`, the train rows and labels are the context, and the train rows
+  are embedded out of fold.
 - LR on raw features: numerical features get a quantile transform to a normal distribution,
   and categorical features get one-hot encoding. Both are fit on train.
 - The val split selects the regularization by accuracy or RMSE, as in TALENT tuning.
 
+A run that goes out of GPU memory writes an error line and the next dataset starts.
+
 Run from the repository root:
-    uv run python -m evaluations.talent --max-train-rows 1000 --n-seeds 1
+    uv run python -m evaluations.talent --sizes small --n-seeds 1
 """
 
 import argparse
@@ -28,6 +33,7 @@ from functools import partial
 from pathlib import Path
 
 import numpy as np
+import torch
 from sklearn.metrics import (
     accuracy_score,
     log_loss,
@@ -39,13 +45,18 @@ from sklearn.metrics import (
 from sklearn.preprocessing import LabelEncoder, OrdinalEncoder, StandardScaler
 from tabicl import TabICLClassifier, TabICLRegressor
 
-from embedding.use_tabicl import out_of_fold_embeddings, predict_with_embeddings
+from embedding.use_tabicl import (
+    label_free_embeddings,
+    out_of_fold_embeddings,
+    predict_with_embeddings,
+)
 from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
 
 TALENT_URL = "https://huggingface.co/datasets/LAMDA-Tabular/TALENT/resolve/main/dataset-latest.zip"
 TALENT_DIR = Path("data/talent")
 RESULTS_DIR = Path("outputs/talent")
 MODELS = ("tabicl", "lr_tabicl_embeddings", "lr_raw_features")
+SMALL_MAX_TRAIN_ROWS = 10_000
 PARTS = ("train", "val", "test")
 CATEGORICAL_NAN = ["nan", "NaN", "", "None"]
 UNKNOWN_CODE = np.iinfo("int64").max - 3
@@ -149,9 +160,7 @@ def selection_score(task: str, _model, y: np.ndarray, prediction: np.ndarray) ->
     return accuracy_score(y, prediction.argmax(axis=1))
 
 
-def evaluate(
-    name: str, seed: int, n_estimators: int, embedding_estimators: int, n_folds: int
-) -> dict:
+def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
     data = load_talent(name)
     train, val, test = ((data.X[part], data.y[part]) for part in PARTS)
     regression = data.task == "regression"
@@ -159,15 +168,31 @@ def evaluate(
     val_score = partial(selection_score, data.task)
 
     def tabicl() -> np.ndarray:
-        model = tabicl_type(n_estimators=n_estimators, random_state=seed, use_amp=True)
+        model = tabicl_type(n_estimators=args.n_estimators, random_state=seed, use_amp=True)
         return predict(model.fit(*train), test[0])
 
-    def lr_on_tabicl_embeddings() -> np.ndarray:
-        model = tabicl_type(n_estimators=embedding_estimators, random_state=seed, use_amp=True)
+    def task_embeddings() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        model = tabicl_type(n_estimators=args.embedding_estimators, random_state=seed, use_amp=True)
         model.fit(*train)
         _, val_embeddings = predict_with_embeddings(model, val[0])
         _, test_embeddings = predict_with_embeddings(model, test[0])
-        train_embeddings = out_of_fold_embeddings(model, *train, n_folds)
+        return out_of_fold_embeddings(model, *train, args.n_folds), val_embeddings, test_embeddings
+
+    def label_free() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        X = np.concatenate([train[0], val[0], test[0]])
+        embeddings = label_free_embeddings(
+            X,
+            data.categorical,
+            args.pseudo_targets,
+            args.embedding_estimators,
+            args.n_folds,
+            seed,
+        )
+        return np.split(embeddings, np.cumsum([len(train[1]), len(val[1])]))
+
+    def lr_on_tabicl_embeddings() -> np.ndarray:
+        embed = task_embeddings if args.embedding == "task" else label_free
+        train_embeddings, val_embeddings, test_embeddings = embed()
         linear = fit_linear(
             StandardScaler(),
             regression,
@@ -202,57 +227,66 @@ def evaluate(
     return result
 
 
-def select_datasets(names: list[str] | None, max_train_rows: int | None) -> list[str]:
-    selected = names or sorted(path.name for path in TALENT_DIR.iterdir())
-    if max_train_rows is None:
-        return selected
-    return [
-        name
-        for name in selected
-        if len(np.load(TALENT_DIR / name / "y_train.npy", allow_pickle=True)) <= max_train_rows
-    ]
+def select_datasets(names: list[str] | None, sizes: list[str]) -> list[str]:
+    """A dataset is small when it has at most SMALL_MAX_TRAIN_ROWS train rows."""
+    if names:
+        return names
+    selected = []
+    for name in sorted(path.name for path in TALENT_DIR.iterdir()):
+        n_train = len(np.load(TALENT_DIR / name / "y_train.npy", allow_pickle=True))
+        size = "small" if n_train <= SMALL_MAX_TRAIN_ROWS else "large"
+        if size in sizes:
+            selected.append(name)
+    return selected
 
 
-def run(
-    names: list[str], n_seeds: int, n_estimators: int, embedding_estimators: int, n_folds: int
-) -> None:
-    results_path = (
-        RESULTS_DIR / f"tabicl{n_estimators}_embedding{embedding_estimators}_folds{n_folds}.jsonl"
+def results_path(args: argparse.Namespace) -> Path:
+    embedding = (
+        f"embedding{args.embedding_estimators}"
+        if args.embedding == "task"
+        else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     )
-    results_path.parent.mkdir(parents=True, exist_ok=True)
+    return RESULTS_DIR / f"tabicl{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+
+
+def run(names: list[str], args: argparse.Namespace) -> None:
+    path = results_path(args)
+    path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
-    if results_path.exists():
-        for line in results_path.read_text().splitlines():
+    if path.exists():
+        for line in path.read_text().splitlines():
             result = json.loads(line)
-            done.add((result["dataset"], result["seed"]))
+            if "error" not in result:
+                done.add((result["dataset"], result["seed"]))
 
     for name in names:
-        for seed in range(n_seeds):
+        for seed in range(args.n_seeds):
             if (name, seed) in done:
                 continue
-            result = evaluate(name, seed, n_estimators, embedding_estimators, n_folds)
-            with results_path.open("a") as results:
+            try:
+                result = evaluate(name, seed, args)
+                metric = "rmse" if result["task"] == "regression" else "accuracy"
+                scores = "  ".join(f"{model} {result[model][metric]:.4f}" for model in MODELS)
+                print(f"{name} seed {seed} {metric}: {scores}", flush=True)
+            except torch.cuda.OutOfMemoryError:
+                result = {"dataset": name, "seed": seed, "error": "OutOfMemoryError"}
+                print(f"{name} seed {seed}: out of GPU memory", flush=True)
+            torch.cuda.empty_cache()
+            with path.open("a") as results:
                 results.write(json.dumps(result) + "\n")
-            metric = "rmse" if result["task"] == "regression" else "accuracy"
-            scores = "  ".join(f"{model} {result[model][metric]:.4f}" for model in MODELS)
-            print(f"{name} seed {seed} {metric}: {scores}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--sizes", nargs="+", choices=["small", "large"], default=["small"])
     parser.add_argument("--datasets", nargs="+")
-    parser.add_argument("--max-train-rows", type=int)
+    parser.add_argument("--embedding", choices=["label-free", "task"], default="label-free")
     parser.add_argument("--n-seeds", type=int, default=15)
     parser.add_argument("--n-estimators", type=int, default=32)
-    parser.add_argument("--embedding-estimators", type=int, default=4)
+    parser.add_argument("--embedding-estimators", type=int, default=1)
+    parser.add_argument("--pseudo-targets", type=int, default=4)
     parser.add_argument("--n-folds", type=int, default=5)
     args = parser.parse_args()
     if not TALENT_DIR.exists():
         download_talent()
-    run(
-        select_datasets(args.datasets, args.max_train_rows),
-        args.n_seeds,
-        args.n_estimators,
-        args.embedding_estimators,
-        args.n_folds,
-    )
+    run(select_datasets(args.datasets, args.sizes), args)

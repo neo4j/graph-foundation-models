@@ -1,0 +1,32 @@
+[project]
+name = "neo4j-gfm-graphpfn-env"
+version = "0.1.0"
+description = "Environment for GraphPFN. It needs DGL, which has no wheels for the main environment's Python and torch."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy==2.5.4",
+    "torch==2.4.0",
+    "dgl==2.4.0+cu124",
+    "graphpfn==0.1.1",
+    "torch_geometric==2.8.1",
+    "scikit-learn==1.9.1",
+    "pandas==3.0.6",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "torch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[[tool.uv.index]]
+name = "dgl-cu124"
+url = "https://data.dgl.ai/wheels/torch-2.4/cu124/repo.html"
+format = "flat"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "torch-cu124" }
+dgl = { index = "dgl-cu124" }
