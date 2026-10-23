@@ -1,8 +1,9 @@
 """Evaluate a foundation model and two linear baselines on GraphLand datasets.
 
-The foundation model is TabICL, which sees the node features only, or GraphPFN, which sees
-the features and the graph. Three methods are scored on the val and test nodes with the
-GraphLand metrics (average precision for binary, accuracy for multiclass, R² for regression):
+The foundation model is TabICL, which sees the node features only, GraphPFN, which sees the
+features and the graph, or Kumo Relational, which sees the graph as a nodes table and an edges
+table. Three methods are scored on the val and test nodes with the GraphLand metrics (average
+precision for binary, accuracy for multiclass, R² for regression):
 - The foundation model end to end, with the labeled train nodes as context.
 - A linear model on node embeddings of the foundation model.
 - A linear model on the raw node features.
@@ -28,6 +29,7 @@ most 170K nodes), huge (over 1M nodes).
 Run from the repository root:
     uv run python -m evaluations.graphland --model tabicl --names tolokers-2 --splits RL
     uv run --project envs/graphpfn python -m evaluations.graphland --model graphpfn
+    uv run --project envs/kumo python -m evaluations.graphland --model kumo
 """
 
 import argparse
@@ -70,7 +72,7 @@ DATASET_SIZES = {
     "huge": ["pokec-regions", "web-topics", "web-fraud", "web-traffic"],
 }
 NO_TEMPORAL_SPLIT = {"city-reviews", "city-roads-M", "city-roads-L", "web-traffic"}
-DEFAULT_ESTIMATORS = {"tabicl": 32, "graphpfn": 10}
+DEFAULT_ESTIMATORS = {"tabicl": 32, "graphpfn": 10, "kumo": 8}
 
 
 def load_graphland(name: str, split: str) -> GraphData:
@@ -286,6 +288,8 @@ if __name__ == "__main__":
     parser.add_argument("--pseudo-targets", type=int, default=4)
     parser.add_argument("--n-folds", type=int, default=5)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--num-neighbors", type=int, nargs="+", default=[16, 16])
+    parser.add_argument("--context-size", type=int, default=10_000)
     args = parser.parse_args()
     if args.n_estimators is None:
         args.n_estimators = DEFAULT_ESTIMATORS[args.model]
