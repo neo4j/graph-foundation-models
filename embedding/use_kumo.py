@@ -13,17 +13,17 @@ Needs the environment in envs/kumo. The subgraph sampler runs on the CPU.
 """
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 import sdm
 import torch
-from sklearn.model_selection import KFold, StratifiedKFold
 from torch import Tensor
 
 from embedding.graph_data import GraphData, Snapshot
-from embedding.pseudo_targets import select_pseudo_targets
+from embedding.label_free import fold_splits, pseudo_target_values, select_pseudo_targets
+from embedding.relational_data import RelationalTask
 
 D_MODEL = 512
 TARGET = "__target__"
@@ -32,24 +32,41 @@ NODE_ID = "node_id"
 
 @dataclass
 class EntityTask:
-    """The rows of one table of a relational database, identified by an id column."""
+    """Examples that point to rows of one table of a relational database.
+
+    `examples` holds the key of each example's entity row, and its timestamp when the
+    database is temporal. `entity_rows` maps each example to its row in the entity table.
+    """
 
     data: sdm.RelationalData
     table: str
     key: str
+    examples: sdm.TableTensor
+    entity_rows: np.ndarray
+    time_column: str | None = None
+    time_columns: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.sampler = self.data.sampler()
+        self.sampler = self.data.sampler(self.time_columns)
         self.link = {"task_column": self.key, "table": self.table, "table_column": self.key}
 
     @property
-    def entities(self) -> sdm.TableTensor:
-        return self.data.tables[self.table][self.key]
+    def groups(self) -> np.ndarray | None:
+        """Examples of one entity share a fold when examples have timestamps."""
+        return None if self.time_column is None else self.entity_rows
 
     def with_table(self, table: sdm.TableTensor) -> "EntityTask":
         tables = {**self.data.tables, self.table: table}
         data = sdm.RelationalData(tables, self.data.relationships)
-        return EntityTask(data, self.table, self.key)
+        return EntityTask(
+            data,
+            self.table,
+            self.key,
+            self.examples,
+            self.entity_rows,
+            self.time_column,
+            self.time_columns,
+        )
 
     def features(self) -> tuple[np.ndarray, np.ndarray, list[str]]:
         """Raw feature columns of the entity table: values, categorical mask, names."""
@@ -92,32 +109,36 @@ class KumoEmbedder:
         task: EntityTask,
         y: np.ndarray,
         context: np.ndarray,
+        query: np.ndarray,
         n_classes: int | None,
         n_estimators: int,
         seed: int,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Predict the entities outside the context, with the context entities as examples.
+        """Predict the query examples, with the context examples as labeled examples.
 
-        `y` holds a target for every entity; only the context entries are used. Return the
-        predictions (class probabilities or regression values; zeros for the context) and
-        the embeddings of shape (n_entities, n_estimators * D_MODEL).
+        `y` holds a target for every example; only the context entries are used. Return the
+        predictions (class probabilities or regression values; zeros outside the query) and
+        the embeddings of shape (n_examples, n_estimators * D_MODEL), zeros outside the query.
         """
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)
         context_rows = np.flatnonzero(context)
         if len(context_rows) > self.context_size:
             context_rows = np.sort(rng.choice(context_rows, self.context_size, replace=False))
-        query_rows = np.flatnonzero(~context)
+        query_rows = np.flatnonzero(query)
 
-        y_context = torch.from_numpy(y[context_rows]).unsqueeze(-1)
+        y_context = y[context_rows].astype(np.float32 if n_classes is None else np.int64)
+        y_context = torch.from_numpy(y_context).unsqueeze(-1)
         x_context = torch.cat(
             [
-                task.entities[torch.from_numpy(context_rows)],
+                task.examples[torch.from_numpy(context_rows)],
                 sdm.TableTensor.from_tensor(y_context, [TARGET]),
             ],
             dim=-1,
         )
-        x_context, related = task.sampler(x_context, task.link, self.num_neighbors).to(self.device)
+        x_context, related = task.sampler(
+            x_context, task.link, self.num_neighbors, task.time_column
+        ).to(self.device)
         with torch.autocast(self.device.type, torch.float16):
             self.model.fit(
                 x=x_context.drop_columns(TARGET),
@@ -132,7 +153,10 @@ class KumoEmbedder:
         embeddings = np.zeros((len(y), n_estimators * D_MODEL), dtype=np.float32)
         for rows in np.array_split(query_rows, max(1, len(query_rows) // self.batch_size)):
             x_query, related = task.sampler(
-                task.entities[torch.from_numpy(rows)], task.link, self.num_neighbors
+                task.examples[torch.from_numpy(rows)],
+                task.link,
+                self.num_neighbors,
+                task.time_column,
             ).to(self.device)
             self.captured = []
             with torch.autocast(self.device.type, torch.float16):
@@ -158,41 +182,45 @@ class KumoEmbedder:
         n_estimators: int,
         seed: int,
     ) -> np.ndarray:
-        """Embed the given entities without their own target in the context.
+        """Embed the given examples without their own target in the context.
 
-        The other given entities are the context. The result has one row per given entity,
+        The other given examples are the context. The result has one row per given example,
         in their order.
         """
-        folds = (
-            KFold(n_folds, shuffle=True, random_state=0)
-            if n_classes is None
-            else StratifiedKFold(n_folds, shuffle=True, random_state=0)
-        )
+        groups = None if task.groups is None else task.groups[nodes]
         embeddings = np.empty((len(nodes), n_estimators * D_MODEL), dtype=np.float32)
-        for context, query in folds.split(nodes, y[nodes]):
+        for context, query in fold_splits(n_classes is not None, n_folds, y[nodes], groups):
             context_mask = np.zeros(len(y), dtype=bool)
             context_mask[nodes[context]] = True
-            _, fold_embeddings = self.run(task, y, context_mask, n_classes, n_estimators, seed)
+            query_mask = np.zeros(len(y), dtype=bool)
+            query_mask[nodes[query]] = True
+            _, fold_embeddings = self.run(
+                task, y, context_mask, query_mask, n_classes, n_estimators, seed
+            )
             embeddings[query] = fold_embeddings[nodes[query]]
         return embeddings
 
     def label_free_embeddings(
-        self, task: EntityTask, n_targets: int, n_estimators: int, n_folds: int, seed: int
+        self,
+        task: EntityTask,
+        X: np.ndarray,
+        categorical: np.ndarray,
+        names: list[str],
+        n_targets: int,
+        n_estimators: int,
+        n_folds: int,
+        seed: int,
     ) -> np.ndarray:
-        """Embed every entity without a task target, with its own columns as pseudo-targets.
+        """Embed every example without a task target, with entity columns as pseudo-targets.
 
-        Each pseudo-target column is removed from the entity table and predicted from the
-        other columns and the sampled related rows.
+        `X` holds the raw values of the entity rows in the columns `names` of the entity
+        table. Each pseudo-target column is removed from the entity table and predicted from
+        the other columns and the sampled related rows.
         """
-        X, categorical, names = task.features()
-        nodes = np.arange(len(X))
+        nodes = np.arange(len(task.entity_rows))
         embeddings = []
         for target in select_pseudo_targets(X, categorical, n_targets, np.random.default_rng(seed)):
-            y = X[:, target.column]
-            n_classes = None
-            if target.classification:
-                y = np.unique(y, return_inverse=True)[1]
-                n_classes = int(y.max()) + 1
+            y, n_classes = pseudo_target_values(X[task.entity_rows], target)
             table = task.data.tables[task.table].drop_columns(names[target.column])
             embeddings.append(
                 self.out_of_fold_embeddings(
@@ -229,7 +257,7 @@ def graph_task(snapshot: Snapshot, categorical: np.ndarray) -> EntityTask:
             for key in ("src", "dst")
         ],
     )
-    return EntityTask(data, "nodes", NODE_ID)
+    return EntityTask(data, "nodes", NODE_ID, nodes[NODE_ID], np.arange(len(snapshot.x)))
 
 
 class Runner:
@@ -254,6 +282,7 @@ class Runner:
             self.task(snapshot),
             snapshot.y,
             snapshot.context,
+            ~snapshot.context,
             self.data.n_classes,
             n_estimators,
             self.seed,
@@ -279,10 +308,113 @@ class Runner:
         )
 
     def label_free(self, snapshot: Snapshot) -> np.ndarray:
+        task = self.task(snapshot)
         return self.embedder.label_free_embeddings(
-            self.task(snapshot),
+            task,
+            *task.features(),
             self.args.pseudo_targets,
             self.args.embedding_estimators,
             self.args.n_folds,
             self.seed,
         )
+
+
+def relational_task(data: RelationalTask) -> EntityTask:
+    """A RelBench database as Kumo tables, with all examples of all parts as task rows."""
+    tables = {}
+    for name, table in data.tables.items():
+        keys = {table.key: "id", **dict.fromkeys(table.foreign_keys, "id")}
+        stypes = sdm.infer_stypes(table.df.head(10_000), keys, text="drop", unsupported="drop")
+        tables[name] = sdm.TableTensor.from_pandas(table.df, stypes=stypes)
+    relationships = [
+        {
+            "left_table": name,
+            "left_column": column,
+            "right_table": parent,
+            "right_column": data.tables[parent].key,
+        }
+        for name, table in data.tables.items()
+        for column, parent in table.foreign_keys.items()
+    ]
+    time_columns = {name: table.time for name, table in data.tables.items() if table.time}
+    entity = data.tables[data.entity_table]
+    entity_rows = np.concatenate([part.entity for part in data.examples.values()])
+    times = np.concatenate([part.time for part in data.examples.values()])
+    examples = sdm.TableTensor.from_pandas(
+        pd.DataFrame({entity.key: entity.df[entity.key].to_numpy()[entity_rows], "time": times}),
+        stypes={entity.key: "id", "time": "datetime"},
+    )
+    return EntityTask(
+        sdm.RelationalData(tables, relationships),
+        data.entity_table,
+        entity.key,
+        examples,
+        entity_rows,
+        "time",
+        time_columns,
+    )
+
+
+class RelBenchRunner:
+    """Kumo Relational on a RelBench task. Examples are rows of one table of all parts."""
+
+    def __init__(self, data: RelationalTask, args: argparse.Namespace, seed: int):
+        self.data = data
+        self.args = args
+        self.seed = seed
+        self.embedder = KumoEmbedder(
+            torch.device(args.device), tuple(args.num_neighbors), args.context_size
+        )
+        self.task = relational_task(data)
+        self.y = np.concatenate([part.y for part in data.examples.values()])
+        sizes = np.cumsum([0, *(len(part.y) for part in data.examples.values())])
+        self.rows = {
+            part: np.arange(sizes[i], sizes[i + 1]) for i, part in enumerate(data.examples)
+        }
+
+    def mask(self, part: str) -> np.ndarray:
+        mask = np.zeros(len(self.y), dtype=bool)
+        mask[self.rows[part]] = True
+        return mask
+
+    def run(self, part: str, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
+        prediction, embeddings = self.embedder.run(
+            self.task,
+            self.y,
+            self.mask("train"),
+            self.mask(part),
+            self.data.n_classes,
+            n_estimators,
+            self.seed,
+        )
+        return prediction[self.rows[part]], embeddings[self.rows[part]]
+
+    def predict(self, part: str) -> np.ndarray:
+        return self.run(part, self.args.n_estimators)[0]
+
+    def embed(self, part: str) -> np.ndarray:
+        return self.run(part, self.args.embedding_estimators)[1]
+
+    def out_of_fold_train(self) -> np.ndarray:
+        return self.embedder.out_of_fold_embeddings(
+            self.task,
+            self.y,
+            self.rows["train"],
+            self.data.n_classes,
+            self.args.n_folds,
+            self.args.embedding_estimators,
+            self.seed,
+        )
+
+    def label_free(self) -> dict[str, np.ndarray]:
+        embeddings = self.embedder.label_free_embeddings(
+            self.task,
+            self.data.X,
+            self.data.categorical,
+            self.data.columns,
+            self.args.pseudo_targets,
+            self.args.embedding_estimators,
+            self.args.n_folds,
+            self.seed,
+        )
+        return {part: embeddings[rows] for part, rows in self.rows.items()}

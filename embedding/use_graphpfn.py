@@ -5,28 +5,34 @@ of a query node is the input of the prediction head, so it is the analog of the 
 decoder input that `embedding.use_tabicl` reads. Each ensemble member gives a 192-wide
 vector; the members are concatenated.
 
+A relational database becomes one graph of per-example neighborhoods (`TemporalSampler`),
+with the features of all tables padded into one matrix (`PaddedFeatures`).
+
 GraphPFN needs DGL, so this module runs in the environment in `envs/graphpfn`.
 """
 
 import argparse
+from dataclasses import dataclass
 
 import dgl
 import numpy as np
+import pandas as pd
 import torch
 from graphpfn.inference.preprocessing import prepare_graph
 from graphpfn.model.ensemble import get_min_ensemble_members
 from graphpfn.model.graphpfn import GraphPFN, resolve_checkpoint
 from graphpfn.model.light import GraphPFNLight
-from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.preprocessing import OrdinalEncoder, QuantileTransformer
 from torch import Tensor
 
 from embedding.graph_data import GraphData, Snapshot
-from embedding.pseudo_targets import select_pseudo_targets
+from embedding.label_free import fold_splits, pseudo_target_values, select_pseudo_targets
+from embedding.relational_data import DAY, RelationalTask, Table, typed_columns
 
 CHECKPOINT = "hf://eremeev-d/graphpfn-1.3/graphpfn-adapters-1_3.pt"
 D_MODEL = 192
 MAX_NATIVE_CLASSES = 10
+QUERY_BATCH = 1000
 
 
 class FeaturePreprocessor:
@@ -165,13 +171,8 @@ class GraphPFNEmbedder:
         The other given nodes are the context. Nodes outside `nodes` stay in the graph as
         query nodes. The result has one row per given node, in their order.
         """
-        folds = (
-            KFold(n_folds, shuffle=True, random_state=0)
-            if n_classes is None
-            else StratifiedKFold(n_folds, shuffle=True, random_state=0)
-        )
         embeddings = np.empty((len(nodes), n_members * D_MODEL), dtype=np.float32)
-        for context, query in folds.split(nodes, y[nodes]):
+        for context, query in fold_splits(n_classes is not None, n_folds, y[nodes]):
             context_mask = np.zeros(features.shape[0], dtype=bool)
             context_mask[nodes[context]] = True
             _, fold_embeddings = self.run(
@@ -199,11 +200,7 @@ class GraphPFNEmbedder:
         nodes = np.arange(features.shape[0])
         embeddings = []
         for target in select_pseudo_targets(X, categorical, n_targets, np.random.default_rng(seed)):
-            y = X[:, target.column]
-            n_classes = None
-            if target.classification:
-                y = np.unique(y, return_inverse=True)[1]
-                n_classes = int(y.max()) + 1
+            y, n_classes = pseudo_target_values(X, target)
             inputs = torch.cat([features[:, : target.column], features[:, target.column + 1 :]], 1)
             embeddings.append(
                 self.out_of_fold_embeddings(
@@ -290,3 +287,303 @@ class Runner:
             self.args.n_folds,
             self.seed,
         )
+
+
+@dataclass
+class Link:
+    """A foreign key: each child row's parent row, and each parent's children by time.
+
+    `children` are the child rows sorted by parent row and then by time rank; `key` is
+    parent row * ranks + rank, so a binary search finds the children of a parent dated at
+    or before a time.
+    """
+
+    child: str
+    parent: str
+    parent_row: np.ndarray
+    children: np.ndarray
+    pointer: np.ndarray
+    key: np.ndarray
+    ranks: int
+    times: np.ndarray | None
+
+
+@dataclass
+class Subgraph:
+    """Nodes are (example, table, row) triples. The first nodes are the entity rows."""
+
+    example: np.ndarray
+    table: np.ndarray
+    row: np.ndarray
+    edge_index: np.ndarray
+
+
+class TemporalSampler:
+    """One copy of its neighborhood per example, from rows dated at or before its timestamp.
+
+    The entity row first, then for each hop the rows linked by a foreign key: at most
+    `num_neighbors` per hop and foreign key, the most recent ones. The copies of all examples
+    form one graph, so no example sees rows after its own timestamp.
+    """
+
+    def __init__(self, tables: dict[str, Table]):
+        self.names = list(tables)
+        self.stride = max(len(table.df) for table in tables.values())
+        self.times = {
+            name: table.df[table.time].to_numpy(dtype="datetime64[ns]") if table.time else None
+            for name, table in tables.items()
+        }
+        self.links = []
+        for child, table in tables.items():
+            for column, parent in table.foreign_keys.items():
+                parent_df = tables[parent].df
+                parent_row = pd.Index(parent_df[tables[parent].key]).get_indexer(table.df[column])
+                if self.times[child] is None:
+                    times, rank = None, np.zeros(len(parent_row), dtype=np.int64)
+                else:
+                    times, rank = np.unique(self.times[child], return_inverse=True)
+                ranks = len(rank) and int(rank.max()) + 2
+                valid = np.flatnonzero(parent_row >= 0)
+                key = parent_row[valid] * ranks + rank[valid]
+                order = np.argsort(key, kind="stable")
+                children, key = valid[order], key[order]
+                pointer = np.searchsorted(parent_row[children], np.arange(len(parent_df) + 1))
+                self.links.append(
+                    Link(child, parent, parent_row, children, pointer, key, ranks, times)
+                )
+
+    def allowed(self, table: str, rows: np.ndarray, times: np.ndarray) -> np.ndarray:
+        if self.times[table] is None:
+            return np.ones(len(rows), dtype=bool)
+        return self.times[table][rows] <= times
+
+    def recent_children(
+        self, link: Link, parents: np.ndarray, times: np.ndarray, k: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Up to k most recent children of each parent dated at or before its time."""
+        start = link.pointer[parents]
+        if link.times is None:
+            end = link.pointer[parents + 1]
+        else:
+            rank = np.searchsorted(link.times, times, side="right")
+            end = np.searchsorted(link.key, parents * link.ranks + rank)
+        start = np.maximum(start, end - k)
+        counts = end - start
+        source = np.repeat(np.arange(len(parents)), counts)
+        offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+        return link.children[np.repeat(start, counts) + offsets], source
+
+    def node_key(self, example: np.ndarray, table: np.ndarray, row: np.ndarray) -> np.ndarray:
+        return (example * len(self.names) + table) * self.stride + row
+
+    def sample(
+        self, entity: str, entity_rows: np.ndarray, times: np.ndarray, num_neighbors: list[int]
+    ) -> Subgraph:
+        example = np.arange(len(entity_rows))
+        table = np.full(len(entity_rows), self.names.index(entity))
+        row = entity_rows.copy()
+        edges = []
+        frontier = np.arange(len(entity_rows))
+        for k in num_neighbors:
+            found, origin = [], []
+            for link in self.links:
+                child, parent = self.names.index(link.child), self.names.index(link.parent)
+                at_child = frontier[table[frontier] == child]
+                parents = link.parent_row[row[at_child]]
+                keep = parents >= 0
+                keep[keep] = self.allowed(
+                    link.parent, parents[keep], times[example[at_child][keep]]
+                )
+                found.append((example[at_child][keep], np.full(keep.sum(), parent), parents[keep]))
+                origin.append(at_child[keep])
+                at_parent = frontier[table[frontier] == parent]
+                children, source = self.recent_children(
+                    link, row[at_parent], times[example[at_parent]], k
+                )
+                found.append((example[at_parent][source], np.full(len(children), child), children))
+                origin.append(at_parent[source])
+            parts = zip(*found, strict=True)
+            new_example, new_table, new_row = (np.concatenate(part) for part in parts)
+            origin = np.concatenate(origin)
+            keys = self.node_key(example, table, row)
+            new_keys = self.node_key(new_example, new_table, new_row)
+            fresh_keys, first = np.unique(new_keys, return_index=True)
+            fresh = first[~np.isin(fresh_keys, keys)]
+            start = len(example)
+            example = np.concatenate([example, new_example[fresh]])
+            table = np.concatenate([table, new_table[fresh]])
+            row = np.concatenate([row, new_row[fresh]])
+            keys = self.node_key(example, table, row)
+            order = np.argsort(keys)
+            target = order[np.searchsorted(keys[order], new_keys)]
+            edges.append(np.stack([origin, target]))
+            frontier = np.arange(start, len(example))
+            if len(frontier) == 0:
+                break
+        edge_index = np.concatenate(edges, axis=1) if edges else np.empty((2, 0), dtype=np.int64)
+        return Subgraph(example, table, row, edge_index)
+
+
+class PaddedFeatures:
+    """The typed columns of all tables side by side, plus a table column and a relative time."""
+
+    def __init__(self, tables: dict[str, Table]):
+        self.names = list(tables)
+        self.columns = {}
+        categorical = [True]
+        width = 1
+        for name, table in tables.items():
+            keys = {table.key, *table.foreign_keys, table.time}
+            X, is_categorical, _ = typed_columns(table.df, keys)
+            self.columns[name] = (X, slice(width, width + X.shape[1]))
+            categorical.extend(is_categorical)
+            width += X.shape[1]
+        self.categorical = np.array([*categorical, False])
+        self.width = width + 1
+        self.times = {
+            name: table.df[table.time].to_numpy(dtype="datetime64[ns]") if table.time else None
+            for name, table in tables.items()
+        }
+
+    def features(self, subgraph: Subgraph, times: np.ndarray) -> np.ndarray:
+        X = np.full((len(subgraph.row), self.width), np.nan, dtype=np.float32)
+        X[:, 0] = subgraph.table
+        for index, name in enumerate(self.names):
+            nodes = np.flatnonzero(subgraph.table == index)
+            values, columns = self.columns[name]
+            X[nodes, columns] = values[subgraph.row[nodes]]
+            if self.times[name] is not None:
+                age = times[subgraph.example[nodes]] - self.times[name][subgraph.row[nodes]]
+                X[nodes, -1] = age / DAY
+        return X
+
+
+class RelBenchRunner:
+    """GraphPFN on a RelBench task, as one graph of per-example neighborhoods.
+
+    Each forward pass holds the context examples and one batch of query examples. The
+    feature transforms are fit on the nodes of the pass.
+    """
+
+    def __init__(self, data: RelationalTask, args: argparse.Namespace, seed: int):
+        self.data = data
+        self.args = args
+        self.seed = seed
+        self.device = torch.device(args.device)
+        self.embedder = GraphPFNEmbedder(self.device)
+        self.sampler = TemporalSampler(data.tables)
+        self.padded = PaddedFeatures(data.tables)
+        self.entity = np.concatenate([part.entity for part in data.examples.values()])
+        self.times = np.concatenate([part.time for part in data.examples.values()])
+        self.y = np.concatenate([part.y for part in data.examples.values()])
+        sizes = np.cumsum([0, *(len(part.y) for part in data.examples.values())])
+        self.rows = {
+            part: np.arange(sizes[i], sizes[i + 1]) for i, part in enumerate(data.examples)
+        }
+        self.rng = np.random.default_rng(seed)
+
+    def context(self, rows: np.ndarray) -> np.ndarray:
+        if len(rows) > self.args.context_size:
+            return np.sort(self.rng.choice(rows, self.args.context_size, replace=False))
+        return rows
+
+    def run(
+        self,
+        context: np.ndarray,
+        query: np.ndarray,
+        y: np.ndarray,
+        n_classes: int | None,
+        n_members: int,
+        drop: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """One pass over the neighborhoods of the context and query examples.
+
+        Return the predictions and the embeddings of the query examples. `drop` removes one
+        padded feature column, for a pseudo-target.
+        """
+        rows = np.concatenate([context, query])
+        subgraph = self.sampler.sample(
+            self.data.entity_table, self.entity[rows], self.times[rows], self.args.num_neighbors
+        )
+        X = self.padded.features(subgraph, self.times[rows])
+        categorical = self.padded.categorical
+        if drop is not None:
+            keep = np.arange(X.shape[1]) != drop
+            X, categorical = X[:, keep], categorical[keep]
+        numerical = ~categorical
+        preprocessor = FeaturePreprocessor(numerical, np.zeros_like(numerical), categorical)
+        features = preprocessor.fit(X, np.ones(len(X), dtype=bool)).transform(X)
+        graph = make_graph(torch.from_numpy(subgraph.edge_index), len(X), self.device)
+        context_mask = np.zeros(len(X), dtype=bool)
+        context_mask[: len(context)] = True
+        prediction, embeddings = self.embedder.run(
+            graph,
+            torch.from_numpy(features).to(self.device),
+            y[context],
+            context_mask,
+            n_classes,
+            n_members,
+            self.seed,
+        )
+        query_nodes = np.arange(len(context), len(rows))
+        return prediction[query_nodes], embeddings[query_nodes]
+
+    def batches(
+        self,
+        context: np.ndarray,
+        query: np.ndarray,
+        y: np.ndarray,
+        n_classes: int | None,
+        n_members: int,
+        drop: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        outputs = [
+            self.run(context, batch, y, n_classes, n_members, drop)
+            for batch in np.array_split(query, max(1, len(query) // QUERY_BATCH))
+        ]
+        return tuple(np.concatenate(values) for values in zip(*outputs, strict=True))
+
+    def predict(self, part: str) -> np.ndarray:
+        context = self.context(self.rows["train"])
+        query = self.rows[part]
+        return self.batches(context, query, self.y, self.data.n_classes, self.args.n_estimators)[0]
+
+    def embed(self, part: str) -> np.ndarray:
+        context = self.context(self.rows["train"])
+        query = self.rows[part]
+        members = self.args.embedding_estimators
+        return self.batches(context, query, self.y, self.data.n_classes, members)[1]
+
+    def out_of_fold(
+        self, rows: np.ndarray, y: np.ndarray, n_classes: int | None, drop: int | None = None
+    ) -> np.ndarray:
+        """Embed the given examples with the other given examples as context, by entity."""
+        groups = self.entity[rows]
+        embeddings = np.empty((len(rows), self.args.embedding_estimators * D_MODEL), np.float32)
+        for context, query in fold_splits(
+            n_classes is not None, self.args.n_folds, y[rows], groups
+        ):
+            embeddings[query] = self.batches(
+                self.context(rows[context]),
+                rows[query],
+                y,
+                n_classes,
+                self.args.embedding_estimators,
+                drop,
+            )[1]
+        return embeddings
+
+    def out_of_fold_train(self) -> np.ndarray:
+        return self.out_of_fold(self.rows["train"], self.y, self.data.n_classes)
+
+    def label_free(self) -> dict[str, np.ndarray]:
+        """Embed every example with entity columns as pseudo-targets, out of fold by entity."""
+        rows = np.arange(len(self.y))
+        X, categorical = self.data.X, self.data.categorical
+        offset = self.padded.columns[self.data.entity_table][1].start
+        embeddings = []
+        for target in select_pseudo_targets(X, categorical, self.args.pseudo_targets, self.rng):
+            y, n_classes = pseudo_target_values(X[self.entity], target)
+            embeddings.append(self.out_of_fold(rows, y, n_classes, offset + target.column))
+        embeddings = np.concatenate(embeddings, axis=1)
+        return {part: embeddings[rows] for part, rows in self.rows.items()}
