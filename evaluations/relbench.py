@@ -58,6 +58,7 @@ from sklearn.metrics import (
     root_mean_squared_error,
 )
 from sklearn.preprocessing import StandardScaler
+from torch import Tensor
 from torch_geometric.utils import to_undirected
 
 from embedding.label_free import select_pseudo_targets
@@ -108,14 +109,17 @@ RELATIONAL_BATCH = 512
 RELATIONAL_EPOCHS, RELATIONAL_PATIENCE = 20, 5
 
 
-def load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -> RelationalTask:
-    data = relbench.load_dataset(dataset)
-    task = data.load_task(task_name)
-    db = task.get_db(upto_test_timestamp=False)
-    tables = {
+def database_tables(db) -> dict[str, Table]:
+    return {
         name: Table(table.df, table.pkey_col, dict(table.fkey_col_to_pkey_table), table.time_col)
         for name, table in db.table_dict.items()
     }
+
+
+def load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -> RelationalTask:
+    data = relbench.load_dataset(dataset)
+    task = data.load_task(task_name)
+    tables = database_tables(task.get_db(upto_test_timestamp=False))
     entity = tables[task.entity_table]
     row_of = {key: row for row, key in enumerate(entity.df[entity.key].to_numpy())}
     regression = task.task_type.value == "regression"
@@ -193,11 +197,12 @@ class RelationalGraphs:
         X = self.features(self.rows["train"])[1]
         self.preprocessor = raw_feature_preprocessor(self.padded.categorical).fit(X)
         self.in_dim = self.preprocessor.transform(X[:1]).shape[1]
-        self.embeddings = None
+        self.embeddings, self.entity_dim = None, None
         if embeddings is not None:
             scaler = StandardScaler().fit(embeddings["train"])
             scaled = [scaler.transform(embeddings[part]) for part in data.examples]
             self.embeddings = np.concatenate(scaled).astype(np.float32)
+            self.entity_dim = self.embeddings.shape[1]
 
     def features(self, rows: np.ndarray) -> tuple[Subgraph, np.ndarray]:
         times = self.examples.time[rows]
@@ -206,6 +211,16 @@ class RelationalGraphs:
         )
         return subgraph, self.padded.features(subgraph, times)
 
+    def inputs(self, rows: np.ndarray) -> tuple[Tensor, ...]:
+        """GraphSAGE inputs for the neighborhoods of the given examples, on the device."""
+        subgraph, X = self.features(rows)
+        x = torch.from_numpy(self.preprocessor.transform(X).astype(np.float32))
+        edge_index = to_undirected(torch.from_numpy(subgraph.edge_index))
+        inputs = [x, edge_index, torch.arange(len(rows))]
+        if self.embeddings is not None:
+            inputs.append(torch.from_numpy(self.embeddings[rows]))
+        return tuple(tensor.to(self.device) for tensor in inputs)
+
     def batches(self, part: str, shuffle: bool = False, seed: int = 0) -> Batches:
         rows = self.rows[part]
 
@@ -213,20 +228,13 @@ class RelationalGraphs:
             order = np.random.default_rng(seed).permutation(rows) if shuffle else rows
             for start in range(0, len(rows), RELATIONAL_BATCH):
                 batch = order[start : start + RELATIONAL_BATCH]
-                subgraph, X = self.features(batch)
-                x = torch.from_numpy(self.preprocessor.transform(X).astype(np.float32))
-                edge_index = to_undirected(torch.from_numpy(subgraph.edge_index))
-                inputs = [x, edge_index, torch.arange(len(batch))]
-                if self.embeddings is not None:
-                    inputs.append(torch.from_numpy(self.embeddings[batch]))
-                yield tuple(tensor.to(self.device) for tensor in inputs), self.examples.y[batch]
+                yield self.inputs(batch), self.examples.y[batch]
 
         return generate
 
     def fit(self, regression: bool, score: Callable, seed: int) -> NeuralModel:
-        entity_dim = None if self.embeddings is None else self.embeddings.shape[1]
         return fit_neural(
-            lambda out_dim: GraphSAGE(self.in_dim, out_dim, entity_dim),
+            lambda out_dim: GraphSAGE(self.in_dim, out_dim, self.entity_dim),
             regression,
             self.batches("train", shuffle=True, seed=seed),
             self.batches("val"),
@@ -298,6 +306,12 @@ def results_path(args: argparse.Namespace) -> Path:
     return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
 
 
+def complete(result: dict, args: argparse.Namespace) -> bool:
+    """A finished run with the current methods. Older lines lack the GraphSAGE baseline."""
+    name = "raw_features" if args.model == "raw" else "embeddings"
+    return "error" not in result and f"sage_{name}" in result["test"]
+
+
 def write_result(path: Path, result: dict) -> None:
     with path.open("a") as results:
         results.write(json.dumps(result) + "\n")
@@ -337,7 +351,7 @@ def run(args: argparse.Namespace) -> None:
     if path.exists():
         for line in path.read_text().splitlines():
             result = json.loads(line)
-            if "error" not in result:
+            if complete(result, args):
                 done.add((result["task"], result["seed"]))
 
     names = args.tasks or [name for size in args.sizes for name in TASK_SIZES[size]]

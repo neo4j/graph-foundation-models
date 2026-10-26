@@ -242,6 +242,12 @@ def results_path(args: argparse.Namespace) -> Path:
     return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
 
 
+def complete(result: dict, args: argparse.Namespace) -> bool:
+    """A finished run with the current methods. Older lines lack the GraphSAGE baseline."""
+    name = "raw_features" if args.model == "raw" else "embeddings"
+    return "error" not in result and f"sage_{name}" in result["test"]
+
+
 def write_result(path: Path, result: dict) -> None:
     with path.open("a") as results:
         results.write(json.dumps(result) + "\n")
@@ -275,7 +281,7 @@ def run(args: argparse.Namespace) -> None:
     if path.exists():
         for line in path.read_text().splitlines():
             result = json.loads(line)
-            if "error" not in result:
+            if complete(result, args):
                 done.add((result["dataset"], result["split"], result["seed"]))
 
     names = args.names or [name for size in args.sizes for name in DATASET_SIZES[size]]

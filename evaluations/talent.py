@@ -271,7 +271,7 @@ def run(names: list[str], args: argparse.Namespace) -> None:
     if path.exists():
         for line in path.read_text().splitlines():
             result = json.loads(line)
-            if "error" not in result:
+            if "error" not in result and MODELS[args.model][-1] in result:
                 done.add((result["dataset"], result["seed"]))
 
     for name in names:
