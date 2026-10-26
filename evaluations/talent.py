@@ -27,13 +27,11 @@ Run from the repository root:
 """
 
 import argparse
-import functools
 import json
 import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -54,8 +52,15 @@ from embedding.use_tabicl import (
     out_of_fold_embeddings,
     predict_with_embeddings,
 )
-from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
-from evaluations.neural_models import fit_mlp
+from evaluations.baseline_models import (
+    MLP,
+    MLP_EPOCHS,
+    MLP_PATIENCE,
+    LinearModel,
+    Rows,
+    output_dim,
+    raw_feature_preprocessor,
+)
 
 TALENT_URL = "https://huggingface.co/datasets/LAMDA-Tabular/TALENT/resolve/main/dataset-latest.zip"
 TALENT_DIR = Path("data/talent")
@@ -86,32 +91,6 @@ def load_part(directory: Path, prefix: str, part: str) -> np.ndarray | None:
     return np.load(path, allow_pickle=True) if path.exists() else None
 
 
-def numerical_features(N: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    N = {part: values.astype(float) for part, values in N.items()}
-    train_mean = np.nan_to_num(np.nanmean(N["train"], axis=0))
-    for values in N.values():
-        rows, columns = np.where(np.isnan(values))
-        values[rows, columns] = train_mean[columns]
-    return N
-
-
-def categorical_features(C: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    C = {
-        part: np.where(np.isin(v.astype(str), CATEGORICAL_NAN), "___null___", v.astype(str))
-        for part, v in C.items()
-    }
-    encoder = OrdinalEncoder(
-        handle_unknown="use_encoded_value", unknown_value=UNKNOWN_CODE, dtype="int64"
-    )
-    encoder.fit(C["train"])
-    C = {part: encoder.transform(values) for part, values in C.items()}
-    train_mode = np.array([np.bincount(column).argmax() for column in C["train"].T])
-    for part in ("val", "test"):
-        rows, columns = np.where(C[part] == UNKNOWN_CODE)
-        C[part][rows, columns] = train_mode[columns]
-    return C
-
-
 @dataclass
 class TalentDataset:
     task: str
@@ -125,10 +104,28 @@ def load_talent(name: str) -> TalentDataset:
     directory = TALENT_DIR / name
     task = json.loads((directory / "info.json").read_text())["task_type"]
     features, categorical = [], []
-    for prefix, transform in (("N", numerical_features), ("C", categorical_features)):
-        if (directory / f"{prefix}_train.npy").exists():
-            features.append(transform({part: load_part(directory, prefix, part) for part in PARTS}))
-            categorical.append(np.full(features[-1]["train"].shape[1], prefix == "C"))
+    if (directory / "N_train.npy").exists():
+        N = {part: load_part(directory, "N", part).astype(float) for part in PARTS}
+        train_mean = np.nan_to_num(np.nanmean(N["train"], axis=0))
+        for values in N.values():
+            rows, columns = np.where(np.isnan(values))
+            values[rows, columns] = train_mean[columns]
+        features.append(N)
+        categorical.append(np.zeros(N["train"].shape[1], dtype=bool))
+    if (directory / "C_train.npy").exists():
+        C = {part: load_part(directory, "C", part).astype(str) for part in PARTS}
+        C = {part: np.where(np.isin(v, CATEGORICAL_NAN), "___null___", v) for part, v in C.items()}
+        encoder = OrdinalEncoder(
+            handle_unknown="use_encoded_value", unknown_value=UNKNOWN_CODE, dtype="int64"
+        )
+        encoder.fit(C["train"])
+        C = {part: encoder.transform(values) for part, values in C.items()}
+        train_mode = np.array([np.bincount(column).argmax() for column in C["train"].T])
+        for part in ("val", "test"):
+            rows, columns = np.where(C[part] == UNKNOWN_CODE)
+            C[part][rows, columns] = train_mode[columns]
+        features.append(C)
+        categorical.append(np.ones(C["train"].shape[1], dtype=bool))
     X = {
         part: np.concatenate([f[part] for f in features], axis=1).astype(np.float64)
         for part in PARTS
@@ -146,126 +143,103 @@ def load_talent(name: str) -> TalentDataset:
     return TalentDataset(task, X, y, 1.0, categorical)
 
 
-def metrics(task: str, y: np.ndarray, prediction: np.ndarray, y_std: float) -> dict[str, float]:
-    if task == "regression":
-        return {
-            "rmse": root_mean_squared_error(y, prediction) * y_std,
-            "mae": mean_absolute_error(y, prediction) * y_std,
-            "r2": r2_score(y, prediction),
-        }
-    scores = {
-        "accuracy": accuracy_score(y, prediction.argmax(axis=1)),
-        "log_loss": log_loss(y, prediction, labels=np.arange(prediction.shape[1])),
-    }
-    if task == "binclass":
-        scores["auc"] = roc_auc_score(y, prediction[:, 1])
-    return scores
-
-
-def selection_score(task: str, _model, y: np.ndarray, prediction: np.ndarray) -> float:
-    if task == "regression":
-        return -root_mean_squared_error(y, prediction)
-    return accuracy_score(y, prediction.argmax(axis=1))
-
-
 def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
     data = load_talent(name)
-    train, val, test = ((data.X[part], data.y[part]) for part in PARTS)
+    X, y = data.X, data.y
     regression = data.task == "regression"
     tabicl_type = TabICLRegressor if regression else TabICLClassifier
-    val_score = partial(selection_score, data.task)
-
-    def tabicl() -> np.ndarray:
-        model = tabicl_type(n_estimators=args.n_estimators, random_state=seed, use_amp=True)
-        return predict(model.fit(*train), test[0])
-
-    def task_embeddings() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        model = tabicl_type(n_estimators=args.embedding_estimators, random_state=seed, use_amp=True)
-        model.fit(*train)
-        _, val_embeddings = predict_with_embeddings(model, val[0])
-        _, test_embeddings = predict_with_embeddings(model, test[0])
-        return out_of_fold_embeddings(model, *train, args.n_folds), val_embeddings, test_embeddings
-
-    def label_free() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        X = np.concatenate([train[0], val[0], test[0]])
-        embeddings = label_free_embeddings(
-            X,
-            data.categorical,
-            args.pseudo_targets,
-            args.embedding_estimators,
-            args.n_folds,
-            seed,
-        )
-        return np.split(embeddings, np.cumsum([len(train[1]), len(val[1])]))
-
-    def embeddings() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        embed = task_embeddings if args.embedding == "task" else label_free
-        return embed()
-
-    def on_embeddings(fit) -> np.ndarray:
-        train_embeddings, val_embeddings, test_embeddings = embeddings()
-        train_val = (train_embeddings, train[1]), (val_embeddings, val[1])
-        return predict(fit(StandardScaler(), regression, *train_val, val_score), test_embeddings)
-
-    def on_raw_features(fit) -> np.ndarray:
-        preprocessor = raw_feature_preprocessor(data.categorical)
-        return predict(fit(preprocessor, regression, train, val, val_score), test[0])
-
-    if args.model == "tabicl":
-        embeddings = functools.cache(embeddings)
-        methods = {
-            "tabicl": tabicl,
-            "lr_tabicl_embeddings": partial(on_embeddings, fit_linear),
-            "mlp_tabicl_embeddings": partial(on_embeddings, partial(fit_mlp, seed=seed)),
-        }
-    else:
-        methods = {
-            "lr_raw_features": partial(on_raw_features, fit_linear),
-            "mlp_raw_features": partial(on_raw_features, partial(fit_mlp, seed=seed)),
-        }
     result = {
         "dataset": name,
         "task": data.task,
         "seed": seed,
-        "n_train": len(train[1]),
-        "n_test": len(test[1]),
+        "n_train": len(y["train"]),
+        "n_test": len(y["test"]),
     }
-    for model_name, fit_predict in methods.items():
-        start = time.perf_counter()
-        prediction = fit_predict()
-        result[model_name] = {
-            "seconds": time.perf_counter() - start,
-            **metrics(data.task, test[1], prediction, data.y_std),
+
+    def val_score(_model, y_val: np.ndarray, prediction: np.ndarray) -> float:
+        if regression:
+            return -root_mean_squared_error(y_val, prediction)
+        return accuracy_score(y_val, prediction.argmax(axis=1))
+
+    def scores(prediction: np.ndarray) -> dict[str, float]:
+        if regression:
+            return {
+                "rmse": root_mean_squared_error(y["test"], prediction) * data.y_std,
+                "mae": mean_absolute_error(y["test"], prediction) * data.y_std,
+                "r2": r2_score(y["test"], prediction),
+            }
+        labels = np.arange(prediction.shape[1])
+        test_scores = {
+            "accuracy": accuracy_score(y["test"], prediction.argmax(axis=1)),
+            "log_loss": log_loss(y["test"], prediction, labels=labels),
         }
+        if data.task == "binclass":
+            test_scores["auc"] = roc_auc_score(y["test"], prediction[:, 1])
+        return test_scores
+
+    if args.model == "tabicl":
+        start = time.perf_counter()
+        model = tabicl_type(n_estimators=args.n_estimators, random_state=seed, use_amp=True)
+        model.fit(X["train"], y["train"])
+        prediction = model.predict(X["test"]) if regression else model.predict_proba(X["test"])
+        result["tabicl"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
+
+        start = time.perf_counter()
+        if args.embedding == "task":
+            model = tabicl_type(
+                n_estimators=args.embedding_estimators, random_state=seed, use_amp=True
+            )
+            model.fit(X["train"], y["train"])
+            features = {
+                "train": out_of_fold_embeddings(model, X["train"], y["train"], args.n_folds),
+                "val": predict_with_embeddings(model, X["val"])[1],
+                "test": predict_with_embeddings(model, X["test"])[1],
+            }
+        else:
+            embeddings = label_free_embeddings(
+                np.concatenate([X[part] for part in PARTS]),
+                data.categorical,
+                args.pseudo_targets,
+                args.embedding_estimators,
+                args.n_folds,
+                seed,
+            )
+            split = np.split(embeddings, np.cumsum([len(y["train"]), len(y["val"])]))
+            features = dict(zip(PARTS, split, strict=True))
+        result["embedding_seconds"] = time.perf_counter() - start
+        inputs = "tabicl_embeddings"
+        preprocessor = StandardScaler()
+    else:
+        inputs = "raw_features"
+        features = X
+        preprocessor = raw_feature_preprocessor(data.categorical)
+
+    rows = Rows(preprocessor, features, y, args.device)
+    start = time.perf_counter()
+    lr = LinearModel(regression).fit(rows, val_score)
+    prediction = lr.predict(rows, "test")
+    result[f"lr_{inputs}"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
+    start = time.perf_counter()
+    mlp = MLP(rows.in_dim, output_dim(regression, y["train"])).to(args.device)
+    mlp.fit(rows, regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    prediction = mlp.predict(rows, "test")
+    result[f"mlp_{inputs}"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
     return result
 
 
-def select_datasets(names: list[str] | None, sizes: list[str]) -> list[str]:
-    """A dataset is small when it has at most SMALL_MAX_TRAIN_ROWS train rows."""
-    if names:
-        return names
-    selected = []
-    for name in sorted(path.name for path in TALENT_DIR.iterdir()):
-        n_train = len(np.load(TALENT_DIR / name / "y_train.npy", allow_pickle=True))
-        size = "small" if n_train <= SMALL_MAX_TRAIN_ROWS else "large"
-        if size in sizes:
-            selected.append(name)
-    return selected
-
-
-def results_path(args: argparse.Namespace) -> Path:
+def run(args: argparse.Namespace) -> None:
+    """Evaluate every pending (dataset, seed). A dataset is small with at most
+    SMALL_MAX_TRAIN_ROWS train rows.
+    """
     if args.model == "raw":
-        return RESULTS_DIR / "raw.jsonl"
-    embedding = (
-        f"embedding{args.embedding_estimators}"
-        if args.embedding == "task"
-        else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
-    )
-    return RESULTS_DIR / f"tabicl{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
-
-
-def run(names: list[str], args: argparse.Namespace) -> None:
-    path = results_path(args)
+        path = RESULTS_DIR / "raw.jsonl"
+    else:
+        embedding = (
+            f"embedding{args.embedding_estimators}"
+            if args.embedding == "task"
+            else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
+        )
+        path = RESULTS_DIR / f"tabicl{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if path.exists():
@@ -274,6 +248,13 @@ def run(names: list[str], args: argparse.Namespace) -> None:
             if "error" not in result and MODELS[args.model][-1] in result:
                 done.add((result["dataset"], result["seed"]))
 
+    names = args.datasets
+    if not names:
+        names = []
+        for name in sorted(path.name for path in TALENT_DIR.iterdir()):
+            n_train = len(np.load(TALENT_DIR / name / "y_train.npy", allow_pickle=True))
+            if ("small" if n_train <= SMALL_MAX_TRAIN_ROWS else "large") in args.sizes:
+                names.append(name)
     for name in names:
         for seed in range(args.n_seeds):
             if (name, seed) in done:
@@ -303,7 +284,8 @@ if __name__ == "__main__":
     parser.add_argument("--embedding-estimators", type=int, default=1)
     parser.add_argument("--pseudo-targets", type=int, default=4)
     parser.add_argument("--n-folds", type=int, default=5)
+    parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if not TALENT_DIR.exists():
         download_talent()
-    run(select_datasets(args.datasets, args.sizes), args)
+    run(args)

@@ -41,20 +41,18 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from sklearn.base import clone
 from sklearn.preprocessing import StandardScaler
 from torch import Tensor
 from torch_geometric.datasets import GraphLandDataset
 from torch_geometric.utils import to_undirected
 
 from embedding.graph_data import GraphData, Snapshot
+from evaluations.baseline_models import LEARNING_RATES, raw_feature_preprocessor
 from evaluations.graphland import DEFAULT_ESTIMATORS, NO_TEMPORAL_SPLIT, per_distinct
-from evaluations.linear_models import raw_feature_preprocessor
 from evaluations.link_models import (
     LinkGraph,
-    adjacency,
+    LinkPredictor,
     case_nodes,
-    fit_link,
     heuristic_scores,
     pair_keys,
     ranking_metrics,
@@ -114,10 +112,6 @@ def both_directions(pairs: np.ndarray) -> Tensor:
     return torch.from_numpy(np.concatenate([pairs, pairs[::-1]], axis=1))
 
 
-def all_keys(pairs: np.ndarray, n_nodes: int) -> np.ndarray:
-    return np.sort(np.concatenate([pair_keys(*pairs, n_nodes), pair_keys(*pairs[::-1], n_nodes)]))
-
-
 def cases(
     pairs: np.ndarray, full: np.ndarray, n_nodes: int, args: argparse.Namespace, seed: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -125,7 +119,10 @@ def cases(
     rng = np.random.default_rng(seed)
     if pairs.shape[1] > args.max_pairs:
         pairs = pairs[:, np.sort(rng.choice(pairs.shape[1], args.max_pairs, replace=False))]
-    negatives = sample_negatives(pairs, all_keys(full, n_nodes), n_nodes, args.negatives, rng)
+    full_keys = np.sort(
+        np.concatenate([pair_keys(*full, n_nodes), pair_keys(*full[::-1], n_nodes)])
+    )
+    negatives = sample_negatives(pairs, full_keys, n_nodes, args.negatives, rng)
     return pairs, negatives
 
 
@@ -164,18 +161,15 @@ def cold_split(name: str, args: argparse.Namespace, seed: int) -> LinkData:
         position[ids[later]] = np.arange(len(ids[later]))
         return position[ids[earlier][pairs[earlier]]]
 
-    def new_pairs(later: int, known: np.ndarray) -> np.ndarray:
-        n_nodes = len(x[later])
-        keys = pair_keys(*pairs[later], n_nodes)
-        return pairs[later][:, ~np.isin(keys, pair_keys(*known, n_nodes), kind="sort")]
-
     known = {"val": mapped(0, 1), "test": mapped(1, 2)}
     context = {"val": np.isin(ids[1], ids[0]), "test": np.isin(ids[2], ids[0])}
     train_edges = both_directions(known["val"])
     parts = {"train": LinkPart(x[1], train_edges, known["val"], None, context["val"])}
     for part, later in (("val", 1), ("test", 2)):
-        positives = new_pairs(later, known[part])
-        pairs_part, negatives = cases(positives, pairs[later], len(x[later]), args, seed)
+        n_nodes = len(x[later])
+        keys = pair_keys(*pairs[later], n_nodes)
+        new = ~np.isin(keys, pair_keys(*known[part], n_nodes), kind="sort")
+        pairs_part, negatives = cases(pairs[later][:, new], pairs[later], n_nodes, args, seed)
         edges = parts["train"].edge_index if part == "val" else both_directions(known[part])
         parts[part] = LinkPart(x[later], edges, pairs_part, negatives, context[part])
     graph = dataset[0]
@@ -209,45 +203,48 @@ def evaluate(data: LinkData, runner, args: argparse.Namespace, seed: int) -> dic
         {part: link.edge_index for part, link in parts.items()}, lambda e: e.to(device)
     )
 
-    def baselines(name: str, full: dict[str, np.ndarray], preprocessor) -> None:
-        train = parts["train"]
-        fitted = clone(preprocessor).fit(full["train"][train.context])
-        x = per_distinct(
-            full, lambda a: torch.from_numpy(fitted.transform(a).astype(np.float32)).to(device)
-        )
-        graphs = {}
-        for part, link in parts.items():
-            pairs = torch.from_numpy(link.pairs).to(device)
-            negatives = link.negatives
-            if negatives is not None:
-                negatives = torch.from_numpy(negatives).to(device)
-            graphs[part] = LinkGraph(x[part], edges[part], pairs, negatives)
-        in_dim = x["train"].shape[1]
-        for prefix, graph in (("mlp", False), ("sage", True)):
-            start = time.perf_counter()
-            model = fit_link(in_dim, graph, graphs["train"], graphs["val"], device, seed)
-            result["seconds"][f"{prefix}_{name}"] = time.perf_counter() - start
-            for part in ("val", "test"):
-                result[part][f"{prefix}_{name}"] = model.evaluate(graphs[part])
-
     if args.model == "raw":
         start = time.perf_counter()
         for part in ("val", "test"):
             link = parts[part]
             src, dst = case_nodes(link.pairs, link.negatives)
-            scores = heuristic_scores(adjacency(link.edge_index, len(link.x)), src, dst)
+            scores = heuristic_scores(link.edge_index, len(link.x), src, dst)
             for name, values in scores.items():
                 result[part][name] = ranking_metrics(*split_scores(values, link.pairs.shape[1]))
         result["seconds"]["heuristics"] = time.perf_counter() - start
-        raw = {part: link.x for part, link in parts.items()}
-        baselines("raw_features", raw, raw_feature_preprocessor(data.categorical))
-        return result
+        inputs = "raw_features"
+        features = {part: link.x for part, link in parts.items()}
+        preprocessor = raw_feature_preprocessor(data.categorical)
+    else:
+        start = time.perf_counter()
+        features = per_distinct(snapshots(data), runner.label_free)
+        result["seconds"]["embeddings"] = time.perf_counter() - start
+        result["embedding_dim"] = features["train"].shape[1]
+        inputs = "embeddings"
+        preprocessor = StandardScaler()
 
-    start = time.perf_counter()
-    embeddings = per_distinct(snapshots(data), runner.label_free)
-    result["seconds"]["embeddings"] = time.perf_counter() - start
-    result["embedding_dim"] = embeddings["train"].shape[1]
-    baselines("embeddings", embeddings, StandardScaler())
+    preprocessor.fit(features["train"][parts["train"].context])
+    x = per_distinct(
+        features,
+        lambda array: torch.from_numpy(preprocessor.transform(array).astype(np.float32)).to(device),
+    )
+    graphs = {}
+    for part, link in parts.items():
+        pairs = torch.from_numpy(link.pairs).to(device)
+        negatives = None if link.negatives is None else torch.from_numpy(link.negatives).to(device)
+        graphs[part] = LinkGraph(x[part], edges[part], pairs, negatives)
+    for method, graph in (("mlp", False), ("sage", True)):
+        start = time.perf_counter()
+        models = [
+            LinkPredictor(x["train"].shape[1], graph, learning_rate, device, seed).fit(
+                graphs["train"], graphs["val"]
+            )
+            for learning_rate in LEARNING_RATES
+        ]
+        model = max(models, key=lambda model: model.val_score)
+        result["seconds"][f"{method}_{inputs}"] = time.perf_counter() - start
+        for part in ("val", "test"):
+            result[part][f"{method}_{inputs}"] = model.evaluate(graphs[part])
     return result
 
 
@@ -256,11 +253,6 @@ def results_path(args: argparse.Namespace) -> Path:
         return RESULTS_DIR / "raw.jsonl"
     embedding = f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     return RESULTS_DIR / f"{args.model}_{embedding}_folds{args.n_folds}.jsonl"
-
-
-def write_result(path: Path, result: dict) -> None:
-    with path.open("a") as results:
-        results.write(json.dumps(result) + "\n")
 
 
 def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> None:
@@ -284,7 +276,8 @@ def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> 
     except torch.cuda.OutOfMemoryError:
         result["error"] = "OutOfMemoryError"
         print(f"{name} {split} seed {seed}: out of GPU memory", flush=True)
-    write_result(results_path(args), result)
+    with results_path(args).open("a") as results:
+        results.write(json.dumps(result) + "\n")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -311,7 +304,8 @@ def run(args: argparse.Namespace) -> None:
                 if code != 0:
                     print(f"{name} {split} seed {seed}: exit code {code}", flush=True)
                     error = {"dataset": name, "split": split, "seed": seed}
-                    write_result(path, {**error, "error": f"exit code {code}"})
+                    with path.open("a") as results:
+                        results.write(json.dumps({**error, "error": f"exit code {code}"}) + "\n")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn.functional import binary_cross_entropy_with_logits
 
-from evaluations.neural_models import HIDDEN, LEARNING_RATES, MLP, WEIGHT_DECAY, GraphSAGE
+from evaluations.baseline_models import HIDDEN, MLP, WEIGHT_DECAY, GraphSAGE
 
 HITS = (10, 50)
 TRAIN_PAIRS = 65536
@@ -56,14 +56,10 @@ def sample_negatives(
         dst[bad] = rng.integers(n_nodes, size=bad.sum())
 
 
-def ranks(positive: np.ndarray, negatives: np.ndarray) -> np.ndarray:
-    positive = positive[:, None]
-    return 1 + (negatives > positive).sum(axis=1) + 0.5 * (negatives == positive).sum(axis=1)
-
-
 def ranking_metrics(positive: np.ndarray, negatives: np.ndarray) -> dict[str, float]:
     """MRR first, then Hits@K."""
-    rank = ranks(positive, negatives)
+    positive = positive[:, None]
+    rank = 1 + (negatives > positive).sum(axis=1) + 0.5 * (negatives == positive).sum(axis=1)
     hits = {f"hits@{k}": float(np.mean(rank <= k)) for k in HITS}
     return {"mrr": float(np.mean(1 / rank)), **hits}
 
@@ -80,14 +76,11 @@ def split_scores(scores: np.ndarray, n_pairs: int) -> tuple[np.ndarray, np.ndarr
     return scores[:n_pairs], scores[n_pairs:].reshape(n_pairs, -1)
 
 
-def adjacency(edge_index: Tensor, n_nodes: int) -> sp.csr_matrix:
-    src, dst = edge_index.numpy()
-    ones = np.ones(len(src), dtype=np.float32)
-    return sp.csr_matrix((ones, (src, dst)), shape=(n_nodes, n_nodes))
-
-
-def heuristic_scores(graph: sp.csr_matrix, src: np.ndarray, dst: np.ndarray) -> dict:
-    """Common neighbors, Adamic-Adar and resource allocation of each pair."""
+def heuristic_scores(edge_index: Tensor, n_nodes: int, src: np.ndarray, dst: np.ndarray) -> dict:
+    """Common neighbors, Adamic-Adar and resource allocation of each pair in the known graph."""
+    rows, columns = edge_index.numpy()
+    ones = np.ones(len(rows), dtype=np.float32)
+    graph = sp.csr_matrix((ones, (rows, columns)), shape=(n_nodes, n_nodes))
     degree = np.asarray(graph.sum(axis=1)).ravel()
     weights = {
         "common_neighbors": np.ones_like(degree),
@@ -176,14 +169,3 @@ class LinkPredictor:
         src, dst = case_nodes(graph.pairs.cpu().numpy(), graph.negatives.cpu().numpy())
         src, dst = (torch.from_numpy(nodes).to(self.device) for nodes in (src, dst))
         return ranking_metrics(*split_scores(self.scores(graph, src, dst), graph.pairs.shape[1]))
-
-
-def fit_link(
-    in_dim: int, graph: bool, train: LinkGraph, val: LinkGraph, device: str, seed: int
-) -> LinkPredictor:
-    """Train one pair scorer per learning rate. Keep the best on val."""
-    models = [
-        LinkPredictor(in_dim, graph, learning_rate, device, seed).fit(train, val)
-        for learning_rate in LEARNING_RATES
-    ]
-    return max(models, key=lambda model: model.val_score)

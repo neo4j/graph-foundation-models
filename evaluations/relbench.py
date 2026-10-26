@@ -42,14 +42,12 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
-from functools import partial
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 import relbench
 import torch
-from sklearn.base import clone
 from sklearn.metrics import (
     average_precision_score,
     mean_absolute_error,
@@ -71,14 +69,16 @@ from embedding.relational_data import (
     TemporalSampler,
     typed_columns,
 )
-from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
-from evaluations.neural_models import (
+from evaluations.baseline_models import (
+    MLP,
+    MLP_EPOCHS,
+    MLP_PATIENCE,
     Batch,
-    Batches,
     GraphSAGE,
-    NeuralModel,
-    fit_mlp,
-    fit_neural,
+    LinearModel,
+    Rows,
+    output_dim,
+    raw_feature_preprocessor,
 )
 
 RESULTS_DIR = Path("outputs/relbench")
@@ -167,11 +167,6 @@ def metrics(task: RelationalTask, y: np.ndarray, prediction: np.ndarray) -> dict
     }
 
 
-def score(task: RelationalTask, _model, y: np.ndarray, prediction: np.ndarray) -> float:
-    value = next(iter(metrics(task, y, prediction).values()))
-    return -value if task.task == "regression" else value
-
-
 class RelationalGraphs:
     """Mini-batch GraphSAGE on a relational task.
 
@@ -221,77 +216,70 @@ class RelationalGraphs:
             inputs.append(torch.from_numpy(self.embeddings[rows]))
         return tuple(tensor.to(self.device) for tensor in inputs)
 
-    def batches(self, part: str, shuffle: bool = False, seed: int = 0) -> Batches:
+    def targets(self, part: str) -> np.ndarray:
+        return self.examples.y[self.rows[part]]
+
+    def batches(self, part: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
         rows = self.rows[part]
-
-        def generate() -> Iterable[Batch]:
-            order = np.random.default_rng(seed).permutation(rows) if shuffle else rows
-            for start in range(0, len(rows), RELATIONAL_BATCH):
-                batch = order[start : start + RELATIONAL_BATCH]
-                yield self.inputs(batch), self.examples.y[batch]
-
-        return generate
-
-    def fit(self, regression: bool, score: Callable, seed: int) -> NeuralModel:
-        return fit_neural(
-            lambda out_dim: GraphSAGE(self.in_dim, out_dim, self.entity_dim),
-            regression,
-            self.batches("train", shuffle=True, seed=seed),
-            self.batches("val"),
-            self.examples.y[self.rows["train"]],
-            self.examples.y[self.rows["val"]],
-            score,
-            self.device,
-            seed,
-            RELATIONAL_EPOCHS,
-            RELATIONAL_PATIENCE,
-        )
+        order = rng.permutation(rows) if rng is not None else rows
+        for start in range(0, len(rows), RELATIONAL_BATCH):
+            batch = order[start : start + RELATIONAL_BATCH]
+            yield self.inputs(batch), self.examples.y[batch]
 
 
 def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     y = {part: data.examples[part].y for part in PARTS}
-    val_score = partial(score, data)
     result = {part: {"n_examples": len(y[part])} for part in PARTS}
     result["seconds"] = {}
 
-    def baselines(name: str, x: dict[str, np.ndarray], preprocessor, embeddings) -> None:
-        """Linear, MLP and GraphSAGE models. `x[part]` are the features of the examples."""
-        train, val = (x["train"], y["train"]), (x["val"], y["val"])
-        for prefix, fit in (("lr", fit_linear), ("mlp", partial(fit_mlp, seed=seed))):
-            start = time.perf_counter()
-            model = fit(clone(preprocessor), regression, train, val, val_score, args.device)
-            result["seconds"][f"{prefix}_{name}"] = time.perf_counter() - start
-            for part in ("val", "test"):
-                result[part][f"{prefix}_{name}"] = metrics(data, y[part], predict(model, x[part]))
-        start = time.perf_counter()
-        graphs = RelationalGraphs(data, args.num_neighbors, embeddings, args.device)
-        sage = graphs.fit(regression, val_score, seed)
-        result["seconds"][f"sage_{name}"] = time.perf_counter() - start
-        for part in ("val", "test"):
-            prediction = sage.predict(graphs.batches(part))
-            result[part][f"sage_{name}"] = metrics(data, y[part], prediction)
+    def val_score(_model, y_val: np.ndarray, prediction: np.ndarray) -> float:
+        value = next(iter(metrics(data, y_val, prediction).values()))
+        return -value if regression else value
 
     if args.model == "raw":
-        x = {part: data.X[data.examples[part].entity] for part in PARTS}
-        baselines("raw_features", x, raw_feature_preprocessor(data.categorical), None)
-        return result
-
-    start = time.perf_counter()
-    for part in ("val", "test"):
-        result[part][args.model] = metrics(data, y[part], runner.predict(part))
-    result["seconds"][args.model] = time.perf_counter() - start
-
-    start = time.perf_counter()
-    if args.embedding == "task":
-        embeddings = {"train": runner.out_of_fold_train()}
-        for part in ("val", "test"):
-            embeddings[part] = runner.embed(part)
+        inputs = "raw_features"
+        features = {part: data.X[data.examples[part].entity] for part in PARTS}
+        preprocessor = raw_feature_preprocessor(data.categorical)
+        embeddings = None
     else:
-        embeddings = runner.label_free()
-    result["seconds"]["embeddings"] = time.perf_counter() - start
-    result["embedding_dim"] = embeddings["train"].shape[1]
-    baselines("embeddings", embeddings, StandardScaler(), embeddings)
+        start = time.perf_counter()
+        for part in ("val", "test"):
+            result[part][args.model] = metrics(data, y[part], runner.predict(part))
+        result["seconds"][args.model] = time.perf_counter() - start
+
+        start = time.perf_counter()
+        if args.embedding == "task":
+            embeddings = {"train": runner.out_of_fold_train()}
+            for part in ("val", "test"):
+                embeddings[part] = runner.embed(part)
+        else:
+            embeddings = runner.label_free()
+        result["seconds"]["embeddings"] = time.perf_counter() - start
+        result["embedding_dim"] = embeddings["train"].shape[1]
+        inputs = "embeddings"
+        features = embeddings
+        preprocessor = StandardScaler()
+
+    rows = Rows(preprocessor, features, y, args.device)
+    out_dim = output_dim(regression, y["train"])
+    start = time.perf_counter()
+    lr = LinearModel(regression).fit(rows, val_score)
+    result["seconds"][f"lr_{inputs}"] = time.perf_counter() - start
+    start = time.perf_counter()
+    mlp = MLP(rows.in_dim, out_dim).to(args.device)
+    mlp.fit(rows, regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
+    start = time.perf_counter()
+    graphs = RelationalGraphs(data, args.num_neighbors, embeddings, args.device)
+    sage = GraphSAGE(graphs.in_dim, out_dim, graphs.entity_dim).to(args.device)
+    sage.fit(graphs, regression, val_score, seed, RELATIONAL_EPOCHS, RELATIONAL_PATIENCE)
+    result["seconds"][f"sage_{inputs}"] = time.perf_counter() - start
+
+    for method, model, model_data in (("lr", lr, rows), ("mlp", mlp, rows), ("sage", sage, graphs)):
+        for part in ("val", "test"):
+            prediction = model.predict(model_data, part)
+            result[part][f"{method}_{inputs}"] = metrics(data, y[part], prediction)
     return result
 
 
@@ -304,12 +292,6 @@ def results_path(args: argparse.Namespace) -> Path:
         else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     )
     return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
-
-
-def complete(result: dict, args: argparse.Namespace) -> bool:
-    """A finished run with the current methods. Older lines lack the GraphSAGE baseline."""
-    name = "raw_features" if args.model == "raw" else "embeddings"
-    return "error" not in result and f"sage_{name}" in result["test"]
 
 
 def write_result(path: Path, result: dict) -> None:
@@ -344,14 +326,19 @@ def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    """Run every pending (task, seed) in its own subprocess."""
+    """Run every pending (task, seed) in its own subprocess.
+
+    A run is done when its line has no error and has the GraphSAGE baseline, which older
+    lines lack.
+    """
     path = results_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
+    sage = "sage_raw_features" if args.model == "raw" else "sage_embeddings"
     done = set()
     if path.exists():
         for line in path.read_text().splitlines():
             result = json.loads(line)
-            if complete(result, args):
+            if "error" not in result and sage in result["test"]:
                 done.add((result["task"], result["seed"]))
 
     names = args.tasks or [name for size in args.sizes for name in TASK_SIZES[size]]

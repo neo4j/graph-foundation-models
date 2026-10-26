@@ -52,8 +52,13 @@ from torch.nn.functional import cross_entropy
 
 from embedding.label_free import select_pseudo_targets
 from embedding.relational_data import Examples, RelationalTask, Table, typed_columns
-from evaluations.linear_models import raw_feature_preprocessor
-from evaluations.neural_models import HIDDEN, LEARNING_RATES, WEIGHT_DECAY, GraphSAGE
+from evaluations.baseline_models import (
+    HIDDEN,
+    LEARNING_RATES,
+    WEIGHT_DECAY,
+    GraphSAGE,
+    raw_feature_preprocessor,
+)
 from evaluations.relbench import (
     DEFAULT_CONTEXT_SIZE,
     DEFAULT_ESTIMATORS,
@@ -170,10 +175,6 @@ def past_visit(rec: Recommendation, part: str) -> np.ndarray:
     return prediction
 
 
-def mean_average_precision(rec: Recommendation, part: str, prediction: np.ndarray) -> dict:
-    return rec.task.evaluate(prediction, rec.targets[part])
-
-
 class RowInputs:
     """Tower inputs that are one vector per example: attributes or embeddings."""
 
@@ -269,14 +270,6 @@ class Retriever:
         return torch.cat(top).numpy()
 
 
-def fit_retriever(src, dst, graph: bool, pairs, n_negatives, score, device, seed) -> Retriever:
-    models = [
-        Retriever(src, dst, graph, learning_rate, device, seed).fit(pairs, n_negatives, score)
-        for learning_rate in LEARNING_RATES
-    ]
-    return max(models, key=lambda model: model.val_score)
-
-
 def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) -> dict:
     result = {part: {"n_examples": len(rec.frames[part])} for part in ("val", "test")}
     result["seconds"] = {}
@@ -288,31 +281,16 @@ def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) 
     def score(model: Retriever, part: str) -> dict:
         positions = model.predict(part, rec.k)
         prediction = dst_ids[rec.dst.examples[part].entity[positions]]
-        return mean_average_precision(rec, part, prediction)
-
-    def baselines(name: str, rows: tuple, graphs: tuple) -> None:
-        for prefix, graph, (src, dst) in (("mlp", False, rows), ("sage", True, graphs)):
-            start = time.perf_counter()
-            model = fit_retriever(
-                src,
-                dst,
-                graph,
-                rec.pairs,
-                args.negatives,
-                lambda m: score(m, "val")["map"],
-                device,
-                seed,
-            )
-            result["seconds"][f"{prefix}_{name}"] = time.perf_counter() - start
-            for part in ("val", "test"):
-                result[part][f"{prefix}_{name}"] = score(model, part)
+        return rec.task.evaluate(prediction, rec.targets[part])
 
     if args.model == "raw":
         start = time.perf_counter()
         for method in (popularity, past_visit):
             for part in ("val", "test"):
-                result[part][method.__name__] = mean_average_precision(rec, part, method(rec, part))
+                prediction = method(rec, part)
+                result[part][method.__name__] = rec.task.evaluate(prediction, rec.targets[part])
         result["seconds"]["heuristics"] = time.perf_counter() - start
+        inputs = "raw_features"
         rows = []
         for data in (rec.src, rec.dst):
             preprocessor = raw_feature_preprocessor(data.categorical)
@@ -322,29 +300,35 @@ def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) 
                 for part, examples in data.examples.items()
             }
             rows.append(RowInputs(features, device))
-        graphs = [
-            RelationalGraphs(data, args.num_neighbors, None, device) for data in (rec.src, rec.dst)
-        ]
-        baselines("raw_features", tuple(rows), tuple(graphs))
-        return result
-
-    start = time.perf_counter()
-    embeddings = [runner.label_free() for runner in runners]
-    result["seconds"]["embeddings"] = time.perf_counter() - start
-    result["embedding_dim"] = [e["train"].shape[1] for e in embeddings]
-    rows = []
-    for e in embeddings:
-        scaler = StandardScaler().fit(e["train"])
-        rows.append(
-            RowInputs(
-                {part: scaler.transform(e[part]).astype(np.float32) for part in PARTS}, device
-            )
-        )
+        embeddings = [None, None]
+    else:
+        start = time.perf_counter()
+        embeddings = [runner.label_free() for runner in runners]
+        result["seconds"]["embeddings"] = time.perf_counter() - start
+        result["embedding_dim"] = [e["train"].shape[1] for e in embeddings]
+        inputs = "embeddings"
+        rows = []
+        for e in embeddings:
+            scaler = StandardScaler().fit(e["train"])
+            features = {part: scaler.transform(e[part]).astype(np.float32) for part in PARTS}
+            rows.append(RowInputs(features, device))
     graphs = [
         RelationalGraphs(data, args.num_neighbors, e, device)
         for data, e in zip((rec.src, rec.dst), embeddings, strict=True)
     ]
-    baselines("embeddings", tuple(rows), tuple(graphs))
+
+    for method, graph, (src, dst) in (("mlp", False, rows), ("sage", True, graphs)):
+        start = time.perf_counter()
+        models = [
+            Retriever(src, dst, graph, learning_rate, device, seed).fit(
+                rec.pairs, args.negatives, lambda model: score(model, "val")["map"]
+            )
+            for learning_rate in LEARNING_RATES
+        ]
+        model = max(models, key=lambda model: model.val_score)
+        result["seconds"][f"{method}_{inputs}"] = time.perf_counter() - start
+        for part in ("val", "test"):
+            result[part][f"{method}_{inputs}"] = score(model, part)
     return result
 
 

@@ -41,12 +41,11 @@ import json
 import subprocess
 import sys
 import time
-from functools import partial
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 import torch
-from sklearn.base import clone
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -56,12 +55,24 @@ from sklearn.metrics import (
     root_mean_squared_error,
 )
 from sklearn.preprocessing import StandardScaler
+from torch import Tensor
 from torch_geometric.datasets import GraphLandDataset
 from torch_geometric.utils import to_undirected
 
 from embedding.graph_data import GraphData, Snapshot
-from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
-from evaluations.neural_models import NodeGraphs, fit_mlp
+from evaluations.baseline_models import (
+    MLP,
+    MLP_EPOCHS,
+    MLP_PATIENCE,
+    SAGE_EPOCHS,
+    SAGE_PATIENCE,
+    Batch,
+    GraphSAGE,
+    LinearModel,
+    Rows,
+    output_dim,
+    raw_feature_preprocessor,
+)
 
 RESULTS_DIR = Path("outputs/graphland")
 PARTS = ("train", "val", "test")
@@ -151,25 +162,6 @@ def metrics(task: str, y: np.ndarray, prediction: np.ndarray, classes=None) -> d
             }
 
 
-def score(task: str, model, y: np.ndarray, prediction: np.ndarray) -> float:
-    return next(iter(metrics(task, y, prediction, getattr(model, "classes_", None)).values()))
-
-
-def snapshot_embeddings(runner, snapshots: dict[str, Snapshot], embedding: str) -> dict:
-    """Embeddings of every node of each part's snapshot. Transductive parts share one array.
-
-    Label-free: each distinct snapshot is embedded once. Task: the labeled train nodes are
-    the context, and the train nodes themselves are embedded out of fold.
-    """
-    embed = runner.label_free if embedding == "label-free" else runner.embed
-    embeddings = per_distinct(snapshots, embed, key=lambda snapshot: id(snapshot.x))
-    if embedding == "task":
-        train = snapshots["train"]
-        nodes = np.flatnonzero(train.part)
-        embeddings["train"][nodes] = runner.out_of_fold(train, nodes)
-    return embeddings
-
-
 def per_distinct(values: dict, function, key=id) -> dict:
     """Apply `function` once per distinct value. Transductive parts share their values."""
     done = {}
@@ -179,55 +171,100 @@ def per_distinct(values: dict, function, key=id) -> dict:
     return {part: done[key(value)] for part, value in values.items()}
 
 
+class NodeGraphs:
+    """Full-batch graphs of a node task: one graph per part; transductive parts share one.
+
+    `features[part]` holds every node of the part's snapshot, `nodes[part]` the nodes that
+    the part scores, and `y[part]` their targets.
+    """
+
+    def __init__(
+        self,
+        features: dict[str, np.ndarray],
+        edge_index: dict[str, Tensor],
+        nodes: dict[str, np.ndarray],
+        y: dict[str, np.ndarray],
+        device: str,
+    ):
+        device = torch.device(device)
+        tensors = {}
+        self.inputs = {}
+        for part in features:
+            if id(features[part]) not in tensors:
+                x = torch.from_numpy(features[part]).to(device)
+                tensors[id(features[part])] = x, edge_index[part].to(device)
+            x, edges = tensors[id(features[part])]
+            self.inputs[part] = (x, edges, torch.as_tensor(nodes[part], device=device))
+        self.y = y
+        self.in_dim = features["train"].shape[1]
+
+    def targets(self, part: str) -> np.ndarray:
+        return self.y[part]
+
+    def batches(self, part: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        yield self.inputs[part], self.y[part]
+
+
 def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     snapshots = data.snapshots
     nodes = {part: np.flatnonzero(snapshot.part) for part, snapshot in snapshots.items()}
     y = {part: snapshot.y[nodes[part]] for part, snapshot in snapshots.items()}
-    val_score = partial(score, data.task)
     result = {part: {"n_nodes": len(y[part])} for part in PARTS}
     result["seconds"] = {}
 
-    def record(part: str, name: str, model, prediction: np.ndarray) -> None:
+    def val_score(model, y_val: np.ndarray, prediction: np.ndarray) -> float:
         classes = getattr(model, "classes_", None)
-        result[part][name] = metrics(data.task, y[part], prediction, classes)
-
-    def baselines(name: str, full: dict[str, np.ndarray], preprocessor) -> None:
-        """Linear, MLP and GraphSAGE models on `full[part]`, the features of all nodes."""
-        x = {part: full[part][nodes[part]] for part in PARTS}
-        train, val = (x["train"], y["train"]), (x["val"], y["val"])
-        for prefix, fit in (("lr", fit_linear), ("mlp", partial(fit_mlp, seed=seed))):
-            start = time.perf_counter()
-            model = fit(clone(preprocessor), regression, train, val, val_score, args.device)
-            result["seconds"][f"{prefix}_{name}"] = time.perf_counter() - start
-            for part in ("val", "test"):
-                record(part, f"{prefix}_{name}", model, predict(model, x[part]))
-        start = time.perf_counter()
-        fitted = clone(preprocessor).fit(x["train"])
-        features = per_distinct(full, lambda array: fitted.transform(array).astype(np.float32))
-        edges = per_distinct({part: s.edge_index for part, s in snapshots.items()}, to_undirected)
-        graphs = NodeGraphs(features, edges, nodes, y, args.device)
-        sage = graphs.fit(regression, val_score, seed)
-        result["seconds"][f"sage_{name}"] = time.perf_counter() - start
-        for part in ("val", "test"):
-            record(part, f"sage_{name}", sage, sage.predict(graphs.batches(part)))
+        return next(iter(metrics(data.task, y_val, prediction, classes).values()))
 
     if args.model == "raw":
-        raw = {part: snapshot.x for part, snapshot in snapshots.items()}
-        baselines("raw_features", raw, raw_feature_preprocessor(data.categorical))
-        return result
+        inputs = "raw_features"
+        features = {part: snapshot.x for part, snapshot in snapshots.items()}
+        preprocessor = raw_feature_preprocessor(data.categorical)
+    else:
+        start = time.perf_counter()
+        for part in ("val", "test"):
+            prediction, classes = runner.predict(snapshots[part])
+            result[part][args.model] = metrics(data.task, y[part], prediction, classes)
+        result["seconds"][args.model] = time.perf_counter() - start
 
-    start = time.perf_counter()
-    for part in ("val", "test"):
-        prediction, classes = runner.predict(snapshots[part])
-        result[part][args.model] = metrics(data.task, y[part], prediction, classes)
-    result["seconds"][args.model] = time.perf_counter() - start
+        start = time.perf_counter()
+        embed = runner.label_free if args.embedding == "label-free" else runner.embed
+        features = per_distinct(snapshots, embed, key=lambda snapshot: id(snapshot.x))
+        if args.embedding == "task":
+            train = nodes["train"]
+            features["train"][train] = runner.out_of_fold(snapshots["train"], train)
+        result["seconds"]["embeddings"] = time.perf_counter() - start
+        result["embedding_dim"] = features["train"].shape[1]
+        inputs = "embeddings"
+        preprocessor = StandardScaler()
 
+    rows = Rows(preprocessor, {part: features[part][nodes[part]] for part in PARTS}, y, args.device)
+    out_dim = output_dim(regression, y["train"])
     start = time.perf_counter()
-    embeddings = snapshot_embeddings(runner, snapshots, args.embedding)
-    result["seconds"]["embeddings"] = time.perf_counter() - start
-    result["embedding_dim"] = embeddings["train"].shape[1]
-    baselines("embeddings", embeddings, StandardScaler())
+    lr = LinearModel(regression).fit(rows, val_score)
+    result["seconds"][f"lr_{inputs}"] = time.perf_counter() - start
+    start = time.perf_counter()
+    mlp = MLP(rows.in_dim, out_dim).to(args.device)
+    mlp.fit(rows, regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
+    start = time.perf_counter()
+    graphs = NodeGraphs(
+        per_distinct(features, lambda array: preprocessor.transform(array).astype(np.float32)),
+        per_distinct({part: s.edge_index for part, s in snapshots.items()}, to_undirected),
+        nodes,
+        y,
+        args.device,
+    )
+    sage = GraphSAGE(graphs.in_dim, out_dim).to(args.device)
+    sage.fit(graphs, regression, val_score, seed, SAGE_EPOCHS, SAGE_PATIENCE)
+    result["seconds"][f"sage_{inputs}"] = time.perf_counter() - start
+
+    for method, model, model_data in (("lr", lr, rows), ("mlp", mlp, rows), ("sage", sage, graphs)):
+        classes = getattr(model, "classes_", None)
+        for part in ("val", "test"):
+            prediction = model.predict(model_data, part)
+            result[part][f"{method}_{inputs}"] = metrics(data.task, y[part], prediction, classes)
     return result
 
 
@@ -240,17 +277,6 @@ def results_path(args: argparse.Namespace) -> Path:
         else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     )
     return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
-
-
-def complete(result: dict, args: argparse.Namespace) -> bool:
-    """A finished run with the current methods. Older lines lack the GraphSAGE baseline."""
-    name = "raw_features" if args.model == "raw" else "embeddings"
-    return "error" not in result and f"sage_{name}" in result["test"]
-
-
-def write_result(path: Path, result: dict) -> None:
-    with path.open("a") as results:
-        results.write(json.dumps(result) + "\n")
 
 
 def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> None:
@@ -270,18 +296,24 @@ def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> 
     except torch.cuda.OutOfMemoryError:
         result["error"] = "OutOfMemoryError"
         print(f"{name} {split} seed {seed}: out of GPU memory", flush=True)
-    write_result(results_path(args), result)
+    with results_path(args).open("a") as results:
+        results.write(json.dumps(result) + "\n")
 
 
 def run(args: argparse.Namespace) -> None:
-    """Run every pending (dataset, split, seed) in its own subprocess."""
+    """Run every pending (dataset, split, seed) in its own subprocess.
+
+    A run is done when its line has no error and has the GraphSAGE baseline, which older
+    lines lack.
+    """
     path = results_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
+    sage = "sage_raw_features" if args.model == "raw" else "sage_embeddings"
     done = set()
     if path.exists():
         for line in path.read_text().splitlines():
             result = json.loads(line)
-            if complete(result, args):
+            if "error" not in result and sage in result["test"]:
                 done.add((result["dataset"], result["split"], result["seed"]))
 
     names = args.names or [name for size in args.sizes for name in DATASET_SIZES[size]]
@@ -297,7 +329,8 @@ def run(args: argparse.Namespace) -> None:
                 if code != 0:
                     print(f"{name} {split} seed {seed}: exit code {code}", flush=True)
                     error = {"dataset": name, "split": split, "seed": seed}
-                    write_result(path, {**error, "error": f"exit code {code}"})
+                    with path.open("a") as results:
+                        results.write(json.dumps({**error, "error": f"exit code {code}"}) + "\n")
 
 
 if __name__ == "__main__":
