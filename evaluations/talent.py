@@ -1,4 +1,4 @@
-"""Evaluate TabICLv2 and two linear baselines on the TALENT benchmark.
+"""Evaluate TabICLv2 and linear and MLP baselines on the TALENT benchmark.
 
 TabICL follows the protocol of TALENT's `tabicl_v2` method (`SklearnFoundationMethod`):
 - The train split (64%) is the context. TabICL does not use the val split.
@@ -7,23 +7,27 @@ TabICL follows the protocol of TALENT's `tabicl_v2` method (`SklearnFoundationMe
 - Regression targets are standardized with train statistics. RMSE and MAE use the original scale.
 - TabICL uses 32 estimators, AMP, and `random_state` = seed. TALENT runs seeds 0 to 14.
 
-The linear baselines (logistic regression or ridge) use the same preprocessed data:
-- LR on TabICL embeddings. The embeddings are the decoder input of TabICL, standardized.
-  With `--embedding label-free` (default), no task labels are used: feature columns act as
-  pseudo-targets, and all rows are embedded out of fold (see embedding/pseudo_targets.py).
-  With `--embedding task`, the train rows and labels are the context, and the train rows
-  are embedded out of fold.
-- LR on raw features: numerical features get a quantile transform to a normal distribution,
-  and categorical features get one-hot encoding. Both are fit on train.
-- The val split selects the regularization by accuracy or RMSE, as in TALENT tuning.
+The baselines are a linear model (logistic regression or ridge) and a two-layer MLP, on
+the same preprocessed data:
+- On TabICL embeddings (`--model tabicl`). The embeddings are the decoder input of TabICL,
+  standardized. With `--embedding label-free` (default), no task labels are used: feature
+  columns act as pseudo-targets, and all rows are embedded out of fold (see
+  embedding/label_free.py). With `--embedding task`, the train rows and labels are the
+  context, and the train rows are embedded out of fold.
+- On raw features (`--model raw`): numerical features get a quantile transform to a normal
+  distribution, and categorical features get one-hot encoding. Both are fit on train.
+- The val split selects the regularization or learning rate by accuracy or RMSE, as in
+  TALENT tuning.
 
 A run that goes out of GPU memory writes an error line and the next dataset starts.
 
 Run from the repository root:
-    uv run python -m evaluations.talent --sizes small --n-seeds 1
+    uv run python -m evaluations.talent --model tabicl --sizes small --n-seeds 1
+    uv run python -m evaluations.talent --model raw --sizes small --n-seeds 1
 """
 
 import argparse
+import functools
 import json
 import time
 import urllib.request
@@ -51,11 +55,15 @@ from embedding.use_tabicl import (
     predict_with_embeddings,
 )
 from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
+from evaluations.neural_models import fit_mlp
 
 TALENT_URL = "https://huggingface.co/datasets/LAMDA-Tabular/TALENT/resolve/main/dataset-latest.zip"
 TALENT_DIR = Path("data/talent")
 RESULTS_DIR = Path("outputs/talent")
-MODELS = ("tabicl", "lr_tabicl_embeddings", "lr_raw_features")
+MODELS = {
+    "tabicl": ("tabicl", "lr_tabicl_embeddings", "mlp_tabicl_embeddings"),
+    "raw": ("lr_raw_features", "mlp_raw_features"),
+}
 SMALL_MAX_TRAIN_ROWS = 10_000
 PARTS = ("train", "val", "test")
 CATEGORICAL_NAN = ["nan", "NaN", "", "None"]
@@ -190,22 +198,31 @@ def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
         )
         return np.split(embeddings, np.cumsum([len(train[1]), len(val[1])]))
 
-    def lr_on_tabicl_embeddings() -> np.ndarray:
+    def embeddings() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         embed = task_embeddings if args.embedding == "task" else label_free
-        train_embeddings, val_embeddings, test_embeddings = embed()
-        linear = fit_linear(
-            StandardScaler(),
-            regression,
-            (train_embeddings, train[1]),
-            (val_embeddings, val[1]),
-            val_score,
-        )
-        return predict(linear, test_embeddings)
+        return embed()
 
-    def lr_on_raw_features() -> np.ndarray:
+    def on_embeddings(fit) -> np.ndarray:
+        train_embeddings, val_embeddings, test_embeddings = embeddings()
+        train_val = (train_embeddings, train[1]), (val_embeddings, val[1])
+        return predict(fit(StandardScaler(), regression, *train_val, val_score), test_embeddings)
+
+    def on_raw_features(fit) -> np.ndarray:
         preprocessor = raw_feature_preprocessor(data.categorical)
-        return predict(fit_linear(preprocessor, regression, train, val, val_score), test[0])
+        return predict(fit(preprocessor, regression, train, val, val_score), test[0])
 
+    if args.model == "tabicl":
+        embeddings = functools.cache(embeddings)
+        methods = {
+            "tabicl": tabicl,
+            "lr_tabicl_embeddings": partial(on_embeddings, fit_linear),
+            "mlp_tabicl_embeddings": partial(on_embeddings, partial(fit_mlp, seed=seed)),
+        }
+    else:
+        methods = {
+            "lr_raw_features": partial(on_raw_features, fit_linear),
+            "mlp_raw_features": partial(on_raw_features, partial(fit_mlp, seed=seed)),
+        }
     result = {
         "dataset": name,
         "task": data.task,
@@ -213,11 +230,7 @@ def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
         "n_train": len(train[1]),
         "n_test": len(test[1]),
     }
-    for model_name, fit_predict in (
-        ("tabicl", tabicl),
-        ("lr_tabicl_embeddings", lr_on_tabicl_embeddings),
-        ("lr_raw_features", lr_on_raw_features),
-    ):
+    for model_name, fit_predict in methods.items():
         start = time.perf_counter()
         prediction = fit_predict()
         result[model_name] = {
@@ -241,6 +254,8 @@ def select_datasets(names: list[str] | None, sizes: list[str]) -> list[str]:
 
 
 def results_path(args: argparse.Namespace) -> Path:
+    if args.model == "raw":
+        return RESULTS_DIR / "raw.jsonl"
     embedding = (
         f"embedding{args.embedding_estimators}"
         if args.embedding == "task"
@@ -266,7 +281,8 @@ def run(names: list[str], args: argparse.Namespace) -> None:
             try:
                 result = evaluate(name, seed, args)
                 metric = "rmse" if result["task"] == "regression" else "accuracy"
-                scores = "  ".join(f"{model} {result[model][metric]:.4f}" for model in MODELS)
+                models = MODELS[args.model]
+                scores = "  ".join(f"{model} {result[model][metric]:.4f}" for model in models)
                 print(f"{name} seed {seed} {metric}: {scores}", flush=True)
             except torch.cuda.OutOfMemoryError:
                 result = {"dataset": name, "seed": seed, "error": "OutOfMemoryError"}
@@ -278,6 +294,7 @@ def run(names: list[str], args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model", choices=list(MODELS), required=True)
     parser.add_argument("--sizes", nargs="+", choices=["small", "large"], default=["small"])
     parser.add_argument("--datasets", nargs="+")
     parser.add_argument("--embedding", choices=["label-free", "task"], default="label-free")

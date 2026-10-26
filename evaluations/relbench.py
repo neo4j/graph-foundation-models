@@ -1,4 +1,4 @@
-"""Evaluate a foundation model and two linear baselines on RelBench entity tasks.
+"""Evaluate a foundation model and its baselines on RelBench entity tasks.
 
 An example is an entity at a timestamp, and its target comes from later database rows. Each
 model sees only rows dated before the example's timestamp:
@@ -9,23 +9,28 @@ model sees only rows dated before the example's timestamp:
   context and query examples, with the features of all tables padded into one matrix.
 - Kumo Relational samples the same kind of neighborhoods itself.
 
-Three methods are scored on the val and test examples with the RelBench metrics (ROC-AUC
+The methods are scored on the val and test examples with the RelBench metrics (ROC-AUC
 for binary classification, MAE for regression; nMAE divides by the train target std):
 - The foundation model end to end, with at most --context-size train examples as context.
-- A linear model on embeddings of the examples (label-free by default, see
-  embedding/label_free.py; out of fold with all examples of an entity in one fold).
-- A linear model on the entity attributes.
+- A linear model and a two-layer MLP on embeddings of the examples (label-free by default,
+  see embedding/label_free.py; out of fold with all examples of an entity in one fold), or
+  on the entity attributes (`--model raw`, no foundation model).
+- A two-layer GraphSAGE on the time-respecting neighborhoods of the examples, with the
+  padded features of all tables, like GraphPFN sees them. With `--model raw` the entity
+  node has its attributes; otherwise it has the example's embedding.
 A task whose entity table has no usable column (only names, free text or identifiers) gets an
-error line, because the last two methods are undefined for it. The task lists leave out the
+error line, because the baselines are undefined for it. The task lists leave out the
 known cases: rel-trial/site-success, rel-avito/user-visits, rel-avito/user-clicks,
 rel-stack/user-engagement, rel-stack/user-badge, rel-amazon/user-churn and rel-amazon/user-ltv.
 
 Train examples are capped at --max-examples (random). Val and test are used in full. The val
-examples select the regularization of the linear models, so only the test scores are
-unbiased. One line per task and seed goes to a file in outputs/relbench; finished runs are
-skipped. Each run is a subprocess, and a run that fails writes an error line.
+examples select the regularization or learning rate of the baselines and stop their
+training early, so only the test scores are unbiased. One line per task and seed goes to a
+file in outputs/relbench; finished runs are skipped. Each run is a subprocess, and a run that
+fails writes an error line.
 
 Run from the repository root:
+    uv run python -m evaluations.relbench --model raw
     uv run python -m evaluations.relbench --model tabicl --tasks rel-f1/driver-dnf
     uv run --project envs/graphpfn python -m evaluations.relbench --model graphpfn
     uv run --project envs/kumo python -m evaluations.relbench --model kumo
@@ -37,12 +42,14 @@ import json
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 
 import numpy as np
 import relbench
 import torch
+from sklearn.base import clone
 from sklearn.metrics import (
     average_precision_score,
     mean_absolute_error,
@@ -51,10 +58,27 @@ from sklearn.metrics import (
     root_mean_squared_error,
 )
 from sklearn.preprocessing import StandardScaler
+from torch_geometric.utils import to_undirected
 
 from embedding.label_free import select_pseudo_targets
-from embedding.relational_data import Examples, RelationalTask, Table, typed_columns
+from embedding.relational_data import (
+    Examples,
+    PaddedFeatures,
+    RelationalTask,
+    Subgraph,
+    Table,
+    TemporalSampler,
+    typed_columns,
+)
 from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
+from evaluations.neural_models import (
+    Batch,
+    Batches,
+    GraphSAGE,
+    NeuralModel,
+    fit_mlp,
+    fit_neural,
+)
 
 RESULTS_DIR = Path("outputs/relbench")
 PARTS = ("train", "val", "test")
@@ -80,6 +104,8 @@ TASK_SIZES = {
 }
 DEFAULT_ESTIMATORS = {"tabicl": 32, "graphpfn": 10, "kumo": 8}
 DEFAULT_CONTEXT_SIZE = {"tabicl": 10_000, "graphpfn": 1_000, "kumo": 10_000}
+RELATIONAL_BATCH = 512
+RELATIONAL_EPOCHS, RELATIONAL_PATIENCE = 20, 5
 
 
 def load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -> RelationalTask:
@@ -142,17 +168,111 @@ def score(task: RelationalTask, _model, y: np.ndarray, prediction: np.ndarray) -
     return -value if task.task == "regression" else value
 
 
-def evaluate(data: RelationalTask, runner, args: argparse.Namespace) -> dict:
+class RelationalGraphs:
+    """Mini-batch GraphSAGE on a relational task.
+
+    A batch holds the time-respecting neighborhoods of some examples (see
+    `embedding.relational_data`), with the entity rows as the output nodes and the padded
+    features of all tables, preprocessed as the raw features are. With `embeddings`, the
+    entity node of each example gets the example's embedding instead of its raw features.
+    """
+
+    def __init__(
+        self,
+        data: RelationalTask,
+        num_neighbors: list[int],
+        embeddings: dict[str, np.ndarray] | None,
+        device: str,
+    ):
+        self.entity_table = data.entity_table
+        self.num_neighbors = num_neighbors
+        self.device = torch.device(device)
+        self.examples, self.rows = data.stacked()
+        self.sampler = TemporalSampler(data.tables)
+        self.padded = PaddedFeatures(data.tables)
+        X = self.features(self.rows["train"])[1]
+        self.preprocessor = raw_feature_preprocessor(self.padded.categorical).fit(X)
+        self.in_dim = self.preprocessor.transform(X[:1]).shape[1]
+        self.embeddings = None
+        if embeddings is not None:
+            scaler = StandardScaler().fit(embeddings["train"])
+            scaled = [scaler.transform(embeddings[part]) for part in data.examples]
+            self.embeddings = np.concatenate(scaled).astype(np.float32)
+
+    def features(self, rows: np.ndarray) -> tuple[Subgraph, np.ndarray]:
+        times = self.examples.time[rows]
+        subgraph = self.sampler.sample(
+            self.entity_table, self.examples.entity[rows], times, self.num_neighbors
+        )
+        return subgraph, self.padded.features(subgraph, times)
+
+    def batches(self, part: str, shuffle: bool = False, seed: int = 0) -> Batches:
+        rows = self.rows[part]
+
+        def generate() -> Iterable[Batch]:
+            order = np.random.default_rng(seed).permutation(rows) if shuffle else rows
+            for start in range(0, len(rows), RELATIONAL_BATCH):
+                batch = order[start : start + RELATIONAL_BATCH]
+                subgraph, X = self.features(batch)
+                x = torch.from_numpy(self.preprocessor.transform(X).astype(np.float32))
+                edge_index = to_undirected(torch.from_numpy(subgraph.edge_index))
+                inputs = [x, edge_index, torch.arange(len(batch))]
+                if self.embeddings is not None:
+                    inputs.append(torch.from_numpy(self.embeddings[batch]))
+                yield tuple(tensor.to(self.device) for tensor in inputs), self.examples.y[batch]
+
+        return generate
+
+    def fit(self, regression: bool, score: Callable, seed: int) -> NeuralModel:
+        entity_dim = None if self.embeddings is None else self.embeddings.shape[1]
+        return fit_neural(
+            lambda out_dim: GraphSAGE(self.in_dim, out_dim, entity_dim),
+            regression,
+            self.batches("train", shuffle=True, seed=seed),
+            self.batches("val"),
+            self.examples.y[self.rows["train"]],
+            self.examples.y[self.rows["val"]],
+            score,
+            self.device,
+            seed,
+            RELATIONAL_EPOCHS,
+            RELATIONAL_PATIENCE,
+        )
+
+
+def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     y = {part: data.examples[part].y for part in PARTS}
-    x = {part: data.X[data.examples[part].entity] for part in PARTS}
     val_score = partial(score, data)
     result = {part: {"n_examples": len(y[part])} for part in PARTS}
+    result["seconds"] = {}
+
+    def baselines(name: str, x: dict[str, np.ndarray], preprocessor, embeddings) -> None:
+        """Linear, MLP and GraphSAGE models. `x[part]` are the features of the examples."""
+        train, val = (x["train"], y["train"]), (x["val"], y["val"])
+        for prefix, fit in (("lr", fit_linear), ("mlp", partial(fit_mlp, seed=seed))):
+            start = time.perf_counter()
+            model = fit(clone(preprocessor), regression, train, val, val_score, args.device)
+            result["seconds"][f"{prefix}_{name}"] = time.perf_counter() - start
+            for part in ("val", "test"):
+                result[part][f"{prefix}_{name}"] = metrics(data, y[part], predict(model, x[part]))
+        start = time.perf_counter()
+        graphs = RelationalGraphs(data, args.num_neighbors, embeddings, args.device)
+        sage = graphs.fit(regression, val_score, seed)
+        result["seconds"][f"sage_{name}"] = time.perf_counter() - start
+        for part in ("val", "test"):
+            prediction = sage.predict(graphs.batches(part))
+            result[part][f"sage_{name}"] = metrics(data, y[part], prediction)
+
+    if args.model == "raw":
+        x = {part: data.X[data.examples[part].entity] for part in PARTS}
+        baselines("raw_features", x, raw_feature_preprocessor(data.categorical), None)
+        return result
 
     start = time.perf_counter()
     for part in ("val", "test"):
         result[part][args.model] = metrics(data, y[part], runner.predict(part))
-    result["seconds"] = {args.model: time.perf_counter() - start}
+    result["seconds"][args.model] = time.perf_counter() - start
 
     start = time.perf_counter()
     if args.embedding == "task":
@@ -161,35 +281,15 @@ def evaluate(data: RelationalTask, runner, args: argparse.Namespace) -> dict:
             embeddings[part] = runner.embed(part)
     else:
         embeddings = runner.label_free()
-    linear = fit_linear(
-        StandardScaler(),
-        regression,
-        (embeddings["train"], y["train"]),
-        (embeddings["val"], y["val"]),
-        val_score,
-        args.device,
-    )
-    result["seconds"]["lr_embeddings"] = time.perf_counter() - start
+    result["seconds"]["embeddings"] = time.perf_counter() - start
     result["embedding_dim"] = embeddings["train"].shape[1]
-
-    start = time.perf_counter()
-    raw = fit_linear(
-        raw_feature_preprocessor(data.categorical),
-        regression,
-        (x["train"], y["train"]),
-        (x["val"], y["val"]),
-        val_score,
-        args.device,
-    )
-    result["seconds"]["lr_raw_features"] = time.perf_counter() - start
-
-    for part in ("val", "test"):
-        result[part]["lr_embeddings"] = metrics(data, y[part], predict(linear, embeddings[part]))
-        result[part]["lr_raw_features"] = metrics(data, y[part], predict(raw, x[part]))
+    baselines("embeddings", embeddings, StandardScaler(), embeddings)
     return result
 
 
 def results_path(args: argparse.Namespace) -> Path:
+    if args.model == "raw":
+        return RESULTS_DIR / "raw.jsonl"
     embedding = (
         f"embedding{args.embedding_estimators}"
         if args.embedding == "task"
@@ -211,9 +311,12 @@ def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
         print(f"{name}: no usable column in the entity table", flush=True)
         write_result(results_path(args), {**result, "error": "no usable entity column"})
         return
-    runner = importlib.import_module(f"embedding.use_{args.model}").RelBenchRunner(data, args, seed)
+    runner = None
+    if args.model != "raw":
+        module = importlib.import_module(f"embedding.use_{args.model}")
+        runner = module.RelBenchRunner(data, args, seed)
     try:
-        result.update(evaluate(data, runner, args))
+        result.update(evaluate(data, runner, args, seed))
         scores = "  ".join(
             f"{model} {next(iter(values.values())):.4f}"
             for model, values in result["test"].items()
@@ -251,7 +354,7 @@ def run(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", choices=list(DEFAULT_ESTIMATORS), required=True)
+    parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
     parser.add_argument("--sizes", nargs="+", choices=list(TASK_SIZES), default=["small"])
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--run", nargs=2, metavar=("TASK", "SEED"), help=argparse.SUPPRESS)
@@ -267,9 +370,9 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
     if args.n_estimators is None:
-        args.n_estimators = DEFAULT_ESTIMATORS[args.model]
+        args.n_estimators = DEFAULT_ESTIMATORS.get(args.model)
     if args.context_size is None:
-        args.context_size = DEFAULT_CONTEXT_SIZE[args.model]
+        args.context_size = DEFAULT_CONTEXT_SIZE.get(args.model)
     if args.run:
         evaluate_run(args.run[0], int(args.run[1]), args)
     else:

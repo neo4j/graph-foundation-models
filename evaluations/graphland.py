@@ -1,12 +1,14 @@
-"""Evaluate a foundation model and two linear baselines on GraphLand datasets.
+"""Evaluate a foundation model and its baselines on GraphLand datasets.
 
 The foundation model is TabICL, which sees the node features only, GraphPFN, which sees the
 features and the graph, or Kumo Relational, which sees the graph as a nodes table and an edges
-table. Three methods are scored on the val and test nodes with the GraphLand metrics (average
+table. The methods are scored on the val and test nodes with the GraphLand metrics (average
 precision for binary, accuracy for multiclass, R² for regression):
 - The foundation model end to end, with the labeled train nodes as context.
-- A linear model on node embeddings of the foundation model.
-- A linear model on the raw node features.
+- A linear model, a two-layer MLP and a two-layer GraphSAGE on node embeddings of the
+  foundation model (`--model tabicl|graphpfn|kumo`).
+- The same three models on the raw node features (`--model raw`, no foundation model).
+The GraphSAGE models see every node of the graph, with the edges made undirected.
 
 Embeddings come from the target token of a query node, which is the input of the prediction
 head. Two methods:
@@ -19,14 +21,15 @@ inductive: three snapshots of a growing graph. Each node is predicted and embedd
 snapshot of its part, with the labeled train nodes of that snapshot as context, and the
 feature transforms are fit on the train snapshot.
 
-The val nodes select the regularization of the linear models, so only the test scores are
-unbiased. One line per dataset, split and seed is appended to a file in outputs/graphland,
-and finished runs are skipped. Each run is a subprocess, because DGL can end the process
-when the GPU runs out of memory. A run that fails writes an error line, and the next run
-starts. Datasets are grouped by size: small (at most 60K nodes and 1M edges), large (at
-most 170K nodes), huge (over 1M nodes).
+The val nodes select the regularization or learning rate of the baselines and stop their
+training early, so only the test scores are unbiased. One line per dataset, split and seed
+is appended to a file in outputs/graphland, and finished runs are skipped. Each run is a
+subprocess, because DGL can end the process when the GPU runs out of memory. A run that
+fails writes an error line, and the next run starts. Datasets are grouped by size: small (at
+most 60K nodes and 1M edges), large (at most 170K nodes), huge (over 1M nodes).
 
 Run from the repository root:
+    uv run python -m evaluations.graphland --model raw
     uv run python -m evaluations.graphland --model tabicl --names tolokers-2 --splits RL
     uv run --project envs/graphpfn python -m evaluations.graphland --model graphpfn
     uv run --project envs/kumo python -m evaluations.graphland --model kumo
@@ -43,6 +46,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from sklearn.base import clone
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -53,9 +57,11 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 from torch_geometric.datasets import GraphLandDataset
+from torch_geometric.utils import to_undirected
 
 from embedding.graph_data import GraphData, Snapshot
 from evaluations.linear_models import fit_linear, predict, raw_feature_preprocessor
+from evaluations.neural_models import NodeGraphs, fit_mlp
 
 RESULTS_DIR = Path("outputs/graphland")
 PARTS = ("train", "val", "test")
@@ -149,73 +155,85 @@ def score(task: str, model, y: np.ndarray, prediction: np.ndarray) -> float:
     return next(iter(metrics(task, y, prediction, getattr(model, "classes_", None)).values()))
 
 
-def task_embeddings(runner, snapshots: dict[str, Snapshot]) -> dict[str, np.ndarray]:
-    train = snapshots["train"]
-    embeddings = {"train": runner.out_of_fold(train, np.flatnonzero(train.part))}
-    for part in ("val", "test"):
-        embeddings[part] = runner.embed(snapshots[part])[snapshots[part].part]
+def snapshot_embeddings(runner, snapshots: dict[str, Snapshot], embedding: str) -> dict:
+    """Embeddings of every node of each part's snapshot. Transductive parts share one array.
+
+    Label-free: each distinct snapshot is embedded once. Task: the labeled train nodes are
+    the context, and the train nodes themselves are embedded out of fold.
+    """
+    embed = runner.label_free if embedding == "label-free" else runner.embed
+    embeddings = per_distinct(snapshots, embed, key=lambda snapshot: id(snapshot.x))
+    if embedding == "task":
+        train = snapshots["train"]
+        nodes = np.flatnonzero(train.part)
+        embeddings["train"][nodes] = runner.out_of_fold(train, nodes)
     return embeddings
 
 
-def label_free_embeddings(runner, snapshots: dict[str, Snapshot]) -> dict[str, np.ndarray]:
-    """Embed each distinct snapshot once. Transductive splits share one snapshot."""
-    embedded = {}
-    embeddings = {}
-    for part, snapshot in snapshots.items():
-        if id(snapshot.x) not in embedded:
-            embedded[id(snapshot.x)] = runner.label_free(snapshot)
-        embeddings[part] = embedded[id(snapshot.x)][snapshot.part]
-    return embeddings
+def per_distinct(values: dict, function, key=id) -> dict:
+    """Apply `function` once per distinct value. Transductive parts share their values."""
+    done = {}
+    for value in values.values():
+        if key(value) not in done:
+            done[key(value)] = function(value)
+    return {part: done[key(value)] for part, value in values.items()}
 
 
-def evaluate(data: GraphData, runner, args: argparse.Namespace) -> dict:
+def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
-    x = {part: snapshot.x[snapshot.part] for part, snapshot in data.snapshots.items()}
-    y = {part: snapshot.y[snapshot.part] for part, snapshot in data.snapshots.items()}
+    snapshots = data.snapshots
+    nodes = {part: np.flatnonzero(snapshot.part) for part, snapshot in snapshots.items()}
+    y = {part: snapshot.y[nodes[part]] for part, snapshot in snapshots.items()}
     val_score = partial(score, data.task)
     result = {part: {"n_nodes": len(y[part])} for part in PARTS}
+    result["seconds"] = {}
+
+    def record(part: str, name: str, model, prediction: np.ndarray) -> None:
+        classes = getattr(model, "classes_", None)
+        result[part][name] = metrics(data.task, y[part], prediction, classes)
+
+    def baselines(name: str, full: dict[str, np.ndarray], preprocessor) -> None:
+        """Linear, MLP and GraphSAGE models on `full[part]`, the features of all nodes."""
+        x = {part: full[part][nodes[part]] for part in PARTS}
+        train, val = (x["train"], y["train"]), (x["val"], y["val"])
+        for prefix, fit in (("lr", fit_linear), ("mlp", partial(fit_mlp, seed=seed))):
+            start = time.perf_counter()
+            model = fit(clone(preprocessor), regression, train, val, val_score, args.device)
+            result["seconds"][f"{prefix}_{name}"] = time.perf_counter() - start
+            for part in ("val", "test"):
+                record(part, f"{prefix}_{name}", model, predict(model, x[part]))
+        start = time.perf_counter()
+        fitted = clone(preprocessor).fit(x["train"])
+        features = per_distinct(full, lambda array: fitted.transform(array).astype(np.float32))
+        edges = per_distinct({part: s.edge_index for part, s in snapshots.items()}, to_undirected)
+        graphs = NodeGraphs(features, edges, nodes, y, args.device)
+        sage = graphs.fit(regression, val_score, seed)
+        result["seconds"][f"sage_{name}"] = time.perf_counter() - start
+        for part in ("val", "test"):
+            record(part, f"sage_{name}", sage, sage.predict(graphs.batches(part)))
+
+    if args.model == "raw":
+        raw = {part: snapshot.x for part, snapshot in snapshots.items()}
+        baselines("raw_features", raw, raw_feature_preprocessor(data.categorical))
+        return result
 
     start = time.perf_counter()
     for part in ("val", "test"):
-        prediction, classes = runner.predict(data.snapshots[part])
+        prediction, classes = runner.predict(snapshots[part])
         result[part][args.model] = metrics(data.task, y[part], prediction, classes)
-    result["seconds"] = {args.model: time.perf_counter() - start}
+    result["seconds"][args.model] = time.perf_counter() - start
 
     start = time.perf_counter()
-    embed = task_embeddings if args.embedding == "task" else label_free_embeddings
-    embeddings = embed(runner, data.snapshots)
-    linear = fit_linear(
-        StandardScaler(),
-        regression,
-        (embeddings["train"], y["train"]),
-        (embeddings["val"], y["val"]),
-        val_score,
-        args.device,
-    )
-    result["seconds"]["lr_embeddings"] = time.perf_counter() - start
+    embeddings = snapshot_embeddings(runner, snapshots, args.embedding)
+    result["seconds"]["embeddings"] = time.perf_counter() - start
     result["embedding_dim"] = embeddings["train"].shape[1]
-
-    start = time.perf_counter()
-    raw = fit_linear(
-        raw_feature_preprocessor(data.categorical),
-        regression,
-        (x["train"], y["train"]),
-        (x["val"], y["val"]),
-        val_score,
-        args.device,
-    )
-    result["seconds"]["lr_raw_features"] = time.perf_counter() - start
-
-    classes = getattr(linear, "classes_", None)
-    for part in ("val", "test"):
-        prediction = predict(linear, embeddings[part])
-        result[part]["lr_embeddings"] = metrics(data.task, y[part], prediction, classes)
-        prediction = predict(raw, x[part])
-        result[part]["lr_raw_features"] = metrics(data.task, y[part], prediction, classes)
+    baselines("embeddings", embeddings, StandardScaler())
     return result
 
 
 def results_path(args: argparse.Namespace) -> Path:
+    if args.model == "raw":
+        return RESULTS_DIR / "raw.jsonl"
     embedding = (
         f"embedding{args.embedding_estimators}"
         if args.embedding == "task"
@@ -231,10 +249,12 @@ def write_result(path: Path, result: dict) -> None:
 
 def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> None:
     data = load_graphland(name, split)
-    runner = importlib.import_module(f"embedding.use_{args.model}").Runner(data, args, seed)
+    runner = None
+    if args.model != "raw":
+        runner = importlib.import_module(f"embedding.use_{args.model}").Runner(data, args, seed)
     result = {"dataset": name, "split": split, "task": data.task, "seed": seed}
     try:
-        result.update(evaluate(data, runner, args))
+        result.update(evaluate(data, runner, args, seed))
         scores = "  ".join(
             f"{model} {next(iter(values.values())):.4f}"
             for model, values in result["test"].items()
@@ -276,7 +296,7 @@ def run(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", choices=list(DEFAULT_ESTIMATORS), required=True)
+    parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
     parser.add_argument("--sizes", nargs="+", choices=list(DATASET_SIZES), default=["small"])
     parser.add_argument("--names", nargs="+")
     parser.add_argument("--splits", nargs="+", default=["RL", "THI"])
@@ -292,7 +312,7 @@ if __name__ == "__main__":
     parser.add_argument("--context-size", type=int, default=10_000)
     args = parser.parse_args()
     if args.n_estimators is None:
-        args.n_estimators = DEFAULT_ESTIMATORS[args.model]
+        args.n_estimators = DEFAULT_ESTIMATORS.get(args.model)
     if args.run:
         evaluate_run(args.run[0], args.run[1], int(args.run[2]), args)
     else:

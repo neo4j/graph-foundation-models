@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, QuantileTransformer
 from torch.nn.functional import cross_entropy
 
@@ -21,13 +23,18 @@ PREDICT_ROWS = 65536
 def raw_feature_preprocessor(categorical: np.ndarray) -> ColumnTransformer:
     """Map numerical features to a normal distribution. One-hot encode categorical features.
 
-    Many numerical features have a heavy tail. Linear models fail on them as they are.
+    Many numerical features have a heavy tail. Linear models fail on them as they are. A
+    missing numerical value gets the median and a missing indicator; a missing category is
+    its own category.
     """
     return ColumnTransformer(
         [
             (
                 "numerical",
-                QuantileTransformer(output_distribution="normal", random_state=0),
+                make_pipeline(
+                    SimpleImputer(strategy="median", add_indicator=True),
+                    QuantileTransformer(output_distribution="normal", random_state=0),
+                ),
                 np.flatnonzero(~categorical),
             ),
             ("categorical", OneHotEncoder(handle_unknown="ignore"), np.flatnonzero(categorical)),

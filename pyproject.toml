@@ -10,6 +10,7 @@ dependencies = [
     "tabicl==2.2.0",
     "pandas==3.0.6",
     "torch_geometric==2.8.1",
+    "relbench==3.0.2",
 ]
 
 [build-system]
