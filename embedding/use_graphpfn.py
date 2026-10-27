@@ -252,7 +252,7 @@ class Runner:
         )
 
     def predict(self, snapshot: Snapshot) -> tuple[np.ndarray, np.ndarray | None]:
-        prediction = self.run(snapshot, self.n_members)[0][snapshot.part]
+        prediction = self.run(snapshot, self.n_members)[0][snapshot.split_mask]
         classes = None if self.data.n_classes is None else np.arange(self.data.n_classes)
         return prediction, classes
 
@@ -367,14 +367,14 @@ class RelBenchRunner:
         ]
         return tuple(np.concatenate(values) for values in zip(*outputs, strict=True))
 
-    def predict(self, part: str) -> np.ndarray:
+    def predict(self, split: str) -> np.ndarray:
         context = self.context(self.rows["train"])
-        query = self.rows[part]
+        query = self.rows[split]
         return self.batches(context, query, self.y, self.data.n_classes, self.args.n_estimators)[0]
 
-    def embed(self, part: str) -> np.ndarray:
+    def embed(self, split: str) -> np.ndarray:
         context = self.context(self.rows["train"])
-        query = self.rows[part]
+        query = self.rows[split]
         members = self.args.embedding_estimators
         return self.batches(context, query, self.y, self.data.n_classes, members)[1]
 
@@ -410,4 +410,4 @@ class RelBenchRunner:
             y, n_classes = pseudo_target_values(X[self.entity], target)
             embeddings.append(self.out_of_fold(rows, y, n_classes, offset + target.column))
         embeddings = np.concatenate(embeddings, axis=1)
-        return {part: embeddings[rows] for part, rows in self.rows.items()}
+        return {split: embeddings[rows] for split, rows in self.rows.items()}

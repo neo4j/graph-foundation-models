@@ -1,6 +1,6 @@
 """Baseline models: a linear model, a two-layer MLP and a two-layer GraphSAGE.
 
-Each model reads its data from an object with `targets(part)` and `batches(part, rng)`. A
+Each model reads its data from an object with `targets(split)` and `batches(split, rng)`. A
 batch is the model inputs and the targets of the rows (or nodes) the model outputs. `Rows`
 holds preprocessed rows; the graph benchmarks define their own graph objects.
 
@@ -72,24 +72,24 @@ def output_dim(regression: bool, y_train: np.ndarray) -> int:
 
 
 class Rows:
-    """The rows of each part after a preprocessor fit on the train rows, on the device."""
+    """The rows of each split after a preprocessor fit on the train rows, on the device."""
 
     def __init__(
         self, preprocessor, X: dict[str, np.ndarray], y: dict[str, np.ndarray], device: str
     ):
         preprocessor.fit(X["train"])
         self.x = {
-            part: torch.from_numpy(preprocessor.transform(rows).astype(np.float32)).to(device)
-            for part, rows in X.items()
+            split: torch.from_numpy(preprocessor.transform(rows).astype(np.float32)).to(device)
+            for split, rows in X.items()
         }
         self.y = y
         self.in_dim = self.x["train"].shape[1]
 
-    def targets(self, part: str) -> np.ndarray:
-        return self.y[part]
+    def targets(self, split: str) -> np.ndarray:
+        return self.y[split]
 
-    def batches(self, part: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
-        x, y = self.x[part], self.y[part]
+    def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        x, y = self.x[split], self.y[split]
         order = rng.permutation(len(x)) if rng is not None else np.arange(len(x))
         for start in range(0, len(x), BATCH_ROWS):
             rows = order[start : start + BATCH_ROWS]
@@ -144,8 +144,8 @@ class LinearModel:
         return weight.detach(), bias.detach()
 
     @torch.no_grad()
-    def predict(self, rows: Rows, part: str) -> np.ndarray:
-        x = rows.x[part]
+    def predict(self, rows: Rows, split: str) -> np.ndarray:
+        x = rows.x[split]
         outputs = []
         for start in range(0, len(x), PREDICT_ROWS):
             logits = x[start : start + PREDICT_ROWS] @ self.weight + self.bias
@@ -222,10 +222,10 @@ class Model(nn.Module):
         )
 
     @torch.no_grad()
-    def predict(self, data, part: str) -> np.ndarray:
+    def predict(self, data, split: str) -> np.ndarray:
         self.eval()
         outputs = []
-        for inputs, _ in data.batches(part):
+        for inputs, _ in data.batches(split):
             output = self(*inputs)
             if self.regression:
                 output = output.squeeze(1) * self.y_std + self.y_mean

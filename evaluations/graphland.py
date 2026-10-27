@@ -16,21 +16,21 @@ head. Two methods:
   every node is embedded out of fold. The linear model is then a probe of the embeddings.
 - task: the labeled train nodes are the context. Train nodes are embedded out of fold.
 
-The splits RL, RH and TH are transductive: one graph, and all nodes are in it. THI is
+The split types RL, RH and TH are transductive: one graph, and all nodes are in it. THI is
 inductive: three snapshots of a growing graph. Each node is predicted and embedded in the
-snapshot of its part, with the labeled train nodes of that snapshot as context, and the
+snapshot of its split, with the labeled train nodes of that snapshot as context, and the
 feature transforms are fit on the train snapshot.
 
 The val nodes select the regularization or learning rate of the baselines and stop their
-training early, so only the test scores are unbiased. One line per dataset, split and seed
-is appended to a file in outputs/graphland, and finished runs are skipped. Each run is a
+training early, so only the test scores are unbiased. One line per dataset, split type and
+seed is appended to a file in outputs/graphland, and finished runs are skipped. Each run is a
 subprocess, because DGL can end the process when the GPU runs out of memory. A run that
 fails writes an error line, and the next run starts. Datasets are grouped by size: small (at
 most 60K nodes and 1M edges), large (at most 170K nodes), huge (over 1M nodes).
 
 Run from the repository root:
     uv run python -m evaluations.graphland --model raw
-    uv run python -m evaluations.graphland --model tabicl --names tolokers-2 --splits RL
+    uv run python -m evaluations.graphland --model tabicl --names tolokers-2 --split-types RL
     uv run --project envs/graphpfn python -m evaluations.graphland --model graphpfn
     uv run --project envs/kumo python -m evaluations.graphland --model kumo
 """
@@ -75,7 +75,7 @@ from evaluations.baseline_models import (
 )
 
 RESULTS_DIR = Path("outputs/graphland")
-PARTS = ("train", "val", "test")
+SPLITS = ("train", "val", "test")
 DATASET_SIZES = {
     "small": ["tolokers-2", "artnet-exp", "artnet-views", "city-roads-M"],
     "large": [
@@ -92,7 +92,7 @@ NO_TEMPORAL_SPLIT = {"city-reviews", "city-roads-M", "city-roads-L", "web-traffi
 DEFAULT_ESTIMATORS = {"tabicl": 32, "graphpfn": 10, "kumo": 8}
 
 
-def load_graphland(name: str, split: str) -> GraphData:
+def load_graphland(name: str, split_type: str) -> GraphData:
     """Load raw features: no scaling, and categorical features stay as integer codes.
 
     Classification labels become integers, with -1 for unlabeled nodes.
@@ -100,7 +100,7 @@ def load_graphland(name: str, split: str) -> GraphData:
     dataset = GraphLandDataset(
         "data/graphland",
         name,
-        split,
+        split_type,
         numerical_features_transform=None,
         fraction_features_transform=None,
         categorical_features_transform=None,
@@ -110,28 +110,28 @@ def load_graphland(name: str, split: str) -> GraphData:
     y = dataset[-1].y.numpy()
     n_classes = None if regression else len(np.unique(y[~np.isnan(y)]))
 
-    def snapshot(graph, context, part) -> Snapshot:
+    def snapshot(graph, context, split_mask) -> Snapshot:
         y = graph.y.numpy()
         if not regression:
             y = np.where(np.isnan(y), -1, y).astype(np.int64)
-        return Snapshot(graph.x.numpy(), y, graph.edge_index, context, part)
+        return Snapshot(graph.x.numpy(), y, graph.edge_index, context, split_mask)
 
-    if split == "THI":
-        graphs = dict(zip(PARTS, dataset, strict=True))
+    if split_type == "THI":
+        graphs = dict(zip(SPLITS, dataset, strict=True))
         train_ids = graphs["train"].cross_snapshot_node_id[graphs["train"].mask].numpy()
         snapshots = {
-            part: snapshot(
+            split: snapshot(
                 graph,
                 np.isin(graph.cross_snapshot_node_id.numpy(), train_ids),
                 graph.mask.numpy(),
             )
-            for part, graph in graphs.items()
+            for split, graph in graphs.items()
         }
     else:
         graph = dataset[0]
         snapshots = {
-            part: snapshot(graph, graph.train_mask.numpy(), graph[f"{part}_mask"].numpy())
-            for part in PARTS
+            split: snapshot(graph, graph.train_mask.numpy(), graph[f"{split}_mask"].numpy())
+            for split in SPLITS
         }
     graph = dataset[0]
     return GraphData(
@@ -145,7 +145,6 @@ def load_graphland(name: str, split: str) -> GraphData:
 
 
 def metrics(task: str, y: np.ndarray, prediction: np.ndarray, classes=None) -> dict[str, float]:
-    """The GraphLand metric comes first in each dict."""
     match task:
         case "binary_classification":
             return {
@@ -162,20 +161,12 @@ def metrics(task: str, y: np.ndarray, prediction: np.ndarray, classes=None) -> d
             }
 
 
-def per_distinct(values: dict, function, key=id) -> dict:
-    """Apply `function` once per distinct value. Transductive parts share their values."""
-    done = {}
-    for value in values.values():
-        if key(value) not in done:
-            done[key(value)] = function(value)
-    return {part: done[key(value)] for part, value in values.items()}
-
-
 class NodeGraphs:
-    """Full-batch graphs of a node task: one graph per part; transductive parts share one.
+    """Full-batch graphs of a node task: one graph per split; transductive splits share one.
 
-    `features[part]` holds every node of the part's snapshot, `nodes[part]` the nodes that
-    the part scores, and `y[part]` their targets.
+    `features[split]` holds every node of the split's snapshot, `nodes[split]` the nodes that
+    the split scores, and `y[split]` their targets. The features go through the fitted
+    `preprocessor` and the edges become undirected, once per distinct graph.
     """
 
     def __init__(
@@ -184,33 +175,35 @@ class NodeGraphs:
         edge_index: dict[str, Tensor],
         nodes: dict[str, np.ndarray],
         y: dict[str, np.ndarray],
+        preprocessor,
         device: str,
     ):
         device = torch.device(device)
         tensors = {}
         self.inputs = {}
-        for part in features:
-            if id(features[part]) not in tensors:
-                x = torch.from_numpy(features[part]).to(device)
-                tensors[id(features[part])] = x, edge_index[part].to(device)
-            x, edges = tensors[id(features[part])]
-            self.inputs[part] = (x, edges, torch.as_tensor(nodes[part], device=device))
+        for split in features:
+            if id(features[split]) not in tensors:
+                x = preprocessor.transform(features[split]).astype(np.float32)
+                edges = to_undirected(edge_index[split])
+                tensors[id(features[split])] = torch.from_numpy(x).to(device), edges.to(device)
+            x, edges = tensors[id(features[split])]
+            self.inputs[split] = (x, edges, torch.as_tensor(nodes[split], device=device))
         self.y = y
-        self.in_dim = features["train"].shape[1]
+        self.in_dim = self.inputs["train"][0].shape[1]
 
-    def targets(self, part: str) -> np.ndarray:
-        return self.y[part]
+    def targets(self, split: str) -> np.ndarray:
+        return self.y[split]
 
-    def batches(self, part: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
-        yield self.inputs[part], self.y[part]
+    def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        yield self.inputs[split], self.y[split]
 
 
 def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     snapshots = data.snapshots
-    nodes = {part: np.flatnonzero(snapshot.part) for part, snapshot in snapshots.items()}
-    y = {part: snapshot.y[nodes[part]] for part, snapshot in snapshots.items()}
-    result = {part: {"n_nodes": len(y[part])} for part in PARTS}
+    nodes = {split: np.flatnonzero(snapshot.split_mask) for split, snapshot in snapshots.items()}
+    y = {split: snapshot.y[nodes[split]] for split, snapshot in snapshots.items()}
+    result = {split: {"n_nodes": len(y[split])} for split in SPLITS}
     result["seconds"] = {}
 
     def val_score(model, y_val: np.ndarray, prediction: np.ndarray) -> float:
@@ -219,18 +212,21 @@ def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> di
 
     if args.model == "raw":
         inputs = "raw_features"
-        features = {part: snapshot.x for part, snapshot in snapshots.items()}
+        features = {split: snapshot.x for split, snapshot in snapshots.items()}
         preprocessor = raw_feature_preprocessor(data.categorical)
     else:
         start = time.perf_counter()
-        for part in ("val", "test"):
-            prediction, classes = runner.predict(snapshots[part])
-            result[part][args.model] = metrics(data.task, y[part], prediction, classes)
+        for split in ("val", "test"):
+            prediction, classes = runner.predict(snapshots[split])
+            result[split][args.model] = metrics(data.task, y[split], prediction, classes)
         result["seconds"][args.model] = time.perf_counter() - start
 
         start = time.perf_counter()
         embed = runner.label_free if args.embedding == "label-free" else runner.embed
-        features = per_distinct(snapshots, embed, key=lambda snapshot: id(snapshot.x))
+        if snapshots["train"].x is snapshots["test"].x:
+            features = dict.fromkeys(SPLITS, embed(snapshots["train"]))
+        else:
+            features = {split: embed(snapshot) for split, snapshot in snapshots.items()}
         if args.embedding == "task":
             train = nodes["train"]
             features["train"][train] = runner.out_of_fold(snapshots["train"], train)
@@ -239,7 +235,9 @@ def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> di
         inputs = "embeddings"
         preprocessor = StandardScaler()
 
-    rows = Rows(preprocessor, {part: features[part][nodes[part]] for part in PARTS}, y, args.device)
+    rows = Rows(
+        preprocessor, {split: features[split][nodes[split]] for split in SPLITS}, y, args.device
+    )
     out_dim = output_dim(regression, y["train"])
     start = time.perf_counter()
     lr = LinearModel(regression).fit(rows, val_score)
@@ -250,10 +248,11 @@ def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> di
     result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
     graphs = NodeGraphs(
-        per_distinct(features, lambda array: preprocessor.transform(array).astype(np.float32)),
-        per_distinct({part: s.edge_index for part, s in snapshots.items()}, to_undirected),
+        features,
+        {split: snapshot.edge_index for split, snapshot in snapshots.items()},
         nodes,
         y,
+        preprocessor,
         args.device,
     )
     sage = GraphSAGE(graphs.in_dim, out_dim).to(args.device)
@@ -262,9 +261,9 @@ def evaluate(data: GraphData, runner, args: argparse.Namespace, seed: int) -> di
 
     for method, model, model_data in (("lr", lr, rows), ("mlp", mlp, rows), ("sage", sage, graphs)):
         classes = getattr(model, "classes_", None)
-        for part in ("val", "test"):
-            prediction = model.predict(model_data, part)
-            result[part][f"{method}_{inputs}"] = metrics(data.task, y[part], prediction, classes)
+        for split in ("val", "test"):
+            prediction = model.predict(model_data, split)
+            result[split][f"{method}_{inputs}"] = metrics(data.task, y[split], prediction, classes)
     return result
 
 
@@ -279,12 +278,12 @@ def results_path(args: argparse.Namespace) -> Path:
     return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
 
 
-def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> None:
-    data = load_graphland(name, split)
+def evaluate_run(name: str, split_type: str, seed: int, args: argparse.Namespace) -> None:
+    data = load_graphland(name, split_type)
     runner = None
     if args.model != "raw":
         runner = importlib.import_module(f"embedding.use_{args.model}").Runner(data, args, seed)
-    result = {"dataset": name, "split": split, "task": data.task, "seed": seed}
+    result = {"dataset": name, "split_type": split_type, "task": data.task, "seed": seed}
     try:
         result.update(evaluate(data, runner, args, seed))
         scores = "  ".join(
@@ -292,16 +291,16 @@ def evaluate_run(name: str, split: str, seed: int, args: argparse.Namespace) -> 
             for model, values in result["test"].items()
             if model != "n_nodes"
         )
-        print(f"{name} {split} seed {seed} test: {scores}", flush=True)
+        print(f"{name} {split_type} seed {seed} test: {scores}", flush=True)
     except torch.cuda.OutOfMemoryError:
         result["error"] = "OutOfMemoryError"
-        print(f"{name} {split} seed {seed}: out of GPU memory", flush=True)
+        print(f"{name} {split_type} seed {seed}: out of GPU memory", flush=True)
     with results_path(args).open("a") as results:
         results.write(json.dumps(result) + "\n")
 
 
 def run(args: argparse.Namespace) -> None:
-    """Run every pending (dataset, split, seed) in its own subprocess.
+    """Run every pending (dataset, split type, seed) in its own subprocess.
 
     A run is done when its line has no error and has the GraphSAGE baseline, which older
     lines lack.
@@ -314,21 +313,21 @@ def run(args: argparse.Namespace) -> None:
         for line in path.read_text().splitlines():
             result = json.loads(line)
             if "error" not in result and sage in result["test"]:
-                done.add((result["dataset"], result["split"], result["seed"]))
+                done.add((result["dataset"], result["split_type"], result["seed"]))
 
     names = args.names or [name for size in args.sizes for name in DATASET_SIZES[size]]
     for name in names:
-        for split in args.splits:
-            if split in ("TH", "THI") and name in NO_TEMPORAL_SPLIT:
+        for split_type in args.split_types:
+            if split_type in ("TH", "THI") and name in NO_TEMPORAL_SPLIT:
                 continue
             for seed in range(args.n_seeds):
-                if (name, split, seed) in done:
+                if (name, split_type, seed) in done:
                     continue
                 command = [sys.executable, "-m", "evaluations.graphland", *sys.argv[1:]]
-                code = subprocess.run([*command, "--run", name, split, str(seed)]).returncode
+                code = subprocess.run([*command, "--run", name, split_type, str(seed)]).returncode
                 if code != 0:
-                    print(f"{name} {split} seed {seed}: exit code {code}", flush=True)
-                    error = {"dataset": name, "split": split, "seed": seed}
+                    print(f"{name} {split_type} seed {seed}: exit code {code}", flush=True)
+                    error = {"dataset": name, "split_type": split_type, "seed": seed}
                     with path.open("a") as results:
                         results.write(json.dumps({**error, "error": f"exit code {code}"}) + "\n")
 
@@ -338,8 +337,10 @@ if __name__ == "__main__":
     parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
     parser.add_argument("--sizes", nargs="+", choices=list(DATASET_SIZES), default=["small"])
     parser.add_argument("--names", nargs="+")
-    parser.add_argument("--splits", nargs="+", default=["RL", "THI"])
-    parser.add_argument("--run", nargs=3, metavar=("NAME", "SPLIT", "SEED"), help=argparse.SUPPRESS)
+    parser.add_argument("--split-types", nargs="+", default=["RL", "THI"])
+    parser.add_argument(
+        "--run", nargs=3, metavar=("NAME", "SPLIT_TYPE", "SEED"), help=argparse.SUPPRESS
+    )
     parser.add_argument("--embedding", choices=["label-free", "task"], default="label-free")
     parser.add_argument("--n-seeds", type=int, default=1)
     parser.add_argument("--n-estimators", type=int)

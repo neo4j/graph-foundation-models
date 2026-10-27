@@ -289,7 +289,7 @@ class Runner:
         )
 
     def predict(self, snapshot: Snapshot) -> tuple[np.ndarray, np.ndarray | None]:
-        prediction = self.run(snapshot, self.args.n_estimators)[0][snapshot.part]
+        prediction = self.run(snapshot, self.args.n_estimators)[0][snapshot.split_mask]
         classes = None if self.data.n_classes is None else np.arange(self.data.n_classes)
         return prediction, classes
 
@@ -320,7 +320,7 @@ class Runner:
 
 
 def relational_task(data: RelationalTask) -> EntityTask:
-    """A RelBench database as Kumo tables, with all examples of all parts as task rows."""
+    """A RelBench database as Kumo tables, with all examples of all splits as task rows."""
     tables = {}
     for name, table in data.tables.items():
         keys = {table.key: "id", **dict.fromkeys(table.foreign_keys, "id")}
@@ -338,8 +338,8 @@ def relational_task(data: RelationalTask) -> EntityTask:
     ]
     time_columns = {name: table.time for name, table in data.tables.items() if table.time}
     entity = data.tables[data.entity_table]
-    entity_rows = np.concatenate([part.entity for part in data.examples.values()])
-    times = np.concatenate([part.time for part in data.examples.values()])
+    entity_rows = np.concatenate([examples.entity for examples in data.examples.values()])
+    times = np.concatenate([examples.time for examples in data.examples.values()])
     examples = sdm.TableTensor.from_pandas(
         pd.DataFrame({entity.key: entity.df[entity.key].to_numpy()[entity_rows], "time": times}),
         stypes={entity.key: "id", "time": "datetime"},
@@ -356,7 +356,7 @@ def relational_task(data: RelationalTask) -> EntityTask:
 
 
 class RelBenchRunner:
-    """Kumo Relational on a RelBench task. Examples are rows of one table of all parts."""
+    """Kumo Relational on a RelBench task. Examples are rows of one table of all splits."""
 
     def __init__(self, data: RelationalTask, args: argparse.Namespace, seed: int):
         self.data = data
@@ -366,34 +366,34 @@ class RelBenchRunner:
             torch.device(args.device), tuple(args.num_neighbors), args.context_size
         )
         self.task = relational_task(data)
-        self.y = np.concatenate([part.y for part in data.examples.values()])
-        sizes = np.cumsum([0, *(len(part.y) for part in data.examples.values())])
+        self.y = np.concatenate([examples.y for examples in data.examples.values()])
+        sizes = np.cumsum([0, *(len(examples.y) for examples in data.examples.values())])
         self.rows = {
-            part: np.arange(sizes[i], sizes[i + 1]) for i, part in enumerate(data.examples)
+            split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(data.examples)
         }
 
-    def mask(self, part: str) -> np.ndarray:
+    def mask(self, split: str) -> np.ndarray:
         mask = np.zeros(len(self.y), dtype=bool)
-        mask[self.rows[part]] = True
+        mask[self.rows[split]] = True
         return mask
 
-    def run(self, part: str, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
+    def run(self, split: str, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
         prediction, embeddings = self.embedder.run(
             self.task,
             self.y,
             self.mask("train"),
-            self.mask(part),
+            self.mask(split),
             self.data.n_classes,
             n_estimators,
             self.seed,
         )
-        return prediction[self.rows[part]], embeddings[self.rows[part]]
+        return prediction[self.rows[split]], embeddings[self.rows[split]]
 
-    def predict(self, part: str) -> np.ndarray:
-        return self.run(part, self.args.n_estimators)[0]
+    def predict(self, split: str) -> np.ndarray:
+        return self.run(split, self.args.n_estimators)[0]
 
-    def embed(self, part: str) -> np.ndarray:
-        return self.run(part, self.args.embedding_estimators)[1]
+    def embed(self, split: str) -> np.ndarray:
+        return self.run(split, self.args.embedding_estimators)[1]
 
     def out_of_fold_train(self) -> np.ndarray:
         return self.embedder.out_of_fold_embeddings(
@@ -417,4 +417,4 @@ class RelBenchRunner:
             self.args.n_folds,
             self.seed,
         )
-        return {part: embeddings[rows] for part, rows in self.rows.items()}
+        return {split: embeddings[rows] for split, rows in self.rows.items()}

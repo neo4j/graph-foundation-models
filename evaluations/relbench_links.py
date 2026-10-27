@@ -2,8 +2,8 @@
 
 An example is a source entity at a timestamp. Its targets are the destination entities it
 links to in the window after the timestamp. A method ranks the candidate destination rows
-for each example, and RelBench scores the top k with MAP@k. The candidates of a part are
-all destination rows, dated at or before the part's timestamp when the destination table has
+for each example, and RelBench scores the top k with MAP@k. The candidates of a split are
+all destination rows, dated at or before the split's timestamp when the destination table has
 a time column. The train examples are those of the last train window, capped at
 --max-examples at random. Val and test are used in full.
 
@@ -68,7 +68,7 @@ from evaluations.relbench import (
 )
 
 RESULTS_DIR = Path("outputs/relbench_links")
-PARTS = ("train", "val", "test")
+SPLITS = ("train", "val", "test")
 TASK_SIZES = {
     "small": ["rel-f1/driver-circuit-compete"],
     "large": ["rel-hm/user-item-purchase", "rel-stack/post-post-related"],
@@ -112,28 +112,28 @@ def load_recommendation(
     src_table, dst_table = tables[task.src_entity_table], tables[task.dst_entity_table]
     src_rows = pd.Index(src_table.df[src_table.key])
     dst_rows = pd.Index(dst_table.df[dst_table.key])
-    targets = {part: task.get_table(part, mask_input_cols=False) for part in PARTS}
-    frames = {part: table.df for part, table in targets.items()}
+    targets = {split: task.get_table(split, mask_input_cols=False) for split in SPLITS}
+    frames = {split: table.df for split, table in targets.items()}
     train = frames["train"]
     last = train[train[task.time_col] == train[task.time_col].max()]
     if len(last) > max_examples:
         last = last.sample(max_examples, random_state=seed)
-    parts = {"train": last, "val": frames["val"], "test": frames["test"]}
+    splits = {"train": last, "val": frames["val"], "test": frames["test"]}
     targets["train"] = relbench.base.Table(
         last, targets["train"].fkey_col_to_pkey_table, None, None
     )
 
     src_examples, dst_examples = {}, {}
-    for part, df in parts.items():
+    for split, df in splits.items():
         times = df[task.time_col].to_numpy(dtype="datetime64[ns]")
         entity = src_rows.get_indexer(df[task.src_entity_col])
-        src_examples[part] = Examples(entity, times, np.zeros(len(df), dtype=np.float32))
+        src_examples[split] = Examples(entity, times, np.zeros(len(df), dtype=np.float32))
         candidates = np.arange(len(dst_table.df))
         if dst_table.time:
             dated = dst_table.df[dst_table.time].to_numpy(dtype="datetime64[ns]")
             candidates = candidates[dated <= times.max()]
         dst_times = np.full(len(candidates), times.max(), dtype="datetime64[ns]")
-        dst_examples[part] = Examples(candidates, dst_times, np.zeros(len(candidates), np.float32))
+        dst_examples[split] = Examples(candidates, dst_times, np.zeros(len(candidates), np.float32))
 
     sources = np.repeat(np.arange(len(last)), last[task.dst_entity_col].map(len).to_numpy())
     destinations = dst_rows.get_indexer(np.concatenate(last[task.dst_entity_col].to_list()))
@@ -148,27 +148,27 @@ def load_recommendation(
     )
 
 
-def history(rec: Recommendation, part: str) -> pd.DataFrame:
-    """The target rows dated before the part, one row per (source, destination)."""
-    earlier = [rec.frames["train"]] + ([rec.frames["val"]] if part == "test" else [])
+def history(rec: Recommendation, split: str) -> pd.DataFrame:
+    """The target rows dated before the split, one row per (source, destination)."""
+    earlier = [rec.frames["train"]] + ([rec.frames["val"]] if split == "test" else [])
     task = rec.task
     return pd.concat(earlier)[[task.src_entity_col, task.dst_entity_col]].explode(
         task.dst_entity_col
     )
 
 
-def popularity(rec: Recommendation, part: str) -> np.ndarray:
-    top = history(rec, part)[rec.task.dst_entity_col].value_counts().index[: rec.k].to_numpy()
-    return np.tile(top, (len(rec.frames[part]), 1))
+def popularity(rec: Recommendation, split: str) -> np.ndarray:
+    top = history(rec, split)[rec.task.dst_entity_col].value_counts().index[: rec.k].to_numpy()
+    return np.tile(top, (len(rec.frames[split]), 1))
 
 
-def past_visit(rec: Recommendation, part: str) -> np.ndarray:
+def past_visit(rec: Recommendation, split: str) -> np.ndarray:
     task = rec.task
-    popular = popularity(rec, part)[0]
-    counts = history(rec, part).value_counts()
+    popular = popularity(rec, split)[0]
+    counts = history(rec, split).value_counts()
     own = counts.reset_index().groupby(task.src_entity_col)[task.dst_entity_col].agg(list)
-    prediction = np.empty((len(rec.frames[part]), rec.k), dtype=popular.dtype)
-    for row, source in enumerate(rec.frames[part][task.src_entity_col]):
+    prediction = np.empty((len(rec.frames[split]), rec.k), dtype=popular.dtype)
+    for row, source in enumerate(rec.frames[split][task.src_entity_col]):
         visited = own.get(source, [])[: rec.k]
         filler = popular[~np.isin(popular, visited)]
         prediction[row] = np.concatenate([visited, filler])[: rec.k]
@@ -179,9 +179,9 @@ class RowInputs:
     """Tower inputs that are one vector per example: attributes or embeddings."""
 
     def __init__(self, features: dict[str, np.ndarray], device: torch.device):
-        self.x = torch.from_numpy(np.concatenate([features[part] for part in PARTS])).to(device)
-        sizes = np.cumsum([0, *(len(features[part]) for part in PARTS)])
-        self.rows = {part: np.arange(sizes[i], sizes[i + 1]) for i, part in enumerate(PARTS)}
+        self.x = torch.from_numpy(np.concatenate([features[split] for split in SPLITS])).to(device)
+        sizes = np.cumsum([0, *(len(features[split]) for split in SPLITS)])
+        self.rows = {split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(SPLITS)}
         self.in_dim = self.x.shape[1]
         self.entity_dim = None
 
@@ -259,10 +259,10 @@ class Retriever:
         )
 
     @torch.no_grad()
-    def predict(self, part: str, k: int) -> np.ndarray:
-        """The positions of the top k candidates of the part for each of its examples."""
-        d = self.encode(self.dst_tower, self.dst, self.dst.rows[part])
-        s = self.encode(self.src_tower, self.src, self.src.rows[part])
+    def predict(self, split: str, k: int) -> np.ndarray:
+        """The positions of the top k candidates of the split for each of its examples."""
+        d = self.encode(self.dst_tower, self.dst, self.dst.rows[split])
+        s = self.encode(self.src_tower, self.src, self.src.rows[split])
         top = [
             torch.topk(s[start : start + SCORE_ROWS] @ d.T, k, dim=1).indices.cpu()
             for start in range(0, len(s), SCORE_ROWS)
@@ -271,24 +271,24 @@ class Retriever:
 
 
 def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) -> dict:
-    result = {part: {"n_examples": len(rec.frames[part])} for part in ("val", "test")}
+    result = {split: {"n_examples": len(rec.frames[split])} for split in ("val", "test")}
     result["seconds"] = {}
     device = torch.device(args.device)
     dst_ids = (
         rec.dst.tables[rec.dst.entity_table].df[rec.dst.tables[rec.dst.entity_table].key].to_numpy()
     )
 
-    def score(model: Retriever, part: str) -> dict:
-        positions = model.predict(part, rec.k)
-        prediction = dst_ids[rec.dst.examples[part].entity[positions]]
-        return rec.task.evaluate(prediction, rec.targets[part])
+    def score(model: Retriever, split: str) -> dict:
+        positions = model.predict(split, rec.k)
+        prediction = dst_ids[rec.dst.examples[split].entity[positions]]
+        return rec.task.evaluate(prediction, rec.targets[split])
 
     if args.model == "raw":
         start = time.perf_counter()
         for method in (popularity, past_visit):
-            for part in ("val", "test"):
-                prediction = method(rec, part)
-                result[part][method.__name__] = rec.task.evaluate(prediction, rec.targets[part])
+            for split in ("val", "test"):
+                prediction = method(rec, split)
+                result[split][method.__name__] = rec.task.evaluate(prediction, rec.targets[split])
         result["seconds"]["heuristics"] = time.perf_counter() - start
         inputs = "raw_features"
         rows = []
@@ -296,8 +296,8 @@ def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) 
             preprocessor = raw_feature_preprocessor(data.categorical)
             preprocessor.fit(data.X[data.examples["train"].entity])
             features = {
-                part: preprocessor.transform(data.X[examples.entity]).astype(np.float32)
-                for part, examples in data.examples.items()
+                split: preprocessor.transform(data.X[examples.entity]).astype(np.float32)
+                for split, examples in data.examples.items()
             }
             rows.append(RowInputs(features, device))
         embeddings = [None, None]
@@ -310,7 +310,7 @@ def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) 
         rows = []
         for e in embeddings:
             scaler = StandardScaler().fit(e["train"])
-            features = {part: scaler.transform(e[part]).astype(np.float32) for part in PARTS}
+            features = {split: scaler.transform(e[split]).astype(np.float32) for split in SPLITS}
             rows.append(RowInputs(features, device))
     graphs = [
         RelationalGraphs(data, args.num_neighbors, e, device)
@@ -327,8 +327,8 @@ def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) 
         ]
         model = max(models, key=lambda model: model.val_score)
         result["seconds"][f"{method}_{inputs}"] = time.perf_counter() - start
-        for part in ("val", "test"):
-            result[part][f"{method}_{inputs}"] = score(model, part)
+        for split in ("val", "test"):
+            result[split][f"{method}_{inputs}"] = score(model, split)
     return result
 
 

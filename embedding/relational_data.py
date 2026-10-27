@@ -26,7 +26,7 @@ class Table:
 
 @dataclass
 class Examples:
-    """Entity row indices, timestamps and targets of the examples of one part."""
+    """Entity row indices, timestamps and targets of the examples of one split."""
 
     entity: np.ndarray
     time: np.ndarray
@@ -47,15 +47,15 @@ class RelationalTask:
 
     def entity_rows(self) -> np.ndarray:
         """The distinct entity rows of all examples, sorted."""
-        return np.unique(np.concatenate([part.entity for part in self.examples.values()]))
+        return np.unique(np.concatenate([examples.entity for examples in self.examples.values()]))
 
     def stacked(self) -> tuple[Examples, dict[str, np.ndarray]]:
-        """All examples in part order, and the indices of each part in them."""
-        parts = list(self.examples.values())
+        """All examples in split order, and the indices of each split in them."""
+        splits = list(self.examples.values())
         fields = ("entity", "time", "y")
-        examples = Examples(*(np.concatenate([getattr(p, f) for p in parts]) for f in fields))
-        sizes = np.cumsum([0, *(len(p.y) for p in parts)])
-        rows = {part: np.arange(sizes[i], sizes[i + 1]) for i, part in enumerate(self.examples)}
+        examples = Examples(*(np.concatenate([getattr(p, f) for p in splits]) for f in fields))
+        sizes = np.cumsum([0, *(len(p.y) for p in splits)])
+        rows = {split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(self.examples)}
         return examples, rows
 
 
@@ -213,8 +213,8 @@ class TemporalSampler:
                 )
                 found.append((example[at_parent][source], np.full(len(children), child), children))
                 origin.append(at_parent[source])
-            parts = zip(*found, strict=True)
-            new_example, new_table, new_row = (np.concatenate(part) for part in parts)
+            pieces = zip(*found, strict=True)
+            new_example, new_table, new_row = (np.concatenate(piece) for piece in pieces)
             origin = np.concatenate(origin)
             keys = self.node_key(example, table, row)
             new_keys = self.node_key(new_example, new_table, new_row)

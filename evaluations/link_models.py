@@ -31,7 +31,7 @@ LINK_EPOCHS, LINK_PATIENCE = 100, 10
 
 @dataclass
 class LinkGraph:
-    """The known graph of one part, with its cases, as tensors on the device."""
+    """The known graph of one split, with its cases, as tensors on the device."""
 
     x: Tensor
     edge_index: Tensor

@@ -93,7 +93,7 @@ class Runner:
     def predict(self, snapshot: Snapshot) -> tuple[np.ndarray, np.ndarray | None]:
         model = self.fit(snapshot, self.args.n_estimators)
         prediction = model.predict_proba if is_classifier(model) else model.predict
-        return prediction(snapshot.x[snapshot.part]), getattr(model, "classes_", None)
+        return prediction(snapshot.x[snapshot.split_mask]), getattr(model, "classes_", None)
 
     def embed(self, snapshot: Snapshot) -> np.ndarray:
         model = self.fit(snapshot, self.args.embedding_estimators)
@@ -137,17 +137,17 @@ class RelBenchRunner:
         X = self.data.X[train.entity[self.context]]
         return self.model(n_estimators).fit(X, train.y[self.context])
 
-    def features(self, part: str) -> np.ndarray:
-        return self.data.X[self.data.examples[part].entity]
+    def features(self, split: str) -> np.ndarray:
+        return self.data.X[self.data.examples[split].entity]
 
-    def predict(self, part: str) -> np.ndarray:
+    def predict(self, split: str) -> np.ndarray:
         model = self.fit(self.args.n_estimators)
         prediction = model.predict_proba if is_classifier(model) else model.predict
-        return prediction(self.features(part))
+        return prediction(self.features(split))
 
-    def embed(self, part: str) -> np.ndarray:
+    def embed(self, split: str) -> np.ndarray:
         model = self.fit(self.args.embedding_estimators)
-        return predict_with_embeddings(model, self.features(part))[1]
+        return predict_with_embeddings(model, self.features(split))[1]
 
     def out_of_fold_train(self) -> np.ndarray:
         train = self.data.examples["train"]
@@ -167,6 +167,6 @@ class RelBenchRunner:
             self.seed,
         )
         return {
-            part: embeddings[np.searchsorted(rows, examples.entity)]
-            for part, examples in self.data.examples.items()
+            split: embeddings[np.searchsorted(rows, examples.entity)]
+            for split, examples in self.data.examples.items()
         }

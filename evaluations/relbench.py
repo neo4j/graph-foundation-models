@@ -82,7 +82,7 @@ from evaluations.baseline_models import (
 )
 
 RESULTS_DIR = Path("outputs/relbench")
-PARTS = ("train", "val", "test")
+SPLITS = ("train", "val", "test")
 TASK_SIZES = {
     "small": [
         "rel-f1/driver-dnf",
@@ -125,12 +125,12 @@ def load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) ->
     regression = task.task_type.value == "regression"
 
     examples = {}
-    for part in PARTS:
-        df = task.get_table(part, mask_input_cols=False).df
-        if part == "train" and len(df) > max_examples:
+    for split in SPLITS:
+        df = task.get_table(split, mask_input_cols=False).df
+        if split == "train" and len(df) > max_examples:
             df = df.sample(max_examples, random_state=seed)
         y = df[task.target_col].to_numpy()
-        examples[part] = Examples(
+        examples[split] = Examples(
             np.array([row_of[key] for key in df[task.entity_col].to_numpy()]),
             df[task.time_col].to_numpy(dtype="datetime64[ns]"),
             y.astype(np.float32) if regression else y.astype(np.int64),
@@ -195,7 +195,7 @@ class RelationalGraphs:
         self.embeddings, self.entity_dim = None, None
         if embeddings is not None:
             scaler = StandardScaler().fit(embeddings["train"])
-            scaled = [scaler.transform(embeddings[part]) for part in data.examples]
+            scaled = [scaler.transform(embeddings[split]) for split in data.examples]
             self.embeddings = np.concatenate(scaled).astype(np.float32)
             self.entity_dim = self.embeddings.shape[1]
 
@@ -216,11 +216,11 @@ class RelationalGraphs:
             inputs.append(torch.from_numpy(self.embeddings[rows]))
         return tuple(tensor.to(self.device) for tensor in inputs)
 
-    def targets(self, part: str) -> np.ndarray:
-        return self.examples.y[self.rows[part]]
+    def targets(self, split: str) -> np.ndarray:
+        return self.examples.y[self.rows[split]]
 
-    def batches(self, part: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
-        rows = self.rows[part]
+    def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        rows = self.rows[split]
         order = rng.permutation(rows) if rng is not None else rows
         for start in range(0, len(rows), RELATIONAL_BATCH):
             batch = order[start : start + RELATIONAL_BATCH]
@@ -229,8 +229,8 @@ class RelationalGraphs:
 
 def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
-    y = {part: data.examples[part].y for part in PARTS}
-    result = {part: {"n_examples": len(y[part])} for part in PARTS}
+    y = {split: data.examples[split].y for split in SPLITS}
+    result = {split: {"n_examples": len(y[split])} for split in SPLITS}
     result["seconds"] = {}
 
     def val_score(_model, y_val: np.ndarray, prediction: np.ndarray) -> float:
@@ -239,20 +239,20 @@ def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) 
 
     if args.model == "raw":
         inputs = "raw_features"
-        features = {part: data.X[data.examples[part].entity] for part in PARTS}
+        features = {split: data.X[data.examples[split].entity] for split in SPLITS}
         preprocessor = raw_feature_preprocessor(data.categorical)
         embeddings = None
     else:
         start = time.perf_counter()
-        for part in ("val", "test"):
-            result[part][args.model] = metrics(data, y[part], runner.predict(part))
+        for split in ("val", "test"):
+            result[split][args.model] = metrics(data, y[split], runner.predict(split))
         result["seconds"][args.model] = time.perf_counter() - start
 
         start = time.perf_counter()
         if args.embedding == "task":
             embeddings = {"train": runner.out_of_fold_train()}
-            for part in ("val", "test"):
-                embeddings[part] = runner.embed(part)
+            for split in ("val", "test"):
+                embeddings[split] = runner.embed(split)
         else:
             embeddings = runner.label_free()
         result["seconds"]["embeddings"] = time.perf_counter() - start
@@ -277,9 +277,9 @@ def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) 
     result["seconds"][f"sage_{inputs}"] = time.perf_counter() - start
 
     for method, model, model_data in (("lr", lr, rows), ("mlp", mlp, rows), ("sage", sage, graphs)):
-        for part in ("val", "test"):
-            prediction = model.predict(model_data, part)
-            result[part][f"{method}_{inputs}"] = metrics(data, y[part], prediction)
+        for split in ("val", "test"):
+            prediction = model.predict(model_data, split)
+            result[split][f"{method}_{inputs}"] = metrics(data, y[split], prediction)
     return result
 
 

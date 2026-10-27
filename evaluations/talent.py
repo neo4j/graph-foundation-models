@@ -70,7 +70,7 @@ MODELS = {
     "raw": ("lr_raw_features", "mlp_raw_features"),
 }
 SMALL_MAX_TRAIN_ROWS = 10_000
-PARTS = ("train", "val", "test")
+SPLITS = ("train", "val", "test")
 CATEGORICAL_NAN = ["nan", "NaN", "", "None"]
 UNKNOWN_CODE = np.iinfo("int64").max - 3
 
@@ -86,8 +86,8 @@ def download_talent() -> None:
     assert len(list(TALENT_DIR.iterdir())) == 300
 
 
-def load_part(directory: Path, prefix: str, part: str) -> np.ndarray | None:
-    path = directory / f"{prefix}_{part}.npy"
+def load_split(directory: Path, prefix: str, split: str) -> np.ndarray | None:
+    path = directory / f"{prefix}_{split}.npy"
     return np.load(path, allow_pickle=True) if path.exists() else None
 
 
@@ -105,7 +105,7 @@ def load_talent(name: str) -> TalentDataset:
     task = json.loads((directory / "info.json").read_text())["task_type"]
     features, categorical = [], []
     if (directory / "N_train.npy").exists():
-        N = {part: load_part(directory, "N", part).astype(float) for part in PARTS}
+        N = {split: load_split(directory, "N", split).astype(float) for split in SPLITS}
         train_mean = np.nan_to_num(np.nanmean(N["train"], axis=0))
         for values in N.values():
             rows, columns = np.where(np.isnan(values))
@@ -113,33 +113,35 @@ def load_talent(name: str) -> TalentDataset:
         features.append(N)
         categorical.append(np.zeros(N["train"].shape[1], dtype=bool))
     if (directory / "C_train.npy").exists():
-        C = {part: load_part(directory, "C", part).astype(str) for part in PARTS}
-        C = {part: np.where(np.isin(v, CATEGORICAL_NAN), "___null___", v) for part, v in C.items()}
+        C = {split: load_split(directory, "C", split).astype(str) for split in SPLITS}
+        C = {
+            split: np.where(np.isin(v, CATEGORICAL_NAN), "___null___", v) for split, v in C.items()
+        }
         encoder = OrdinalEncoder(
             handle_unknown="use_encoded_value", unknown_value=UNKNOWN_CODE, dtype="int64"
         )
         encoder.fit(C["train"])
-        C = {part: encoder.transform(values) for part, values in C.items()}
+        C = {split: encoder.transform(values) for split, values in C.items()}
         train_mode = np.array([np.bincount(column).argmax() for column in C["train"].T])
-        for part in ("val", "test"):
-            rows, columns = np.where(C[part] == UNKNOWN_CODE)
-            C[part][rows, columns] = train_mode[columns]
+        for split in ("val", "test"):
+            rows, columns = np.where(C[split] == UNKNOWN_CODE)
+            C[split][rows, columns] = train_mode[columns]
         features.append(C)
         categorical.append(np.ones(C["train"].shape[1], dtype=bool))
     X = {
-        part: np.concatenate([f[part] for f in features], axis=1).astype(np.float64)
-        for part in PARTS
+        split: np.concatenate([f[split] for f in features], axis=1).astype(np.float64)
+        for split in SPLITS
     }
     categorical = np.concatenate(categorical)
 
-    y = {part: load_part(directory, "y", part) for part in PARTS}
+    y = {split: load_split(directory, "y", split) for split in SPLITS}
     if task == "regression":
-        y = {part: values.astype(float) for part, values in y.items()}
+        y = {split: values.astype(float) for split, values in y.items()}
         mean, std = y["train"].mean(), y["train"].std() or 1.0
-        y = {part: (values - mean) / std for part, values in y.items()}
+        y = {split: (values - mean) / std for split, values in y.items()}
         return TalentDataset(task, X, y, std, categorical)
     encoder = LabelEncoder().fit(y["train"])
-    y = {part: encoder.transform(values) for part, values in y.items()}
+    y = {split: encoder.transform(values) for split, values in y.items()}
     return TalentDataset(task, X, y, 1.0, categorical)
 
 
@@ -197,15 +199,15 @@ def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
             }
         else:
             embeddings = label_free_embeddings(
-                np.concatenate([X[part] for part in PARTS]),
+                np.concatenate([X[split] for split in SPLITS]),
                 data.categorical,
                 args.pseudo_targets,
                 args.embedding_estimators,
                 args.n_folds,
                 seed,
             )
-            split = np.split(embeddings, np.cumsum([len(y["train"]), len(y["val"])]))
-            features = dict(zip(PARTS, split, strict=True))
+            chunks = np.split(embeddings, np.cumsum([len(y["train"]), len(y["val"])]))
+            features = dict(zip(SPLITS, chunks, strict=True))
         result["embedding_seconds"] = time.perf_counter() - start
         inputs = "tabicl_embeddings"
         preprocessor = StandardScaler()
