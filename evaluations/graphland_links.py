@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -46,7 +47,7 @@ from torch import Tensor
 from torch_geometric.data import Data
 
 from embedding.graph_data import GraphTask, apply_per_graph
-from evaluations.baseline_models import LEARNING_RATES, raw_feature_preprocessor
+from evaluations.baseline_models import LEARNING_RATES, preprocessed, raw_feature_preprocessor
 from evaluations.graphland import DEFAULT_ESTIMATORS, NO_TEMPORAL_SPLIT, graphland_dataset
 from evaluations.link_models import (
     LinkGraph,
@@ -171,7 +172,9 @@ def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, se
                 result[split][name] = ranking_metrics(*split_scores(values, link.pairs.shape[1]))
         result["seconds"]["heuristics"] = time.perf_counter() - start
         inputs = "raw_features"
-        features = {split: graph.x.numpy() for split, graph in graphs.items()}
+        features = apply_per_graph(
+            Tensor.numpy, {split: graph.x for split, graph in graphs.items()}
+        )
         preprocessor = raw_feature_preprocessor(graphs["train"].x_categorical_mask.numpy())
     else:
         start = time.perf_counter()
@@ -182,16 +185,16 @@ def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, se
         preprocessor = StandardScaler()
 
     preprocessor.fit(features["train"][graphs["train"].train_mask.numpy()])
-    tensors = {}
+    x = apply_per_graph(partial(preprocessed, preprocessor, device=device), features)
+    edge_index = apply_per_graph(
+        partial(Tensor.to, device=device),
+        {split: graph.edge_index for split, graph in graphs.items()},
+    )
     link_graphs = {}
     for split, link in splits.items():
-        if id(link.graph) not in tensors:
-            x = preprocessor.transform(features[split]).astype(np.float32)
-            edge_index = link.graph.edge_index.to(device)
-            tensors[id(link.graph)] = torch.from_numpy(x).to(device), edge_index
         pairs = torch.from_numpy(link.pairs).to(device)
         negatives = None if link.negatives is None else torch.from_numpy(link.negatives).to(device)
-        link_graphs[split] = LinkGraph(*tensors[id(link.graph)], pairs, negatives)
+        link_graphs[split] = LinkGraph(x[split], edge_index[split], pairs, negatives)
     for method, graph in (("mlp", False), ("sage", True)):
         start = time.perf_counter()
         models = [

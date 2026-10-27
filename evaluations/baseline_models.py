@@ -1,13 +1,14 @@
 """Baseline models: a linear model, a two-layer MLP and a two-layer GraphSAGE.
 
-Each model reads its data from an object with `targets(split)` and `batches(split, rng)`. A
-batch is the model inputs and the targets of the rows (or nodes) the model outputs. `Rows`
-holds preprocessed rows; the graph benchmarks define their own graph objects.
+The linear model reads full tensors of rows. MLP and GraphSAGE read their data from a
+function `batches(split, rng)`. A batch is the model inputs and the targets of the rows (or
+nodes) the model outputs, and `rng` shuffles the train batches. `row_batches` makes
+mini-batches of rows, and `full_batches` makes one batch per split, such as a whole graph.
 
-Each model selects one hyperparameter on the val split with `score(model, y, prediction)`,
-which must be higher for better predictions: the inverse regularization strength of the
-linear model, the learning rate of MLP and GraphSAGE. Predictions are class probabilities
-for classification and values for regression.
+Each model selects one hyperparameter with `score(val_prediction)`, which must be higher for
+better predictions: the inverse regularization strength of the linear model, the learning
+rate of MLP and GraphSAGE. Predictions are class probabilities for classification and values
+for regression.
 
 - LinearModel: ridge regression in closed form, or multinomial logistic regression with
   L-BFGS on the full batch. The objectives are the scikit-learn ones:
@@ -41,7 +42,8 @@ MLP_EPOCHS, MLP_PATIENCE = 200, 20
 SAGE_EPOCHS, SAGE_PATIENCE = 500, 50
 
 Batch = tuple[tuple[Tensor, ...], np.ndarray]
-Score = Callable[[object, np.ndarray, np.ndarray], float]
+Batches = Callable[[str, np.random.Generator | None], Iterable[Batch]]
+Score = Callable[[np.ndarray], float]
 
 
 def raw_feature_preprocessor(categorical: np.ndarray) -> ColumnTransformer:
@@ -71,29 +73,30 @@ def output_dim(regression: bool, y_train: np.ndarray) -> int:
     return 1 if regression else len(np.unique(y_train))
 
 
-class Rows:
-    """The rows of each split after a preprocessor fit on the train rows, on the device."""
+def preprocessed(preprocessor, X: np.ndarray, device: str) -> Tensor:
+    """The rows after a fitted preprocessor, as a float tensor on the device."""
+    return torch.from_numpy(preprocessor.transform(X).astype(np.float32)).to(device)
 
-    def __init__(
-        self, preprocessor, X: dict[str, np.ndarray], y: dict[str, np.ndarray], device: str
-    ):
-        preprocessor.fit(X["train"])
-        self.x = {
-            split: torch.from_numpy(preprocessor.transform(rows).astype(np.float32)).to(device)
-            for split, rows in X.items()
-        }
-        self.y = y
-        self.in_dim = self.x["train"].shape[1]
 
-    def targets(self, split: str) -> np.ndarray:
-        return self.y[split]
+def row_batches(x: dict[str, Tensor], y: dict[str, np.ndarray]) -> Batches:
+    """Mini-batches of the rows of each split."""
 
-    def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
-        x, y = self.x[split], self.y[split]
-        order = rng.permutation(len(x)) if rng is not None else np.arange(len(x))
-        for start in range(0, len(x), BATCH_ROWS):
+    def batches(split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        order = rng.permutation(len(y[split])) if rng is not None else np.arange(len(y[split]))
+        for start in range(0, len(order), BATCH_ROWS):
             rows = order[start : start + BATCH_ROWS]
-            yield (x[rows],), y[rows]
+            yield (x[split][rows],), y[split][rows]
+
+    return batches
+
+
+def full_batches(inputs: dict[str, tuple[Tensor, ...]], y: dict[str, np.ndarray]) -> Batches:
+    """One batch per split with all its inputs, such as a whole graph."""
+
+    def batches(split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        yield inputs[split], y[split]
+
+    return batches
 
 
 class LinearModel:
@@ -102,15 +105,16 @@ class LinearModel:
     def __init__(self, regression: bool):
         self.regression = regression
 
-    def fit(self, rows: Rows, score: Score) -> "LinearModel":
-        x, y = rows.x["train"], rows.targets("train")
+    def fit(
+        self, x_train: Tensor, y_train: np.ndarray, x_val: Tensor, score: Score
+    ) -> "LinearModel":
         if not self.regression:
-            self.classes_, y = np.unique(y, return_inverse=True)
+            self.classes_, y_train = np.unique(y_train, return_inverse=True)
         best = -np.inf
         for C in INVERSE_REGULARIZATIONS:
             fit = self._fit_ridge if self.regression else self._fit_logistic
-            self.weight, self.bias = fit(x, y, C)
-            value = score(self, rows.targets("val"), self.predict(rows, "val"))
+            self.weight, self.bias = fit(x_train, y_train, C)
+            value = score(self.predict(x_val))
             if value > best:
                 best, weights = value, (self.weight, self.bias)
         self.weight, self.bias = weights
@@ -144,8 +148,7 @@ class LinearModel:
         return weight.detach(), bias.detach()
 
     @torch.no_grad()
-    def predict(self, rows: Rows, split: str) -> np.ndarray:
-        x = rows.x[split]
+    def predict(self, x: Tensor) -> np.ndarray:
         outputs = []
         for start in range(0, len(x), PREDICT_ROWS):
             logits = x[start : start + PREDICT_ROWS] @ self.weight + self.bias
@@ -154,9 +157,12 @@ class LinearModel:
 
 
 class Model(nn.Module):
+    """The base of MLP and GraphSAGE: training with early stopping, and prediction."""
+
     def fit(
         self,
-        data,
+        batches: Batches,
+        y_train: np.ndarray,
         regression: bool,
         score: Score,
         seed: int,
@@ -164,7 +170,6 @@ class Model(nn.Module):
         patience: int,
     ) -> "Model":
         self.regression = regression
-        y_train = data.targets("train")
         if regression:
             self.y_mean, self.y_std = float(y_train.mean()), float(y_train.std())
         else:
@@ -172,7 +177,7 @@ class Model(nn.Module):
         best = -np.inf
         for learning_rate in LEARNING_RATES:
             value, state = self._fit_learning_rate(
-                data, learning_rate, score, seed, max_epochs, patience
+                batches, learning_rate, score, seed, max_epochs, patience
             )
             if value > best:
                 best, best_state = value, state
@@ -181,7 +186,7 @@ class Model(nn.Module):
 
     def _fit_learning_rate(
         self,
-        data,
+        batches: Batches,
         learning_rate: float,
         score: Score,
         seed: int,
@@ -199,11 +204,11 @@ class Model(nn.Module):
         best, bad_epochs = -np.inf, 0
         for _ in range(max_epochs):
             self.train()
-            for inputs, y in data.batches("train", rng):
+            for inputs, y in batches("train", rng):
                 optimizer.zero_grad()
                 self._loss(self(*inputs), y).backward()
                 optimizer.step()
-            value = score(self, data.targets("val"), self.predict(data, "val"))
+            value = score(self.predict(batches, "val"))
             if value > best:
                 best, bad_epochs, state = value, 0, copy.deepcopy(self.state_dict())
             else:
@@ -222,10 +227,10 @@ class Model(nn.Module):
         )
 
     @torch.no_grad()
-    def predict(self, data, split: str) -> np.ndarray:
+    def predict(self, batches: Batches, split: str) -> np.ndarray:
         self.eval()
         outputs = []
-        for inputs, _ in data.batches(split):
+        for inputs, _ in batches(split, None):
             output = self(*inputs)
             if self.regression:
                 output = output.squeeze(1) * self.y_std + self.y_mean

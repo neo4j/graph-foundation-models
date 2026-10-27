@@ -41,7 +41,7 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -55,7 +55,7 @@ from sklearn.metrics import (
     root_mean_squared_error,
 )
 from sklearn.preprocessing import StandardScaler
-from torch_geometric.data import Data
+from torch import Tensor
 from torch_geometric.datasets import GraphLandDataset
 
 from embedding.graph_data import GraphTask, apply_per_graph
@@ -65,12 +65,13 @@ from evaluations.baseline_models import (
     MLP_PATIENCE,
     SAGE_EPOCHS,
     SAGE_PATIENCE,
-    Batch,
     GraphSAGE,
     LinearModel,
-    Rows,
+    full_batches,
     output_dim,
+    preprocessed,
     raw_feature_preprocessor,
+    row_batches,
 )
 
 RESULTS_DIR = Path("outputs/graphland")
@@ -142,63 +143,29 @@ def _metrics(task: str, y: np.ndarray, prediction: np.ndarray, classes=None) -> 
             }
 
 
-class NodeGraphs:
-    """Full-batch graphs of a node task: one graph per split; transductive splits share one.
-
-    `features[split]` holds every node of the split's graph, `nodes[split]` the nodes that
-    the split scores, and `y[split]` their targets. The features go through the fitted
-    `preprocessor` once per distinct graph.
-    """
-
-    def __init__(
-        self,
-        graphs: dict[str, Data],
-        features: dict[str, np.ndarray],
-        nodes: dict[str, np.ndarray],
-        y: dict[str, np.ndarray],
-        preprocessor,
-        device: str,
-    ):
-        device = torch.device(device)
-        tensors = {}
-        self.inputs = {}
-        for split, graph in graphs.items():
-            if id(graph) not in tensors:
-                x = preprocessor.transform(features[split]).astype(np.float32)
-                tensors[id(graph)] = torch.from_numpy(x).to(device), graph.edge_index.to(device)
-            x, edge_index = tensors[id(graph)]
-            self.inputs[split] = (x, edge_index, torch.as_tensor(nodes[split], device=device))
-        self.y = y
-        self.in_dim = self.inputs["train"][0].shape[1]
-
-    def targets(self, split: str) -> np.ndarray:
-        return self.y[split]
-
-    def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
-        yield self.inputs[split], self.y[split]
-
-
 def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     graphs = data.graphs
     nodes = {split: np.flatnonzero(graphs[split][f"{split}_mask"].numpy()) for split in SPLITS}
     y = {split: graphs[split].y.numpy()[nodes[split]] for split in SPLITS}
+    classes = None if regression else np.unique(y["train"])
     result = {split: {"n_nodes": len(y[split])} for split in SPLITS}
     result["seconds"] = {}
 
-    def val_score(model, y_val: np.ndarray, prediction: np.ndarray) -> float:
-        classes = getattr(model, "classes_", None)
-        return next(iter(_metrics(data.task, y_val, prediction, classes).values()))
+    def val_score(prediction: np.ndarray) -> float:
+        return next(iter(_metrics(data.task, y["val"], prediction, classes).values()))
 
     if args.model == "raw":
         inputs = "raw_features"
-        features = {split: graph.x.numpy() for split, graph in graphs.items()}
+        features = apply_per_graph(
+            Tensor.numpy, {split: graph.x for split, graph in graphs.items()}
+        )
         preprocessor = raw_feature_preprocessor(graphs["train"].x_categorical_mask.numpy())
     else:
         start = time.perf_counter()
         for split in ("val", "test"):
-            prediction, classes = runner.predict(graphs[split], nodes[split])
-            result[split][args.model] = _metrics(data.task, y[split], prediction, classes)
+            prediction, model_classes = runner.predict(graphs[split], nodes[split])
+            result[split][args.model] = _metrics(data.task, y[split], prediction, model_classes)
         result["seconds"][args.model] = time.perf_counter() - start
 
         start = time.perf_counter()
@@ -212,31 +179,42 @@ def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> d
         inputs = "embeddings"
         preprocessor = StandardScaler()
 
-    rows = Rows(
-        preprocessor, {split: features[split][nodes[split]] for split in SPLITS}, y, args.device
+    preprocessor.fit(features["train"][nodes["train"]])
+    x = apply_per_graph(partial(preprocessed, preprocessor, device=args.device), features)
+    edge_index = apply_per_graph(
+        partial(Tensor.to, device=args.device),
+        {split: graph.edge_index for split, graph in graphs.items()},
+    )
+    rows = {split: x[split][nodes[split]] for split in SPLITS}
+    mlp_batches = row_batches(rows, y)
+    sage_batches = full_batches(
+        {
+            split: (x[split], edge_index[split], torch.as_tensor(nodes[split], device=args.device))
+            for split in SPLITS
+        },
+        y,
     )
     out_dim = output_dim(regression, y["train"])
+
     start = time.perf_counter()
-    lr = LinearModel(regression).fit(rows, val_score)
+    lr = LinearModel(regression).fit(rows["train"], y["train"], rows["val"], val_score)
     result["seconds"][f"lr_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
-    mlp = MLP(rows.in_dim, out_dim).to(args.device)
-    mlp.fit(rows, regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    mlp = MLP(rows["train"].shape[1], out_dim).to(args.device)
+    mlp.fit(mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
     result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
-    node_graphs = NodeGraphs(graphs, features, nodes, y, preprocessor, args.device)
-    sage = GraphSAGE(node_graphs.in_dim, out_dim).to(args.device)
-    sage.fit(node_graphs, regression, val_score, seed, SAGE_EPOCHS, SAGE_PATIENCE)
+    sage = GraphSAGE(rows["train"].shape[1], out_dim).to(args.device)
+    sage.fit(sage_batches, y["train"], regression, val_score, seed, SAGE_EPOCHS, SAGE_PATIENCE)
     result["seconds"][f"sage_{inputs}"] = time.perf_counter() - start
 
-    for method, model, model_data in (
-        ("lr", lr, rows),
-        ("mlp", mlp, rows),
-        ("sage", sage, node_graphs),
-    ):
-        classes = getattr(model, "classes_", None)
-        for split in ("val", "test"):
-            prediction = model.predict(model_data, split)
+    for split in ("val", "test"):
+        predictions = {
+            "lr": lr.predict(rows[split]),
+            "mlp": mlp.predict(mlp_batches, split),
+            "sage": sage.predict(sage_batches, split),
+        }
+        for method, prediction in predictions.items():
             result[split][f"{method}_{inputs}"] = _metrics(data.task, y[split], prediction, classes)
     return result
 

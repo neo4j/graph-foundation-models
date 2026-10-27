@@ -76,9 +76,10 @@ from evaluations.baseline_models import (
     Batch,
     GraphSAGE,
     LinearModel,
-    Rows,
     output_dim,
+    preprocessed,
     raw_feature_preprocessor,
+    row_batches,
 )
 
 RESULTS_DIR = Path("outputs/relbench")
@@ -216,10 +217,8 @@ class RelationalGraphs:
             inputs.append(torch.from_numpy(self.embeddings[rows]))
         return tuple(tensor.to(self.device) for tensor in inputs)
 
-    def targets(self, split: str) -> np.ndarray:
-        return self.examples.y[self.rows[split]]
-
     def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+        """Mini-batches of the examples of a split, for `Model.fit` and `Model.predict`."""
         rows = self.rows[split]
         order = rng.permutation(rows) if rng is not None else rows
         for start in range(0, len(rows), RELATIONAL_BATCH):
@@ -233,8 +232,8 @@ def _evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int)
     result = {split: {"n_examples": len(y[split])} for split in SPLITS}
     result["seconds"] = {}
 
-    def val_score(_model, y_val: np.ndarray, prediction: np.ndarray) -> float:
-        value = next(iter(_metrics(data, y_val, prediction).values()))
+    def val_score(prediction: np.ndarray) -> float:
+        value = next(iter(_metrics(data, y["val"], prediction).values()))
         return -value if regression else value
 
     if args.model == "raw":
@@ -261,24 +260,39 @@ def _evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int)
         features = embeddings
         preprocessor = StandardScaler()
 
-    rows = Rows(preprocessor, features, y, args.device)
+    preprocessor.fit(features["train"])
+    rows = {split: preprocessed(preprocessor, features[split], args.device) for split in SPLITS}
+    mlp_batches = row_batches(rows, y)
     out_dim = output_dim(regression, y["train"])
+
     start = time.perf_counter()
-    lr = LinearModel(regression).fit(rows, val_score)
+    lr = LinearModel(regression).fit(rows["train"], y["train"], rows["val"], val_score)
     result["seconds"][f"lr_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
-    mlp = MLP(rows.in_dim, out_dim).to(args.device)
-    mlp.fit(rows, regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    mlp = MLP(rows["train"].shape[1], out_dim).to(args.device)
+    mlp.fit(mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
     result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
     graphs = RelationalGraphs(data, args.num_neighbors, embeddings, args.device)
     sage = GraphSAGE(graphs.in_dim, out_dim, graphs.entity_dim).to(args.device)
-    sage.fit(graphs, regression, val_score, seed, RELATIONAL_EPOCHS, RELATIONAL_PATIENCE)
+    sage.fit(
+        graphs.batches,
+        y["train"],
+        regression,
+        val_score,
+        seed,
+        RELATIONAL_EPOCHS,
+        RELATIONAL_PATIENCE,
+    )
     result["seconds"][f"sage_{inputs}"] = time.perf_counter() - start
 
-    for method, model, model_data in (("lr", lr, rows), ("mlp", mlp, rows), ("sage", sage, graphs)):
-        for split in ("val", "test"):
-            prediction = model.predict(model_data, split)
+    for split in ("val", "test"):
+        predictions = {
+            "lr": lr.predict(rows[split]),
+            "mlp": mlp.predict(mlp_batches, split),
+            "sage": sage.predict(graphs.batches, split),
+        }
+        for method, prediction in predictions.items():
             result[split][f"{method}_{inputs}"] = _metrics(data, y[split], prediction)
     return result
 

@@ -57,9 +57,10 @@ from evaluations.baseline_models import (
     MLP_EPOCHS,
     MLP_PATIENCE,
     LinearModel,
-    Rows,
     output_dim,
+    preprocessed,
     raw_feature_preprocessor,
+    row_batches,
 )
 
 TALENT_URL = "https://huggingface.co/datasets/LAMDA-Tabular/TALENT/resolve/main/dataset-latest.zip"
@@ -158,10 +159,10 @@ def _evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
         "n_test": len(y["test"]),
     }
 
-    def val_score(_model, y_val: np.ndarray, prediction: np.ndarray) -> float:
+    def val_score(prediction: np.ndarray) -> float:
         if regression:
-            return -root_mean_squared_error(y_val, prediction)
-        return accuracy_score(y_val, prediction.argmax(axis=1))
+            return -root_mean_squared_error(y["val"], prediction)
+        return accuracy_score(y["val"], prediction.argmax(axis=1))
 
     def scores(prediction: np.ndarray) -> dict[str, float]:
         if regression:
@@ -216,15 +217,17 @@ def _evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
         features = X
         preprocessor = raw_feature_preprocessor(data.categorical)
 
-    rows = Rows(preprocessor, features, y, args.device)
+    preprocessor.fit(features["train"])
+    rows = {split: preprocessed(preprocessor, features[split], args.device) for split in SPLITS}
+    mlp_batches = row_batches(rows, y)
     start = time.perf_counter()
-    lr = LinearModel(regression).fit(rows, val_score)
-    prediction = lr.predict(rows, "test")
+    lr = LinearModel(regression).fit(rows["train"], y["train"], rows["val"], val_score)
+    prediction = lr.predict(rows["test"])
     result[f"lr_{inputs}"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
     start = time.perf_counter()
-    mlp = MLP(rows.in_dim, output_dim(regression, y["train"])).to(args.device)
-    mlp.fit(rows, regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
-    prediction = mlp.predict(rows, "test")
+    mlp = MLP(rows["train"].shape[1], output_dim(regression, y["train"])).to(args.device)
+    mlp.fit(mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    prediction = mlp.predict(mlp_batches, "test")
     result[f"mlp_{inputs}"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
     return result
 

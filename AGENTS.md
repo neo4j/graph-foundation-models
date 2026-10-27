@@ -11,6 +11,7 @@ Do not modify anything in this file.
 - Do not add redundant or defensive error handling. Do not handle corner cases that cannot occur.
 - Follow the naming conventions and coding standards of Pytorch source code.
 - Introduce abstraction (new class or method) whenever there is actual common functionality that can greatly reduce duplication and adds clarity. Otherwise, favor simple code even at the cost of some duplication.
+- Avoid wrapping unnecessary data classes. Use pytorch native tensors and indexing whenever possible.
 - When you run any file, consider how long it takes on the given computer. Run small tests on small datasets only. Do not OOM and kill the machine.
 
 ## Writing

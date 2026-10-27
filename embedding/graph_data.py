@@ -18,13 +18,14 @@ class GraphTask:
     graphs: dict[str, Data]
 
 
-def apply_per_graph[T](function: Callable[[Data], T], graphs: dict[str, Data]) -> dict[str, T]:
-    """Return `function(graphs[split])` for each split, with one call per distinct graph.
+def apply_per_graph[V, T](function: Callable[[V], T], values: dict[str, V]) -> dict[str, T]:
+    """Return `function(values[split])` for each split, with one call per distinct value.
 
-    Splits that share one graph share one result.
+    Splits that share one graph share its values, such as its features, and so share one
+    result.
     """
     results = {}
-    for graph in graphs.values():
-        if id(graph) not in results:
-            results[id(graph)] = function(graph)
-    return {split: results[id(graph)] for split, graph in graphs.items()}
+    for value in values.values():
+        if id(value) not in results:
+            results[id(value)] = function(value)
+    return {split: results[id(value)] for split, value in values.items()}
