@@ -22,8 +22,9 @@ from graphpfn.model.graphpfn import GraphPFN, resolve_checkpoint
 from graphpfn.model.light import GraphPFNLight
 from sklearn.preprocessing import OrdinalEncoder, QuantileTransformer
 from torch import Tensor
+from torch_geometric.data import Data
 
-from embedding.graph_data import GraphData, Snapshot
+from embedding.graph_data import GraphTask
 from embedding.label_free import fold_splits, pseudo_target_values, select_pseudo_targets
 from embedding.relational_data import PaddedFeatures, RelationalTask, TemporalSampler
 
@@ -76,13 +77,13 @@ class FeaturePreprocessor:
         return X[:, self.columns].astype(np.float32)
 
 
-def task_type(n_classes: int | None) -> str:
+def _task_type(n_classes: int | None) -> str:
     if n_classes is None:
         return "regression"
     return "binclass" if n_classes == 2 else "multiclass"
 
 
-def make_graph(edge_index: Tensor, n_nodes: int, device: torch.device) -> dgl.DGLGraph:
+def _make_graph(edge_index: Tensor, n_nodes: int, device: torch.device) -> dgl.DGLGraph:
     graph = dgl.graph((edge_index[0], edge_index[1]), num_nodes=n_nodes, idtype=torch.int32)
     return prepare_graph(graph).to(device)
 
@@ -97,10 +98,10 @@ class GraphPFNEmbedder:
         state = torch.load(path, map_location="cpu", weights_only=True)["state_dict"]
         self.base.load_state_dict(state, strict=False)
         self.base.eval().to(device)
-        self.base.tfm.module.encoder_out_norm.register_forward_hook(self.capture)
+        self.base.tfm.module.encoder_out_norm.register_forward_hook(self._capture)
         self.captured = []
 
-    def capture(self, _module, _inputs, output: Tensor) -> None:
+    def _capture(self, _module, _inputs, output: Tensor) -> None:
         self.captured.append(output[0, :, -1, :].float().cpu())
 
     @torch.no_grad()
@@ -142,7 +143,7 @@ class GraphPFNEmbedder:
                 features=features,
                 y_train=y_context,
                 train_mask=context_mask,
-                task_type=task_type(n_classes),
+                task_type=_task_type(n_classes),
             )
         if n_classes is None:
             prediction = prediction * std + mean
@@ -209,14 +210,14 @@ class GraphPFNEmbedder:
 
 
 class Runner:
-    """GraphPFN on the snapshots of a GraphLand dataset.
+    """GraphPFN on the graphs of a GraphLand dataset.
 
     More than MAX_NATIVE_CLASSES classes need error-correcting output codes, which need a
     minimum number of ensemble members.
     """
 
-    def __init__(self, data: GraphData, args: argparse.Namespace, seed: int):
-        self.data = data
+    def __init__(self, data: GraphTask, args: argparse.Namespace, seed: int):
+        self.n_classes = data.n_classes
         self.args = args
         self.seed = seed
         self.device = torch.device(args.device)
@@ -226,60 +227,62 @@ class Runner:
         self.n_members = max(args.n_estimators, min_members)
         self.embedding_members = max(args.embedding_estimators, min_members)
         self.embedder = GraphPFNEmbedder(self.device)
-        train = data.snapshots["train"]
+        train = data.graphs["train"]
+        self.categorical = train.x_categorical_mask.numpy()
         self.preprocessor = FeaturePreprocessor(
-            data.numerical, data.fraction, data.categorical
-        ).fit(train.x, train.context)
+            train.x_numerical_mask.numpy(), train.x_fraction_mask.numpy(), self.categorical
+        ).fit(train.x.numpy(), train.train_mask.numpy())
         self.prepared = {}
 
-    def prepare(self, snapshot: Snapshot) -> tuple[dgl.DGLGraph, Tensor]:
-        if id(snapshot.x) not in self.prepared:
-            graph = make_graph(snapshot.edge_index, len(snapshot.x), self.device)
-            features = torch.from_numpy(self.preprocessor.transform(snapshot.x)).to(self.device)
-            self.prepared[id(snapshot.x)] = graph, features
-        return self.prepared[id(snapshot.x)]
+    def _prepare(self, graph: Data) -> tuple[dgl.DGLGraph, Tensor]:
+        if id(graph) not in self.prepared:
+            dgl_graph = _make_graph(graph.edge_index, graph.num_nodes, self.device)
+            features = self.preprocessor.transform(graph.x.numpy())
+            self.prepared[id(graph)] = dgl_graph, torch.from_numpy(features).to(self.device)
+        return self.prepared[id(graph)]
 
-    def run(self, snapshot: Snapshot, n_members: int) -> tuple[np.ndarray, np.ndarray]:
-        graph, features = self.prepare(snapshot)
+    def _run(self, graph: Data, n_members: int) -> tuple[np.ndarray, np.ndarray]:
+        dgl_graph, features = self._prepare(graph)
+        context = graph.train_mask.numpy()
         return self.embedder.run(
-            graph,
+            dgl_graph,
             features,
-            snapshot.y[snapshot.context],
-            snapshot.context,
-            self.data.n_classes,
+            graph.y.numpy()[context],
+            context,
+            self.n_classes,
             n_members,
             self.seed,
         )
 
-    def predict(self, snapshot: Snapshot) -> tuple[np.ndarray, np.ndarray | None]:
-        prediction = self.run(snapshot, self.n_members)[0][snapshot.split_mask]
-        classes = None if self.data.n_classes is None else np.arange(self.data.n_classes)
+    def predict(self, graph: Data, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        prediction = self._run(graph, self.n_members)[0][nodes]
+        classes = None if self.n_classes is None else np.arange(self.n_classes)
         return prediction, classes
 
-    def embed(self, snapshot: Snapshot) -> np.ndarray:
-        return self.run(snapshot, self.embedding_members)[1]
+    def embed(self, graph: Data) -> np.ndarray:
+        return self._run(graph, self.embedding_members)[1]
 
-    def out_of_fold(self, snapshot: Snapshot, nodes: np.ndarray) -> np.ndarray:
-        graph, features = self.prepare(snapshot)
+    def out_of_fold(self, graph: Data, nodes: np.ndarray) -> np.ndarray:
+        dgl_graph, features = self._prepare(graph)
         return self.embedder.out_of_fold_embeddings(
-            graph,
+            dgl_graph,
             features,
-            snapshot.y,
+            graph.y.numpy(),
             nodes,
-            self.data.n_classes,
+            self.n_classes,
             self.args.n_folds,
             self.embedding_members,
             self.seed,
         )
 
-    def label_free(self, snapshot: Snapshot) -> np.ndarray:
-        graph, features = self.prepare(snapshot)
+    def label_free(self, graph: Data) -> np.ndarray:
+        dgl_graph, features = self._prepare(graph)
         columns = self.preprocessor.columns
         return self.embedder.label_free_embeddings(
-            graph,
+            dgl_graph,
             features,
-            snapshot.x[:, columns],
-            self.data.categorical[columns],
+            graph.x.numpy()[:, columns],
+            self.categorical[columns],
             self.args.pseudo_targets,
             self.embedding_members,
             self.args.n_folds,
@@ -306,12 +309,12 @@ class RelBenchRunner:
         self.entity, self.times, self.y = examples.entity, examples.time, examples.y
         self.rng = np.random.default_rng(seed)
 
-    def context(self, rows: np.ndarray) -> np.ndarray:
+    def _context(self, rows: np.ndarray) -> np.ndarray:
         if len(rows) > self.args.context_size:
             return np.sort(self.rng.choice(rows, self.args.context_size, replace=False))
         return rows
 
-    def run(
+    def _run(
         self,
         context: np.ndarray,
         query: np.ndarray,
@@ -337,7 +340,7 @@ class RelBenchRunner:
         numerical = ~categorical
         preprocessor = FeaturePreprocessor(numerical, np.zeros_like(numerical), categorical)
         features = preprocessor.fit(X, np.ones(len(X), dtype=bool)).transform(X)
-        graph = make_graph(torch.from_numpy(subgraph.edge_index), len(X), self.device)
+        graph = _make_graph(torch.from_numpy(subgraph.edge_index), len(X), self.device)
         context_mask = np.zeros(len(X), dtype=bool)
         context_mask[: len(context)] = True
         prediction, embeddings = self.embedder.run(
@@ -352,7 +355,7 @@ class RelBenchRunner:
         query_nodes = np.arange(len(context), len(rows))
         return prediction[query_nodes], embeddings[query_nodes]
 
-    def batches(
+    def _batches(
         self,
         context: np.ndarray,
         query: np.ndarray,
@@ -362,23 +365,23 @@ class RelBenchRunner:
         drop: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         outputs = [
-            self.run(context, batch, y, n_classes, n_members, drop)
+            self._run(context, batch, y, n_classes, n_members, drop)
             for batch in np.array_split(query, max(1, len(query) // QUERY_BATCH))
         ]
         return tuple(np.concatenate(values) for values in zip(*outputs, strict=True))
 
     def predict(self, split: str) -> np.ndarray:
-        context = self.context(self.rows["train"])
+        context = self._context(self.rows["train"])
         query = self.rows[split]
-        return self.batches(context, query, self.y, self.data.n_classes, self.args.n_estimators)[0]
+        return self._batches(context, query, self.y, self.data.n_classes, self.args.n_estimators)[0]
 
     def embed(self, split: str) -> np.ndarray:
-        context = self.context(self.rows["train"])
+        context = self._context(self.rows["train"])
         query = self.rows[split]
         members = self.args.embedding_estimators
-        return self.batches(context, query, self.y, self.data.n_classes, members)[1]
+        return self._batches(context, query, self.y, self.data.n_classes, members)[1]
 
-    def out_of_fold(
+    def _out_of_fold(
         self, rows: np.ndarray, y: np.ndarray, n_classes: int | None, drop: int | None = None
     ) -> np.ndarray:
         """Embed the given examples with the other given examples as context, by entity."""
@@ -387,8 +390,8 @@ class RelBenchRunner:
         for context, query in fold_splits(
             n_classes is not None, self.args.n_folds, y[rows], groups
         ):
-            embeddings[query] = self.batches(
-                self.context(rows[context]),
+            embeddings[query] = self._batches(
+                self._context(rows[context]),
                 rows[query],
                 y,
                 n_classes,
@@ -398,7 +401,7 @@ class RelBenchRunner:
         return embeddings
 
     def out_of_fold_train(self) -> np.ndarray:
-        return self.out_of_fold(self.rows["train"], self.y, self.data.n_classes)
+        return self._out_of_fold(self.rows["train"], self.y, self.data.n_classes)
 
     def label_free(self) -> dict[str, np.ndarray]:
         """Embed every example with entity columns as pseudo-targets, out of fold by entity."""
@@ -408,6 +411,6 @@ class RelBenchRunner:
         embeddings = []
         for target in select_pseudo_targets(X, categorical, self.args.pseudo_targets, self.rng):
             y, n_classes = pseudo_target_values(X[self.entity], target)
-            embeddings.append(self.out_of_fold(rows, y, n_classes, offset + target.column))
+            embeddings.append(self._out_of_fold(rows, y, n_classes, offset + target.column))
         embeddings = np.concatenate(embeddings, axis=1)
         return {split: embeddings[rows] for split, rows in self.rows.items()}

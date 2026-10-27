@@ -59,7 +59,7 @@ class RelationalTask:
         return examples, rows
 
 
-def is_identifier(name: str) -> bool:
+def _is_identifier(name: str) -> bool:
     words = re.sub(r"([a-z])([A-Z])", r"\1_\2", name).split("_")
     return name.endswith("ID") or any(word.lower() == "id" for word in words)
 
@@ -75,7 +75,7 @@ def typed_columns(
     """
     columns, categorical, names = [], [], []
     for name in df.columns:
-        if name in drop or is_identifier(name):
+        if name in drop or _is_identifier(name):
             continue
         series = df[name]
         if pd.api.types.is_datetime64_any_dtype(series):
@@ -163,12 +163,12 @@ class TemporalSampler:
                     Link(child, parent, parent_row, children, pointer, key, ranks, times)
                 )
 
-    def allowed(self, table: str, rows: np.ndarray, times: np.ndarray) -> np.ndarray:
+    def _allowed(self, table: str, rows: np.ndarray, times: np.ndarray) -> np.ndarray:
         if self.times[table] is None:
             return np.ones(len(rows), dtype=bool)
         return self.times[table][rows] <= times
 
-    def recent_children(
+    def _recent_children(
         self, link: Link, parents: np.ndarray, times: np.ndarray, k: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """Up to k most recent children of each parent dated at or before its time."""
@@ -184,7 +184,7 @@ class TemporalSampler:
         offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
         return link.children[np.repeat(start, counts) + offsets], source
 
-    def node_key(self, example: np.ndarray, table: np.ndarray, row: np.ndarray) -> np.ndarray:
+    def _node_key(self, example: np.ndarray, table: np.ndarray, row: np.ndarray) -> np.ndarray:
         return (example * len(self.names) + table) * self.stride + row
 
     def sample(
@@ -202,13 +202,13 @@ class TemporalSampler:
                 at_child = frontier[table[frontier] == child]
                 parents = link.parent_row[row[at_child]]
                 keep = parents >= 0
-                keep[keep] = self.allowed(
+                keep[keep] = self._allowed(
                     link.parent, parents[keep], times[example[at_child][keep]]
                 )
                 found.append((example[at_child][keep], np.full(keep.sum(), parent), parents[keep]))
                 origin.append(at_child[keep])
                 at_parent = frontier[table[frontier] == parent]
-                children, source = self.recent_children(
+                children, source = self._recent_children(
                     link, row[at_parent], times[example[at_parent]], k
                 )
                 found.append((example[at_parent][source], np.full(len(children), child), children))
@@ -216,15 +216,15 @@ class TemporalSampler:
             pieces = zip(*found, strict=True)
             new_example, new_table, new_row = (np.concatenate(piece) for piece in pieces)
             origin = np.concatenate(origin)
-            keys = self.node_key(example, table, row)
-            new_keys = self.node_key(new_example, new_table, new_row)
+            keys = self._node_key(example, table, row)
+            new_keys = self._node_key(new_example, new_table, new_row)
             fresh_keys, first = np.unique(new_keys, return_index=True)
             fresh = first[~np.isin(fresh_keys, keys)]
             start = len(example)
             example = np.concatenate([example, new_example[fresh]])
             table = np.concatenate([table, new_table[fresh]])
             row = np.concatenate([row, new_row[fresh]])
-            keys = self.node_key(example, table, row)
+            keys = self._node_key(example, table, row)
             order = np.argsort(keys)
             target = order[np.searchsorted(keys[order], new_keys)]
             edges.append(np.stack([origin, target]))

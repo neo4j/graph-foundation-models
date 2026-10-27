@@ -20,8 +20,9 @@ import pandas as pd
 import sdm
 import torch
 from torch import Tensor
+from torch_geometric.data import Data
 
-from embedding.graph_data import GraphData, Snapshot
+from embedding.graph_data import GraphTask
 from embedding.label_free import fold_splits, pseudo_target_values, select_pseudo_targets
 from embedding.relational_data import RelationalTask
 
@@ -97,10 +98,10 @@ class KumoEmbedder:
         self.model = sdm.models.KumoRelational(device=device)
         self.recipe = self.model.default_recipe()
         for model in self.model.models.values():
-            model.icl_block.head.register_forward_pre_hook(self.capture)
+            model.icl_block.head.register_forward_pre_hook(self._capture)
         self.captured = []
 
-    def capture(self, _module, args: tuple[Tensor, ...]) -> None:
+    def _capture(self, _module, args: tuple[Tensor, ...]) -> None:
         self.captured.append(args[0].detach().float().cpu())
 
     @torch.no_grad()
@@ -230,17 +231,18 @@ class KumoEmbedder:
         return np.concatenate(embeddings, axis=1)
 
 
-def graph_task(snapshot: Snapshot, categorical: np.ndarray) -> EntityTask:
-    """A GraphLand snapshot as a nodes table and an edges table."""
-    columns = {NODE_ID: np.arange(len(snapshot.x))}
+def _graph_task(graph: Data) -> EntityTask:
+    """A GraphLand graph as a nodes table and an edges table."""
+    x = graph.x.numpy()
+    columns = {NODE_ID: np.arange(graph.num_nodes)}
     stypes = {NODE_ID: "id"}
-    for column, is_categorical in enumerate(categorical):
+    for column, is_categorical in enumerate(graph.x_categorical_mask.numpy()):
         name = f"feature_{column}"
         dtype = np.int64 if is_categorical else np.float32
-        columns[name] = snapshot.x[:, column].astype(dtype)
+        columns[name] = x[:, column].astype(dtype)
         stypes[name] = "categorical" if is_categorical else "numerical"
     nodes = sdm.TableTensor.from_pandas(pd.DataFrame(columns), stypes=stypes)
-    src, dst = snapshot.edge_index.numpy()
+    src, dst = graph.edge_index.numpy()
     once = src < dst
     edges = sdm.TableTensor.from_pandas(
         pd.DataFrame({"src": src[once], "dst": dst[once]}), stypes={"src": "id", "dst": "id"}
@@ -257,14 +259,14 @@ def graph_task(snapshot: Snapshot, categorical: np.ndarray) -> EntityTask:
             for key in ("src", "dst")
         ],
     )
-    return EntityTask(data, "nodes", NODE_ID, nodes[NODE_ID], np.arange(len(snapshot.x)))
+    return EntityTask(data, "nodes", NODE_ID, nodes[NODE_ID], np.arange(graph.num_nodes))
 
 
 class Runner:
-    """Kumo Relational on the snapshots of a GraphLand dataset."""
+    """Kumo Relational on the graphs of a GraphLand dataset."""
 
-    def __init__(self, data: GraphData, args: argparse.Namespace, seed: int):
-        self.data = data
+    def __init__(self, data: GraphTask, args: argparse.Namespace, seed: int):
+        self.n_classes = data.n_classes
         self.args = args
         self.seed = seed
         self.embedder = KumoEmbedder(
@@ -272,43 +274,44 @@ class Runner:
         )
         self.tasks = {}
 
-    def task(self, snapshot: Snapshot) -> EntityTask:
-        if id(snapshot.x) not in self.tasks:
-            self.tasks[id(snapshot.x)] = graph_task(snapshot, self.data.categorical)
-        return self.tasks[id(snapshot.x)]
+    def _task(self, graph: Data) -> EntityTask:
+        if id(graph) not in self.tasks:
+            self.tasks[id(graph)] = _graph_task(graph)
+        return self.tasks[id(graph)]
 
-    def run(self, snapshot: Snapshot, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
+    def _run(self, graph: Data, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
+        context = graph.train_mask.numpy()
         return self.embedder.run(
-            self.task(snapshot),
-            snapshot.y,
-            snapshot.context,
-            ~snapshot.context,
-            self.data.n_classes,
+            self._task(graph),
+            graph.y.numpy(),
+            context,
+            ~context,
+            self.n_classes,
             n_estimators,
             self.seed,
         )
 
-    def predict(self, snapshot: Snapshot) -> tuple[np.ndarray, np.ndarray | None]:
-        prediction = self.run(snapshot, self.args.n_estimators)[0][snapshot.split_mask]
-        classes = None if self.data.n_classes is None else np.arange(self.data.n_classes)
+    def predict(self, graph: Data, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        prediction = self._run(graph, self.args.n_estimators)[0][nodes]
+        classes = None if self.n_classes is None else np.arange(self.n_classes)
         return prediction, classes
 
-    def embed(self, snapshot: Snapshot) -> np.ndarray:
-        return self.run(snapshot, self.args.embedding_estimators)[1]
+    def embed(self, graph: Data) -> np.ndarray:
+        return self._run(graph, self.args.embedding_estimators)[1]
 
-    def out_of_fold(self, snapshot: Snapshot, nodes: np.ndarray) -> np.ndarray:
+    def out_of_fold(self, graph: Data, nodes: np.ndarray) -> np.ndarray:
         return self.embedder.out_of_fold_embeddings(
-            self.task(snapshot),
-            snapshot.y,
+            self._task(graph),
+            graph.y.numpy(),
             nodes,
-            self.data.n_classes,
+            self.n_classes,
             self.args.n_folds,
             self.args.embedding_estimators,
             self.seed,
         )
 
-    def label_free(self, snapshot: Snapshot) -> np.ndarray:
-        task = self.task(snapshot)
+    def label_free(self, graph: Data) -> np.ndarray:
+        task = self._task(graph)
         return self.embedder.label_free_embeddings(
             task,
             *task.features(),
@@ -319,7 +322,7 @@ class Runner:
         )
 
 
-def relational_task(data: RelationalTask) -> EntityTask:
+def _relational_task(data: RelationalTask) -> EntityTask:
     """A RelBench database as Kumo tables, with all examples of all splits as task rows."""
     tables = {}
     for name, table in data.tables.items():
@@ -365,24 +368,24 @@ class RelBenchRunner:
         self.embedder = KumoEmbedder(
             torch.device(args.device), tuple(args.num_neighbors), args.context_size
         )
-        self.task = relational_task(data)
+        self.task = _relational_task(data)
         self.y = np.concatenate([examples.y for examples in data.examples.values()])
         sizes = np.cumsum([0, *(len(examples.y) for examples in data.examples.values())])
         self.rows = {
             split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(data.examples)
         }
 
-    def mask(self, split: str) -> np.ndarray:
+    def _mask(self, split: str) -> np.ndarray:
         mask = np.zeros(len(self.y), dtype=bool)
         mask[self.rows[split]] = True
         return mask
 
-    def run(self, split: str, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
+    def _run(self, split: str, n_estimators: int) -> tuple[np.ndarray, np.ndarray]:
         prediction, embeddings = self.embedder.run(
             self.task,
             self.y,
-            self.mask("train"),
-            self.mask(split),
+            self._mask("train"),
+            self._mask(split),
             self.data.n_classes,
             n_estimators,
             self.seed,
@@ -390,10 +393,10 @@ class RelBenchRunner:
         return prediction[self.rows[split]], embeddings[self.rows[split]]
 
     def predict(self, split: str) -> np.ndarray:
-        return self.run(split, self.args.n_estimators)[0]
+        return self._run(split, self.args.n_estimators)[0]
 
     def embed(self, split: str) -> np.ndarray:
-        return self.run(split, self.args.embedding_estimators)[1]
+        return self._run(split, self.args.embedding_estimators)[1]
 
     def out_of_fold_train(self) -> np.ndarray:
         return self.embedder.out_of_fold_embeddings(

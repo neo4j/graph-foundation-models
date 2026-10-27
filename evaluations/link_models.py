@@ -156,7 +156,7 @@ class LinkPredictor:
         return self
 
     @torch.no_grad()
-    def scores(self, graph: LinkGraph, src: Tensor, dst: Tensor) -> np.ndarray:
+    def _scores(self, graph: LinkGraph, src: Tensor, dst: Tensor) -> np.ndarray:
         self.model.eval()
         h = self.model.encode(graph.x, graph.edge_index)
         scores = [
@@ -168,4 +168,4 @@ class LinkPredictor:
     def evaluate(self, graph: LinkGraph) -> dict[str, float]:
         src, dst = case_nodes(graph.pairs.cpu().numpy(), graph.negatives.cpu().numpy())
         src, dst = (torch.from_numpy(nodes).to(self.device) for nodes in (src, dst))
-        return ranking_metrics(*split_scores(self.scores(graph, src, dst), graph.pairs.shape[1]))
+        return ranking_metrics(*split_scores(self._scores(graph, src, dst), graph.pairs.shape[1]))

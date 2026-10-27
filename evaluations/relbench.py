@@ -116,7 +116,7 @@ def database_tables(db) -> dict[str, Table]:
     }
 
 
-def load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -> RelationalTask:
+def _load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -> RelationalTask:
     data = relbench.load_dataset(dataset)
     task = data.load_task(task_name)
     tables = database_tables(task.get_db(upto_test_timestamp=False))
@@ -151,7 +151,7 @@ def load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) ->
     )
 
 
-def metrics(task: RelationalTask, y: np.ndarray, prediction: np.ndarray) -> dict[str, float]:
+def _metrics(task: RelationalTask, y: np.ndarray, prediction: np.ndarray) -> dict[str, float]:
     """The RelBench metric comes first in each dict."""
     if task.task == "regression":
         mae = mean_absolute_error(y, prediction)
@@ -189,7 +189,7 @@ class RelationalGraphs:
         self.examples, self.rows = data.stacked()
         self.sampler = TemporalSampler(data.tables)
         self.padded = PaddedFeatures(data.tables)
-        X = self.features(self.rows["train"])[1]
+        X = self._features(self.rows["train"])[1]
         self.preprocessor = raw_feature_preprocessor(self.padded.categorical).fit(X)
         self.in_dim = self.preprocessor.transform(X[:1]).shape[1]
         self.embeddings, self.entity_dim = None, None
@@ -199,7 +199,7 @@ class RelationalGraphs:
             self.embeddings = np.concatenate(scaled).astype(np.float32)
             self.entity_dim = self.embeddings.shape[1]
 
-    def features(self, rows: np.ndarray) -> tuple[Subgraph, np.ndarray]:
+    def _features(self, rows: np.ndarray) -> tuple[Subgraph, np.ndarray]:
         times = self.examples.time[rows]
         subgraph = self.sampler.sample(
             self.entity_table, self.examples.entity[rows], times, self.num_neighbors
@@ -208,7 +208,7 @@ class RelationalGraphs:
 
     def inputs(self, rows: np.ndarray) -> tuple[Tensor, ...]:
         """GraphSAGE inputs for the neighborhoods of the given examples, on the device."""
-        subgraph, X = self.features(rows)
+        subgraph, X = self._features(rows)
         x = torch.from_numpy(self.preprocessor.transform(X).astype(np.float32))
         edge_index = to_undirected(torch.from_numpy(subgraph.edge_index))
         inputs = [x, edge_index, torch.arange(len(rows))]
@@ -227,14 +227,14 @@ class RelationalGraphs:
             yield self.inputs(batch), self.examples.y[batch]
 
 
-def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) -> dict:
+def _evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     y = {split: data.examples[split].y for split in SPLITS}
     result = {split: {"n_examples": len(y[split])} for split in SPLITS}
     result["seconds"] = {}
 
     def val_score(_model, y_val: np.ndarray, prediction: np.ndarray) -> float:
-        value = next(iter(metrics(data, y_val, prediction).values()))
+        value = next(iter(_metrics(data, y_val, prediction).values()))
         return -value if regression else value
 
     if args.model == "raw":
@@ -245,7 +245,7 @@ def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) 
     else:
         start = time.perf_counter()
         for split in ("val", "test"):
-            result[split][args.model] = metrics(data, y[split], runner.predict(split))
+            result[split][args.model] = _metrics(data, y[split], runner.predict(split))
         result["seconds"][args.model] = time.perf_counter() - start
 
         start = time.perf_counter()
@@ -279,11 +279,11 @@ def evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) 
     for method, model, model_data in (("lr", lr, rows), ("mlp", mlp, rows), ("sage", sage, graphs)):
         for split in ("val", "test"):
             prediction = model.predict(model_data, split)
-            result[split][f"{method}_{inputs}"] = metrics(data, y[split], prediction)
+            result[split][f"{method}_{inputs}"] = _metrics(data, y[split], prediction)
     return result
 
 
-def results_path(args: argparse.Namespace) -> Path:
+def _results_path(args: argparse.Namespace) -> Path:
     if args.model == "raw":
         return RESULTS_DIR / "raw.jsonl"
     embedding = (
@@ -299,20 +299,20 @@ def write_result(path: Path, result: dict) -> None:
         results.write(json.dumps(result) + "\n")
 
 
-def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
+def _evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
     dataset, task_name = name.split("/")
-    data = load_relbench(dataset, task_name, args.max_examples, seed)
+    data = _load_relbench(dataset, task_name, args.max_examples, seed)
     result = {"task": name, "task_type": data.task, "seed": seed}
     if not select_pseudo_targets(data.X, data.categorical, 1, np.random.default_rng(0)):
         print(f"{name}: no usable column in the entity table", flush=True)
-        write_result(results_path(args), {**result, "error": "no usable entity column"})
+        write_result(_results_path(args), {**result, "error": "no usable entity column"})
         return
     runner = None
     if args.model != "raw":
         module = importlib.import_module(f"embedding.use_{args.model}")
         runner = module.RelBenchRunner(data, args, seed)
     try:
-        result.update(evaluate(data, runner, args, seed))
+        result.update(_evaluate(data, runner, args, seed))
         scores = "  ".join(
             f"{model} {next(iter(values.values())):.4f}"
             for model, values in result["test"].items()
@@ -322,16 +322,16 @@ def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
     except torch.cuda.OutOfMemoryError:
         result["error"] = "OutOfMemoryError"
         print(f"{name} seed {seed}: out of GPU memory", flush=True)
-    write_result(results_path(args), result)
+    write_result(_results_path(args), result)
 
 
-def run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> None:
     """Run every pending (task, seed) in its own subprocess.
 
     A run is done when its line has no error and has the GraphSAGE baseline, which older
     lines lack.
     """
-    path = results_path(args)
+    path = _results_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     sage = "sage_raw_features" if args.model == "raw" else "sage_embeddings"
     done = set()
@@ -375,6 +375,6 @@ if __name__ == "__main__":
     if args.context_size is None:
         args.context_size = DEFAULT_CONTEXT_SIZE.get(args.model)
     if args.run:
-        evaluate_run(args.run[0], int(args.run[1]), args)
+        _evaluate_run(args.run[0], int(args.run[1]), args)
     else:
-        run(args)
+        _run(args)

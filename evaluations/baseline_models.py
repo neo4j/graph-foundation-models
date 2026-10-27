@@ -108,7 +108,7 @@ class LinearModel:
             self.classes_, y = np.unique(y, return_inverse=True)
         best = -np.inf
         for C in INVERSE_REGULARIZATIONS:
-            fit = self.fit_ridge if self.regression else self.fit_logistic
+            fit = self._fit_ridge if self.regression else self._fit_logistic
             self.weight, self.bias = fit(x, y, C)
             value = score(self, rows.targets("val"), self.predict(rows, "val"))
             if value > best:
@@ -116,7 +116,7 @@ class LinearModel:
         self.weight, self.bias = weights
         return self
 
-    def fit_ridge(self, x: Tensor, y: np.ndarray, C: float) -> tuple[Tensor, Tensor]:
+    def _fit_ridge(self, x: Tensor, y: np.ndarray, C: float) -> tuple[Tensor, Tensor]:
         y = torch.as_tensor(y, dtype=torch.float32, device=x.device)
         x_mean, y_mean = x.mean(dim=0), y.mean()
         x = x - x_mean
@@ -124,7 +124,7 @@ class LinearModel:
         weight = torch.linalg.solve(x.T @ x + penalty, x.T @ (y - y_mean))
         return weight, y_mean - x_mean @ weight
 
-    def fit_logistic(self, x: Tensor, codes: np.ndarray, C: float) -> tuple[Tensor, Tensor]:
+    def _fit_logistic(self, x: Tensor, codes: np.ndarray, C: float) -> tuple[Tensor, Tensor]:
         y = torch.as_tensor(codes, device=x.device)
         n_rows, n_features = x.shape
         weight = torch.zeros(n_features, len(self.classes_), device=x.device, requires_grad=True)
@@ -171,7 +171,7 @@ class Model(nn.Module):
             self.classes_ = np.unique(y_train)
         best = -np.inf
         for learning_rate in LEARNING_RATES:
-            value, state = self.fit_learning_rate(
+            value, state = self._fit_learning_rate(
                 data, learning_rate, score, seed, max_epochs, patience
             )
             if value > best:
@@ -179,7 +179,7 @@ class Model(nn.Module):
         self.load_state_dict(best_state)
         return self
 
-    def fit_learning_rate(
+    def _fit_learning_rate(
         self,
         data,
         learning_rate: float,
@@ -201,7 +201,7 @@ class Model(nn.Module):
             self.train()
             for inputs, y in data.batches("train", rng):
                 optimizer.zero_grad()
-                self.loss(self(*inputs), y).backward()
+                self._loss(self(*inputs), y).backward()
                 optimizer.step()
             value = score(self, data.targets("val"), self.predict(data, "val"))
             if value > best:
@@ -212,7 +212,7 @@ class Model(nn.Module):
                     break
         return best, state
 
-    def loss(self, outputs: Tensor, y: np.ndarray) -> Tensor:
+    def _loss(self, outputs: Tensor, y: np.ndarray) -> Tensor:
         device = outputs.device
         if self.regression:
             target = torch.as_tensor((y - self.y_mean) / self.y_std, dtype=torch.float32)

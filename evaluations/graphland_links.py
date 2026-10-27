@@ -43,12 +43,11 @@ import numpy as np
 import torch
 from sklearn.preprocessing import StandardScaler
 from torch import Tensor
-from torch_geometric.datasets import GraphLandDataset
-from torch_geometric.utils import to_undirected
+from torch_geometric.data import Data
 
-from embedding.graph_data import GraphData, Snapshot
+from embedding.graph_data import GraphTask, apply_per_graph
 from evaluations.baseline_models import LEARNING_RATES, raw_feature_preprocessor
-from evaluations.graphland import DEFAULT_ESTIMATORS, NO_TEMPORAL_SPLIT
+from evaluations.graphland import DEFAULT_ESTIMATORS, NO_TEMPORAL_SPLIT, graphland_dataset
 from evaluations.link_models import (
     LinkGraph,
     LinkPredictor,
@@ -73,46 +72,35 @@ SPLIT_TYPES = ("random", "cold")
 
 @dataclass
 class LinkSplit:
-    """The known graph of one split and its positive pairs. Nodes are indexed in this graph."""
+    """The known graph of one split and its positive pairs. Nodes are indexed in this graph.
 
-    x: np.ndarray
-    edge_index: Tensor
+    The train mask of the graph marks the context nodes of the label-free embeddings.
+    """
+
+    graph: Data
     pairs: np.ndarray
     negatives: np.ndarray | None
-    context: np.ndarray
 
 
-@dataclass
-class LinkData:
-    numerical: np.ndarray
-    fraction: np.ndarray
-    categorical: np.ndarray
-    splits: dict[str, LinkSplit]
-
-
-def load_dataset(name: str, split_type: str) -> GraphLandDataset:
-    return GraphLandDataset(
-        "data/graphland",
-        name,
-        split_type,
-        numerical_features_transform=None,
-        fraction_features_transform=None,
-        categorical_features_transform=None,
-        regression_targets_transform=None,
-    )
-
-
-def undirected_pairs(edge_index: Tensor) -> np.ndarray:
-    """Each undirected edge once, as (smaller node, larger node)."""
-    src, dst = to_undirected(edge_index).numpy()
+def _undirected_pairs(edge_index: Tensor) -> np.ndarray:
+    """Each edge of an undirected graph once, as (smaller node, larger node)."""
+    src, dst = edge_index.numpy()
     return np.stack([src, dst])[:, src < dst]
 
 
-def both_directions(pairs: np.ndarray) -> Tensor:
-    return torch.from_numpy(np.concatenate([pairs, pairs[::-1]], axis=1))
+def _known_graph(graph: Data, pairs: np.ndarray, train_mask: np.ndarray) -> Data:
+    """The nodes of `graph` with the known pairs as undirected edges."""
+    return Data(
+        x=graph.x,
+        edge_index=torch.from_numpy(np.concatenate([pairs, pairs[::-1]], axis=1)),
+        train_mask=torch.from_numpy(train_mask),
+        x_numerical_mask=graph.x_numerical_mask,
+        x_fraction_mask=graph.x_fraction_mask,
+        x_categorical_mask=graph.x_categorical_mask,
+    )
 
 
-def cases(
+def _cases(
     pairs: np.ndarray, full: np.ndarray, n_nodes: int, args: argparse.Namespace, seed: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """At most --max-pairs positives, each with its negatives from the full graph."""
@@ -126,34 +114,25 @@ def cases(
     return pairs, negatives
 
 
-def random_split(name: str, args: argparse.Namespace, seed: int) -> LinkData:
-    dataset = load_dataset(name, "RL")
-    graph = dataset[0]
-    pairs = undirected_pairs(graph.edge_index)
+def _random_split(name: str, args: argparse.Namespace, seed: int) -> dict[str, LinkSplit]:
+    graph = graphland_dataset(name, "RL")[0]
+    n_nodes = graph.num_nodes
+    pairs = _undirected_pairs(graph.edge_index)
     order = np.random.default_rng(seed).permutation(pairs.shape[1])
     n_val, n_test = (int(FRACTIONS[split] * len(order)) for split in ("val", "test"))
     held = {"val": pairs[:, order[:n_val]], "test": pairs[:, order[n_val : n_val + n_test]]}
     train = pairs[:, order[n_val + n_test :]]
-    x = graph.x.numpy()
-    known = both_directions(train)
-    context = np.ones(len(x), dtype=bool)
-    splits = {"train": LinkSplit(x, known, train, None, context)}
+    known = _known_graph(graph, train, np.ones(n_nodes, dtype=bool))
+    splits = {"train": LinkSplit(known, train, None)}
     for split, positives in held.items():
-        splits[split] = LinkSplit(x, known, *cases(positives, pairs, len(x), args, seed), context)
-    return LinkData(
-        graph.x_numerical_mask.numpy(),
-        graph.x_fraction_mask.numpy(),
-        graph.x_categorical_mask.numpy(),
-        splits,
-    )
+        splits[split] = LinkSplit(known, *_cases(positives, pairs, n_nodes, args, seed))
+    return splits
 
 
-def cold_split(name: str, args: argparse.Namespace, seed: int) -> LinkData:
-    dataset = load_dataset(name, "THI")
-    graphs = [dataset[i] for i in range(3)]
+def _cold_split(name: str, args: argparse.Namespace, seed: int) -> dict[str, LinkSplit]:
+    graphs = list(graphland_dataset(name, "THI"))
     ids = [graph.cross_snapshot_node_id.numpy() for graph in graphs]
-    pairs = [undirected_pairs(graph.edge_index) for graph in graphs]
-    x = [graph.x.numpy() for graph in graphs]
+    pairs = [_undirected_pairs(graph.edge_index) for graph in graphs]
 
     def mapped(earlier: int, later: int) -> np.ndarray:
         """The pairs of an earlier snapshot in the node indices of a later one."""
@@ -162,54 +141,22 @@ def cold_split(name: str, args: argparse.Namespace, seed: int) -> LinkData:
         return position[ids[earlier][pairs[earlier]]]
 
     known = {"val": mapped(0, 1), "test": mapped(1, 2)}
-    context = {"val": np.isin(ids[1], ids[0]), "test": np.isin(ids[2], ids[0])}
-    train_edges = both_directions(known["val"])
-    splits = {"train": LinkSplit(x[1], train_edges, known["val"], None, context["val"])}
+    known_graphs = {
+        split: _known_graph(graphs[later], known[split], np.isin(ids[later], ids[0]))
+        for split, later in (("val", 1), ("test", 2))
+    }
+    splits = {"train": LinkSplit(known_graphs["val"], known["val"], None)}
     for split, later in (("val", 1), ("test", 2)):
-        n_nodes = len(x[later])
+        n_nodes = graphs[later].num_nodes
         keys = pair_keys(*pairs[later], n_nodes)
         new = ~np.isin(keys, pair_keys(*known[split], n_nodes), kind="sort")
-        pairs_split, negatives = cases(pairs[later][:, new], pairs[later], n_nodes, args, seed)
-        edges = splits["train"].edge_index if split == "val" else both_directions(known[split])
-        splits[split] = LinkSplit(x[later], edges, pairs_split, negatives, context[split])
-    graph = dataset[0]
-    return LinkData(
-        graph.x_numerical_mask.numpy(),
-        graph.x_fraction_mask.numpy(),
-        graph.x_categorical_mask.numpy(),
-        splits,
-    )
+        cases = _cases(pairs[later][:, new], pairs[later], n_nodes, args, seed)
+        splits[split] = LinkSplit(known_graphs[split], *cases)
+    return splits
 
 
-def apply_per_graph(function, values: dict) -> dict:
-    """Return `function(values[split])` for each split.
-
-    Splits that share one object, such as the splits of a transductive split type, share one
-    result.
-    `function` runs once for each distinct object.
-    """
-    results = {}
-    for value in values.values():
-        if id(value) not in results:
-            results[id(value)] = function(value)
-    return {split: results[id(value)] for split, value in values.items()}
-
-
-def snapshots(data: LinkData) -> dict[str, Snapshot]:
-    """One snapshot per distinct known graph, for the embedding runners."""
-    made = {}
-    for link in data.splits.values():
-        key = (id(link.x), id(link.edge_index))
-        if key not in made:
-            n_nodes = len(link.x)
-            zeros = np.zeros(n_nodes, dtype=np.float32)
-            ones = np.ones(n_nodes, dtype=bool)
-            made[key] = Snapshot(link.x, zeros, link.edge_index, link.context, ones)
-    return {split: made[(id(link.x), id(link.edge_index))] for split, link in data.splits.items()}
-
-
-def evaluate(data: LinkData, runner, args: argparse.Namespace, seed: int) -> dict:
-    splits = data.splits
+def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, seed: int) -> dict:
+    graphs = {split: link.graph for split, link in splits.items()}
     result = {split: {"n_pairs": splits[split].pairs.shape[1]} for split in ("val", "test")}
     result["seconds"] = {}
     device = torch.device(args.device)
@@ -219,70 +166,64 @@ def evaluate(data: LinkData, runner, args: argparse.Namespace, seed: int) -> dic
         for split in ("val", "test"):
             link = splits[split]
             src, dst = case_nodes(link.pairs, link.negatives)
-            scores = heuristic_scores(link.edge_index, len(link.x), src, dst)
+            scores = heuristic_scores(link.graph.edge_index, link.graph.num_nodes, src, dst)
             for name, values in scores.items():
                 result[split][name] = ranking_metrics(*split_scores(values, link.pairs.shape[1]))
         result["seconds"]["heuristics"] = time.perf_counter() - start
         inputs = "raw_features"
-        features = {split: link.x for split, link in splits.items()}
-        preprocessor = raw_feature_preprocessor(data.categorical)
+        features = {split: graph.x.numpy() for split, graph in graphs.items()}
+        preprocessor = raw_feature_preprocessor(graphs["train"].x_categorical_mask.numpy())
     else:
         start = time.perf_counter()
-        features = apply_per_graph(runner.label_free, snapshots(data))
+        features = apply_per_graph(runner.label_free, graphs)
         result["seconds"]["embeddings"] = time.perf_counter() - start
         result["embedding_dim"] = features["train"].shape[1]
         inputs = "embeddings"
         preprocessor = StandardScaler()
 
-    preprocessor.fit(features["train"][splits["train"].context])
-
-    def preprocess(array: np.ndarray) -> Tensor:
-        return torch.from_numpy(preprocessor.transform(array).astype(np.float32)).to(device)
-
-    def to_device(edge_index: Tensor) -> Tensor:
-        return edge_index.to(device)
-
-    x = apply_per_graph(preprocess, features)
-    edges = apply_per_graph(to_device, {split: link.edge_index for split, link in splits.items()})
-    graphs = {}
+    preprocessor.fit(features["train"][graphs["train"].train_mask.numpy()])
+    tensors = {}
+    link_graphs = {}
     for split, link in splits.items():
+        if id(link.graph) not in tensors:
+            x = preprocessor.transform(features[split]).astype(np.float32)
+            edge_index = link.graph.edge_index.to(device)
+            tensors[id(link.graph)] = torch.from_numpy(x).to(device), edge_index
         pairs = torch.from_numpy(link.pairs).to(device)
         negatives = None if link.negatives is None else torch.from_numpy(link.negatives).to(device)
-        graphs[split] = LinkGraph(x[split], edges[split], pairs, negatives)
+        link_graphs[split] = LinkGraph(*tensors[id(link.graph)], pairs, negatives)
     for method, graph in (("mlp", False), ("sage", True)):
         start = time.perf_counter()
         models = [
-            LinkPredictor(x["train"].shape[1], graph, learning_rate, device, seed).fit(
-                graphs["train"], graphs["val"]
+            LinkPredictor(link_graphs["train"].x.shape[1], graph, learning_rate, device, seed).fit(
+                link_graphs["train"], link_graphs["val"]
             )
             for learning_rate in LEARNING_RATES
         ]
         model = max(models, key=lambda model: model.val_score)
         result["seconds"][f"{method}_{inputs}"] = time.perf_counter() - start
         for split in ("val", "test"):
-            result[split][f"{method}_{inputs}"] = model.evaluate(graphs[split])
+            result[split][f"{method}_{inputs}"] = model.evaluate(link_graphs[split])
     return result
 
 
-def results_path(args: argparse.Namespace) -> Path:
+def _results_path(args: argparse.Namespace) -> Path:
     if args.model == "raw":
         return RESULTS_DIR / "raw.jsonl"
     embedding = f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     return RESULTS_DIR / f"{args.model}_{embedding}_folds{args.n_folds}.jsonl"
 
 
-def evaluate_run(name: str, split_type: str, seed: int, args: argparse.Namespace) -> None:
-    data = (random_split if split_type == "random" else cold_split)(name, args, seed)
+def _evaluate_run(name: str, split_type: str, seed: int, args: argparse.Namespace) -> None:
+    splits = (_random_split if split_type == "random" else _cold_split)(name, args, seed)
     runner = None
     if args.model != "raw":
-        graph_data = GraphData(
-            "regression", None, data.numerical, data.fraction, data.categorical, snapshots(data)
-        )
-        module = importlib.import_module(f"embedding.use_{args.model}")
-        runner = module.Runner(graph_data, args, seed)
+        graphs = {split: link.graph for split, link in splits.items()}
+        data = GraphTask("link_prediction", None, graphs)
+        runner = importlib.import_module(f"embedding.use_{args.model}").Runner(data, args, seed)
     result = {"dataset": name, "split_type": split_type, "seed": seed}
     try:
-        result.update(evaluate(data, runner, args, seed))
+        result.update(_evaluate(splits, runner, args, seed))
         scores = "  ".join(
             f"{method} {values['mrr']:.4f}"
             for method, values in result["test"].items()
@@ -292,13 +233,13 @@ def evaluate_run(name: str, split_type: str, seed: int, args: argparse.Namespace
     except torch.cuda.OutOfMemoryError:
         result["error"] = "OutOfMemoryError"
         print(f"{name} {split_type} seed {seed}: out of GPU memory", flush=True)
-    with results_path(args).open("a") as results:
+    with _results_path(args).open("a") as results:
         results.write(json.dumps(result) + "\n")
 
 
-def run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> None:
     """Run every pending (graph, split type, seed) in its own subprocess."""
-    path = results_path(args)
+    path = _results_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if path.exists():
@@ -345,6 +286,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.n_estimators = DEFAULT_ESTIMATORS.get(args.model)
     if args.run:
-        evaluate_run(args.run[0], args.run[1], int(args.run[2]), args)
+        _evaluate_run(args.run[0], args.run[1], int(args.run[2]), args)
     else:
-        run(args)
+        _run(args)

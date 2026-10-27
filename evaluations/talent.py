@@ -75,7 +75,7 @@ CATEGORICAL_NAN = ["nan", "NaN", "", "None"]
 UNKNOWN_CODE = np.iinfo("int64").max - 3
 
 
-def download_talent() -> None:
+def _download_talent() -> None:
     zip_path = TALENT_DIR.with_suffix(".zip")
     TALENT_DIR.parent.mkdir(parents=True, exist_ok=True)
     urllib.request.urlretrieve(TALENT_URL, zip_path)
@@ -86,7 +86,7 @@ def download_talent() -> None:
     assert len(list(TALENT_DIR.iterdir())) == 300
 
 
-def load_split(directory: Path, prefix: str, split: str) -> np.ndarray | None:
+def _load_split(directory: Path, prefix: str, split: str) -> np.ndarray | None:
     path = directory / f"{prefix}_{split}.npy"
     return np.load(path, allow_pickle=True) if path.exists() else None
 
@@ -100,12 +100,12 @@ class TalentDataset:
     categorical: np.ndarray
 
 
-def load_talent(name: str) -> TalentDataset:
+def _load_talent(name: str) -> TalentDataset:
     directory = TALENT_DIR / name
     task = json.loads((directory / "info.json").read_text())["task_type"]
     features, categorical = [], []
     if (directory / "N_train.npy").exists():
-        N = {split: load_split(directory, "N", split).astype(float) for split in SPLITS}
+        N = {split: _load_split(directory, "N", split).astype(float) for split in SPLITS}
         train_mean = np.nan_to_num(np.nanmean(N["train"], axis=0))
         for values in N.values():
             rows, columns = np.where(np.isnan(values))
@@ -113,7 +113,7 @@ def load_talent(name: str) -> TalentDataset:
         features.append(N)
         categorical.append(np.zeros(N["train"].shape[1], dtype=bool))
     if (directory / "C_train.npy").exists():
-        C = {split: load_split(directory, "C", split).astype(str) for split in SPLITS}
+        C = {split: _load_split(directory, "C", split).astype(str) for split in SPLITS}
         C = {
             split: np.where(np.isin(v, CATEGORICAL_NAN), "___null___", v) for split, v in C.items()
         }
@@ -134,7 +134,7 @@ def load_talent(name: str) -> TalentDataset:
     }
     categorical = np.concatenate(categorical)
 
-    y = {split: load_split(directory, "y", split) for split in SPLITS}
+    y = {split: _load_split(directory, "y", split) for split in SPLITS}
     if task == "regression":
         y = {split: values.astype(float) for split, values in y.items()}
         mean, std = y["train"].mean(), y["train"].std() or 1.0
@@ -145,8 +145,8 @@ def load_talent(name: str) -> TalentDataset:
     return TalentDataset(task, X, y, 1.0, categorical)
 
 
-def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
-    data = load_talent(name)
+def _evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
+    data = _load_talent(name)
     X, y = data.X, data.y
     regression = data.task == "regression"
     tabicl_type = TabICLRegressor if regression else TabICLClassifier
@@ -229,7 +229,7 @@ def evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
     return result
 
 
-def run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> None:
     """Evaluate every pending (dataset, seed). A dataset is small with at most
     SMALL_MAX_TRAIN_ROWS train rows.
     """
@@ -262,7 +262,7 @@ def run(args: argparse.Namespace) -> None:
             if (name, seed) in done:
                 continue
             try:
-                result = evaluate(name, seed, args)
+                result = _evaluate(name, seed, args)
                 metric = "rmse" if result["task"] == "regression" else "accuracy"
                 models = MODELS[args.model]
                 scores = "  ".join(f"{model} {result[model][metric]:.4f}" for model in models)
@@ -289,5 +289,5 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if not TALENT_DIR.exists():
-        download_talent()
-    run(args)
+        _download_talent()
+    _run(args)

@@ -24,7 +24,7 @@ class PseudoTarget:
     classification: bool
 
 
-def pseudo_target_kind(values: np.ndarray, categorical: bool) -> bool | None:
+def _pseudo_target_kind(values: np.ndarray, categorical: bool) -> bool | None:
     """Return True for classification, False for regression, None for an unusable column."""
     known = values[~np.isnan(values)]
     distinct = np.unique(known)
@@ -41,7 +41,7 @@ def select_pseudo_targets(
 ) -> list[PseudoTarget]:
     candidates = []
     for column in range(X.shape[1]):
-        kind = pseudo_target_kind(X[:, column], categorical[column])
+        kind = _pseudo_target_kind(X[:, column], categorical[column])
         if kind is not None:
             candidates.append(PseudoTarget(column, kind))
     chosen = rng.choice(len(candidates), size=min(n_targets, len(candidates)), replace=False)

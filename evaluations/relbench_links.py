@@ -95,7 +95,7 @@ class Recommendation:
         return self.task.eval_k
 
 
-def entity_task(table_name: str, tables: dict[str, Table], examples: dict) -> RelationalTask:
+def _entity_task(table_name: str, tables: dict[str, Table], examples: dict) -> RelationalTask:
     table = tables[table_name]
     X, categorical, columns = typed_columns(table.df, {table.key, *table.foreign_keys, table.time})
     return RelationalTask(
@@ -103,7 +103,7 @@ def entity_task(table_name: str, tables: dict[str, Table], examples: dict) -> Re
     )
 
 
-def load_recommendation(
+def _load_recommendation(
     dataset: str, task_name: str, max_examples: int, seed: int
 ) -> Recommendation:
     data = relbench.load_dataset(dataset)
@@ -140,15 +140,15 @@ def load_recommendation(
     positions = np.searchsorted(dst_examples["train"].entity, destinations)
     return Recommendation(
         task,
-        entity_task(task.src_entity_table, tables, src_examples),
-        entity_task(task.dst_entity_table, tables, dst_examples),
+        _entity_task(task.src_entity_table, tables, src_examples),
+        _entity_task(task.dst_entity_table, tables, dst_examples),
         np.stack([sources, positions]),
         frames,
         targets,
     )
 
 
-def history(rec: Recommendation, split: str) -> pd.DataFrame:
+def _history(rec: Recommendation, split: str) -> pd.DataFrame:
     """The target rows dated before the split, one row per (source, destination)."""
     earlier = [rec.frames["train"]] + ([rec.frames["val"]] if split == "test" else [])
     task = rec.task
@@ -158,14 +158,14 @@ def history(rec: Recommendation, split: str) -> pd.DataFrame:
 
 
 def popularity(rec: Recommendation, split: str) -> np.ndarray:
-    top = history(rec, split)[rec.task.dst_entity_col].value_counts().index[: rec.k].to_numpy()
+    top = _history(rec, split)[rec.task.dst_entity_col].value_counts().index[: rec.k].to_numpy()
     return np.tile(top, (len(rec.frames[split]), 1))
 
 
 def past_visit(rec: Recommendation, split: str) -> np.ndarray:
     task = rec.task
     popular = popularity(rec, split)[0]
-    counts = history(rec, split).value_counts()
+    counts = _history(rec, split).value_counts()
     own = counts.reset_index().groupby(task.src_entity_col)[task.dst_entity_col].agg(list)
     prediction = np.empty((len(rec.frames[split]), rec.k), dtype=popular.dtype)
     for row, source in enumerate(rec.frames[split][task.src_entity_col]):
@@ -189,7 +189,7 @@ class RowInputs:
         return (self.x[torch.from_numpy(rows).to(self.x.device)],)
 
 
-def tower(source, graph: bool) -> nn.Module:
+def _tower(source, graph: bool) -> nn.Module:
     if graph:
         return GraphSAGE(source.in_dim, HIDDEN, source.entity_dim)
     return nn.Sequential(nn.Linear(source.in_dim, HIDDEN), nn.ReLU())
@@ -210,8 +210,8 @@ class Retriever:
     ) -> "Retriever":
         torch.manual_seed(self.seed)
         rng = np.random.default_rng(self.seed)
-        self.src_tower = tower(self.src, self.graph).to(self.device)
-        self.dst_tower = tower(self.dst, self.graph).to(self.device)
+        self.src_tower = _tower(self.src, self.graph).to(self.device)
+        self.dst_tower = _tower(self.dst, self.graph).to(self.device)
         parameters = [*self.src_tower.parameters(), *self.dst_tower.parameters()]
         optimizer = torch.optim.AdamW(parameters, lr=self.learning_rate, weight_decay=WEIGHT_DECAY)
         candidates = self.dst.rows["train"]
@@ -249,7 +249,7 @@ class Retriever:
         return self
 
     @torch.no_grad()
-    def encode(self, tower: nn.Module, source, rows: np.ndarray) -> Tensor:
+    def _encode(self, tower: nn.Module, source, rows: np.ndarray) -> Tensor:
         tower.eval()
         return torch.cat(
             [
@@ -261,8 +261,8 @@ class Retriever:
     @torch.no_grad()
     def predict(self, split: str, k: int) -> np.ndarray:
         """The positions of the top k candidates of the split for each of its examples."""
-        d = self.encode(self.dst_tower, self.dst, self.dst.rows[split])
-        s = self.encode(self.src_tower, self.src, self.src.rows[split])
+        d = self._encode(self.dst_tower, self.dst, self.dst.rows[split])
+        s = self._encode(self.src_tower, self.src, self.src.rows[split])
         top = [
             torch.topk(s[start : start + SCORE_ROWS] @ d.T, k, dim=1).indices.cpu()
             for start in range(0, len(s), SCORE_ROWS)
@@ -270,7 +270,7 @@ class Retriever:
         return torch.cat(top).numpy()
 
 
-def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) -> dict:
+def _evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) -> dict:
     result = {split: {"n_examples": len(rec.frames[split])} for split in ("val", "test")}
     result["seconds"] = {}
     device = torch.device(args.device)
@@ -332,22 +332,22 @@ def evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) 
     return result
 
 
-def results_path(args: argparse.Namespace) -> Path:
+def _results_path(args: argparse.Namespace) -> Path:
     if args.model == "raw":
         return RESULTS_DIR / "raw.jsonl"
     embedding = f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     return RESULTS_DIR / f"{args.model}_{embedding}_folds{args.n_folds}.jsonl"
 
 
-def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
+def _evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
     dataset, task_name = name.split("/")
-    rec = load_recommendation(dataset, task_name, args.max_examples, seed)
+    rec = _load_recommendation(dataset, task_name, args.max_examples, seed)
     result = {"task": name, "seed": seed}
     for data in (rec.src, rec.dst):
         if not select_pseudo_targets(data.X, data.categorical, 1, np.random.default_rng(0)):
             print(f"{name}: no usable column in table {data.entity_table}", flush=True)
             write_result(
-                results_path(args), {**result, "error": f"no usable column in {data.entity_table}"}
+                _results_path(args), {**result, "error": f"no usable column in {data.entity_table}"}
             )
             return
     runners = None
@@ -355,7 +355,7 @@ def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
         module = importlib.import_module(f"embedding.use_{args.model}")
         runners = [module.RelBenchRunner(data, args, seed) for data in (rec.src, rec.dst)]
     try:
-        result.update(evaluate(rec, runners, args, seed))
+        result.update(_evaluate(rec, runners, args, seed))
         scores = "  ".join(
             f"{method} {values['map']:.4f}"
             for method, values in result["test"].items()
@@ -365,12 +365,12 @@ def evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
     except torch.cuda.OutOfMemoryError:
         result["error"] = "OutOfMemoryError"
         print(f"{name} seed {seed}: out of GPU memory", flush=True)
-    write_result(results_path(args), result)
+    write_result(_results_path(args), result)
 
 
-def run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> None:
     """Run every pending (task, seed) in its own subprocess."""
-    path = results_path(args)
+    path = _results_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if path.exists():
@@ -411,6 +411,6 @@ if __name__ == "__main__":
     if args.context_size is None:
         args.context_size = DEFAULT_CONTEXT_SIZE.get(args.model)
     if args.run:
-        evaluate_run(args.run[0], int(args.run[1]), args)
+        _evaluate_run(args.run[0], int(args.run[1]), args)
     else:
-        run(args)
+        _run(args)

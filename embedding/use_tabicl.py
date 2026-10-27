@@ -4,8 +4,9 @@ import numpy as np
 import torch
 from sklearn.base import clone, is_classifier
 from tabicl import TabICLClassifier, TabICLRegressor
+from torch_geometric.data import Data
 
-from embedding.graph_data import GraphData, Snapshot
+from embedding.graph_data import GraphTask
 from embedding.label_free import fold_splits, select_pseudo_targets, split_pseudo_target
 from embedding.relational_data import RelationalTask
 
@@ -80,36 +81,36 @@ def label_free_embeddings(
 class Runner:
     """TabICL on the node features of a graph. The graph is not used."""
 
-    def __init__(self, data: GraphData, args: argparse.Namespace, seed: int):
-        self.data = data
+    def __init__(self, data: GraphTask, args: argparse.Namespace, seed: int):
         self.args = args
         self.seed = seed
         self.tabicl_type = TabICLRegressor if data.task == "regression" else TabICLClassifier
 
-    def fit(self, snapshot: Snapshot, n_estimators: int) -> TabICL:
+    def _fit(self, graph: Data, n_estimators: int) -> TabICL:
         model = self.tabicl_type(n_estimators=n_estimators, random_state=self.seed, use_amp=True)
-        return model.fit(snapshot.x[snapshot.context], snapshot.y[snapshot.context])
+        context = graph.train_mask.numpy()
+        return model.fit(graph.x.numpy()[context], graph.y.numpy()[context])
 
-    def predict(self, snapshot: Snapshot) -> tuple[np.ndarray, np.ndarray | None]:
-        model = self.fit(snapshot, self.args.n_estimators)
+    def predict(self, graph: Data, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        model = self._fit(graph, self.args.n_estimators)
         prediction = model.predict_proba if is_classifier(model) else model.predict
-        return prediction(snapshot.x[snapshot.split_mask]), getattr(model, "classes_", None)
+        return prediction(graph.x.numpy()[nodes]), getattr(model, "classes_", None)
 
-    def embed(self, snapshot: Snapshot) -> np.ndarray:
-        model = self.fit(snapshot, self.args.embedding_estimators)
-        return predict_with_embeddings(model, snapshot.x)[1]
+    def embed(self, graph: Data) -> np.ndarray:
+        model = self._fit(graph, self.args.embedding_estimators)
+        return predict_with_embeddings(model, graph.x.numpy())[1]
 
-    def out_of_fold(self, snapshot: Snapshot, nodes: np.ndarray) -> np.ndarray:
+    def out_of_fold(self, graph: Data, nodes: np.ndarray) -> np.ndarray:
         model = self.tabicl_type(
             n_estimators=self.args.embedding_estimators, random_state=self.seed, use_amp=True
         )
-        X, y = snapshot.x[nodes], snapshot.y[nodes]
+        X, y = graph.x.numpy()[nodes], graph.y.numpy()[nodes]
         return out_of_fold_embeddings(model, X, y, self.args.n_folds)
 
-    def label_free(self, snapshot: Snapshot) -> np.ndarray:
+    def label_free(self, graph: Data) -> np.ndarray:
         return label_free_embeddings(
-            snapshot.x,
-            self.data.categorical,
+            graph.x.numpy(),
+            graph.x_categorical_mask.numpy(),
             self.args.pseudo_targets,
             self.args.embedding_estimators,
             self.args.n_folds,
@@ -129,30 +130,30 @@ class RelBenchRunner:
         size = min(args.context_size, len(train.y))
         self.context = np.random.default_rng(seed).choice(len(train.y), size, replace=False)
 
-    def model(self, n_estimators: int) -> TabICL:
+    def _model(self, n_estimators: int) -> TabICL:
         return self.tabicl_type(n_estimators=n_estimators, random_state=self.seed, use_amp=True)
 
-    def fit(self, n_estimators: int) -> TabICL:
+    def _fit(self, n_estimators: int) -> TabICL:
         train = self.data.examples["train"]
         X = self.data.X[train.entity[self.context]]
-        return self.model(n_estimators).fit(X, train.y[self.context])
+        return self._model(n_estimators).fit(X, train.y[self.context])
 
-    def features(self, split: str) -> np.ndarray:
+    def _features(self, split: str) -> np.ndarray:
         return self.data.X[self.data.examples[split].entity]
 
     def predict(self, split: str) -> np.ndarray:
-        model = self.fit(self.args.n_estimators)
+        model = self._fit(self.args.n_estimators)
         prediction = model.predict_proba if is_classifier(model) else model.predict
-        return prediction(self.features(split))
+        return prediction(self._features(split))
 
     def embed(self, split: str) -> np.ndarray:
-        model = self.fit(self.args.embedding_estimators)
-        return predict_with_embeddings(model, self.features(split))[1]
+        model = self._fit(self.args.embedding_estimators)
+        return predict_with_embeddings(model, self._features(split))[1]
 
     def out_of_fold_train(self) -> np.ndarray:
         train = self.data.examples["train"]
-        model = self.model(self.args.embedding_estimators)
-        X = self.features("train")
+        model = self._model(self.args.embedding_estimators)
+        X = self._features("train")
         return out_of_fold_embeddings(model, X, train.y, self.args.n_folds, train.entity)
 
     def label_free(self) -> dict[str, np.ndarray]:
