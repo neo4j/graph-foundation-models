@@ -30,6 +30,7 @@ from sklearn.preprocessing import OneHotEncoder, QuantileTransformer
 from torch import Tensor, nn
 from torch.nn.functional import cross_entropy, mse_loss
 from torch_geometric.nn import SAGEConv
+from torch_geometric.utils import to_torch_csr_tensor
 
 INVERSE_REGULARIZATIONS = (1e-3, 1e-2, 1e-1, 1.0, 10.0)
 LEARNING_RATES = (1e-3, 1e-4)
@@ -71,6 +72,11 @@ def raw_feature_preprocessor(categorical: np.ndarray) -> ColumnTransformer:
 
 def output_dim(regression: bool, y_train: np.ndarray) -> int:
     return 1 if regression else len(np.unique(y_train))
+
+
+def adjacency(edge_index: Tensor, n_nodes: int) -> Tensor:
+    """A whole graph as a sparse matrix for GraphSAGE, so no per-edge message is stored."""
+    return to_torch_csr_tensor(edge_index.flip(0), size=(n_nodes, n_nodes))
 
 
 def preprocessed(preprocessor, X: np.ndarray, device: str) -> Tensor:

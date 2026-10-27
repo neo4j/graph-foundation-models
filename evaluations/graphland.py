@@ -67,6 +67,7 @@ from evaluations.baseline_models import (
     SAGE_PATIENCE,
     GraphSAGE,
     LinearModel,
+    adjacency,
     full_batches,
     output_dim,
     preprocessed,
@@ -181,15 +182,14 @@ def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> d
 
     preprocessor.fit(features["train"][nodes["train"]])
     x = apply_per_graph(partial(preprocessed, preprocessor, device=args.device), features)
-    edge_index = apply_per_graph(
-        partial(Tensor.to, device=args.device),
-        {split: graph.edge_index for split, graph in graphs.items()},
+    adjacencies = apply_per_graph(
+        lambda graph: adjacency(graph.edge_index, graph.num_nodes).to(args.device), graphs
     )
     rows = {split: x[split][nodes[split]] for split in SPLITS}
     mlp_batches = row_batches(rows, y)
     sage_batches = full_batches(
         {
-            split: (x[split], edge_index[split], torch.as_tensor(nodes[split], device=args.device))
+            split: (x[split], adjacencies[split], torch.as_tensor(nodes[split], device=args.device))
             for split in SPLITS
         },
         y,

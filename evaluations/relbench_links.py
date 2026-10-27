@@ -21,7 +21,9 @@ Methods:
   training early and selects the learning rate.
 Tasks whose source or destination table has no usable column are left out
 (condition-sponsor-run, site-sponsor-run, user-post-comment, the rel-amazon tasks), and so
-is user-ad-visit with its six million destination rows.
+are user-ad-visit (six million destination rows) and, for their cost, user-item-purchase
+and post-post-related, whose 105K and 416K destination rows would be embedded at three
+timestamps; they can still be run with --tasks.
 
 One line per task and seed goes to a file in outputs/relbench_links; each run is a subprocess.
 
@@ -71,7 +73,7 @@ RESULTS_DIR = Path("outputs/relbench_links")
 SPLITS = ("train", "val", "test")
 TASK_SIZES = {
     "small": ["rel-f1/driver-circuit-compete"],
-    "large": ["rel-hm/user-item-purchase", "rel-stack/post-post-related"],
+    "large": [],
 }
 BATCH_PAIRS = 512
 ENCODE_ROWS = 2048

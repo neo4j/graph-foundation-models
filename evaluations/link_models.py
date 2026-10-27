@@ -31,10 +31,13 @@ LINK_EPOCHS, LINK_PATIENCE = 100, 10
 
 @dataclass
 class LinkGraph:
-    """The known graph of one split, with its cases, as tensors on the device."""
+    """The known graph of one split, with its cases, as tensors on the device.
+
+    `adjacency` is the sparse matrix of the known edges (see `baseline_models.adjacency`).
+    """
 
     x: Tensor
-    edge_index: Tensor
+    adjacency: Tensor
     pairs: Tensor
     negatives: Tensor | None
 
@@ -106,9 +109,9 @@ class PairScorer(nn.Module):
             self.encoder = nn.Sequential(nn.Linear(in_dim, HIDDEN), nn.ReLU())
         self.head = MLP(HIDDEN, 1)
 
-    def encode(self, x: Tensor, edge_index: Tensor) -> Tensor:
+    def encode(self, x: Tensor, adjacency: Tensor) -> Tensor:
         if self.graph:
-            return self.encoder(x, edge_index, slice(None))
+            return self.encoder(x, adjacency, slice(None))
         return self.encoder(x)
 
     def forward(self, h: Tensor, src: Tensor, dst: Tensor) -> Tensor:
@@ -137,7 +140,7 @@ class LinkPredictor:
             for start in range(0, n_pairs, TRAIN_PAIRS):
                 src, dst = train.pairs[:, order[start : start + TRAIN_PAIRS]]
                 negative = torch.randint(n_nodes, (len(src),), device=self.device)
-                h = self.model.encode(train.x, train.edge_index)
+                h = self.model.encode(train.x, train.adjacency)
                 logits = torch.cat([self.model(h, src, dst), self.model(h, src, negative)])
                 labels = torch.cat([torch.ones(len(src)), torch.zeros(len(src))]).to(self.device)
                 optimizer.zero_grad()
@@ -158,7 +161,7 @@ class LinkPredictor:
     @torch.no_grad()
     def _scores(self, graph: LinkGraph, src: Tensor, dst: Tensor) -> np.ndarray:
         self.model.eval()
-        h = self.model.encode(graph.x, graph.edge_index)
+        h = self.model.encode(graph.x, graph.adjacency)
         scores = [
             self.model(h, src[start : start + SCORE_PAIRS], dst[start : start + SCORE_PAIRS]).cpu()
             for start in range(0, len(src), SCORE_PAIRS)

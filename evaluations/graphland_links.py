@@ -47,7 +47,12 @@ from torch import Tensor
 from torch_geometric.data import Data
 
 from embedding.graph_data import GraphTask, apply_per_graph
-from evaluations.baseline_models import LEARNING_RATES, preprocessed, raw_feature_preprocessor
+from evaluations.baseline_models import (
+    LEARNING_RATES,
+    adjacency,
+    preprocessed,
+    raw_feature_preprocessor,
+)
 from evaluations.graphland import DEFAULT_ESTIMATORS, NO_TEMPORAL_SPLIT, graphland_dataset
 from evaluations.link_models import (
     LinkGraph,
@@ -186,15 +191,14 @@ def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, se
 
     preprocessor.fit(features["train"][graphs["train"].train_mask.numpy()])
     x = apply_per_graph(partial(preprocessed, preprocessor, device=device), features)
-    edge_index = apply_per_graph(
-        partial(Tensor.to, device=device),
-        {split: graph.edge_index for split, graph in graphs.items()},
+    adjacencies = apply_per_graph(
+        lambda graph: adjacency(graph.edge_index, graph.num_nodes).to(device), graphs
     )
     link_graphs = {}
     for split, link in splits.items():
         pairs = torch.from_numpy(link.pairs).to(device)
         negatives = None if link.negatives is None else torch.from_numpy(link.negatives).to(device)
-        link_graphs[split] = LinkGraph(x[split], edge_index[split], pairs, negatives)
+        link_graphs[split] = LinkGraph(x[split], adjacencies[split], pairs, negatives)
     for method, graph in (("mlp", False), ("sage", True)):
         start = time.perf_counter()
         models = [

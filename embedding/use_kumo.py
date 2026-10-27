@@ -120,6 +120,8 @@ class KumoEmbedder:
         `y` holds a target for every example; only the context entries are used. Return the
         predictions (class probabilities or regression values; zeros outside the query) and
         the embeddings of shape (n_examples, n_estimators * D_MODEL), zeros outside the query.
+        With more than ten classes, the model runs one error-correcting code per group of
+        classes, and the embedding concatenates the vectors of all codes.
         """
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)
@@ -151,7 +153,7 @@ class KumoEmbedder:
 
         shape = (len(y),) if n_classes is None else (len(y), n_classes)
         prediction = np.zeros(shape, dtype=np.float32)
-        embeddings = np.zeros((len(y), n_estimators * D_MODEL), dtype=np.float32)
+        embeddings = None
         for rows in np.array_split(query_rows, max(1, len(query_rows) // self.batch_size)):
             x_query, related = task.sampler(
                 task.examples[torch.from_numpy(rows)],
@@ -168,8 +170,10 @@ class KumoEmbedder:
             else:
                 classes = [int(name) for name in out.columns[sdm.Stype.numerical]]
                 prediction[np.ix_(rows, classes)] = values
-            captured = [c.reshape(-1, len(rows), D_MODEL) for c in self.captured]
-            embeddings[rows] = torch.cat(captured).movedim(0, 1).flatten(1).numpy()
+            captured = torch.cat([c.reshape(-1, len(rows), D_MODEL) for c in self.captured])
+            if embeddings is None:
+                embeddings = np.zeros((len(y), captured.shape[0] * D_MODEL), dtype=np.float32)
+            embeddings[rows] = captured.movedim(0, 1).flatten(1).numpy()
         self.model.clear()
         return prediction, embeddings
 
@@ -189,7 +193,7 @@ class KumoEmbedder:
         in their order.
         """
         groups = None if task.groups is None else task.groups[nodes]
-        embeddings = np.empty((len(nodes), n_estimators * D_MODEL), dtype=np.float32)
+        embeddings = None
         for context, query in fold_splits(n_classes is not None, n_folds, y[nodes], groups):
             context_mask = np.zeros(len(y), dtype=bool)
             context_mask[nodes[context]] = True
@@ -198,6 +202,8 @@ class KumoEmbedder:
             _, fold_embeddings = self.run(
                 task, y, context_mask, query_mask, n_classes, n_estimators, seed
             )
+            if embeddings is None:
+                embeddings = np.empty((len(nodes), fold_embeddings.shape[1]), dtype=np.float32)
             embeddings[query] = fold_embeddings[nodes[query]]
         return embeddings
 
