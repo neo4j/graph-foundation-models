@@ -18,7 +18,9 @@ class GraphTask:
     graphs: dict[str, Data]
 
 
-def apply_per_graph[V, T](function: Callable[[V], T], values: dict[str, V]) -> dict[str, T]:
+def apply_per_graph[V, T](
+    function: Callable[[V], T], values: dict[str, V]
+) -> dict[str, T]:
     """Return `function(values[split])` for each split, with one call per distinct value.
 
     Splits that share one graph share its values, such as its features, and so share one

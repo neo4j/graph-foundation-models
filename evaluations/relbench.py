@@ -82,6 +82,7 @@ from evaluations.baseline_models import (
     row_batches,
 )
 
+
 RESULTS_DIR = Path("outputs/relbench")
 SPLITS = ("train", "val", "test")
 TASK_SIZES = {
@@ -112,12 +113,16 @@ RELATIONAL_EPOCHS, RELATIONAL_PATIENCE = 20, 5
 
 def database_tables(db) -> dict[str, Table]:
     return {
-        name: Table(table.df, table.pkey_col, dict(table.fkey_col_to_pkey_table), table.time_col)
+        name: Table(
+            table.df, table.pkey_col, dict(table.fkey_col_to_pkey_table), table.time_col
+        )
         for name, table in db.table_dict.items()
     }
 
 
-def _load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -> RelationalTask:
+def _load_relbench(
+    dataset: str, task_name: str, max_examples: int, seed: int
+) -> RelationalTask:
     data = relbench.load_dataset(dataset)
     task = data.load_task(task_name)
     tables = database_tables(task.get_db(upto_test_timestamp=False))
@@ -136,7 +141,9 @@ def _load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -
             df[task.time_col].to_numpy(dtype="datetime64[ns]"),
             y.astype(np.float32) if regression else y.astype(np.int64),
         )
-    y_train = task.get_table("train", mask_input_cols=False).df[task.target_col].to_numpy()
+    y_train = (
+        task.get_table("train", mask_input_cols=False).df[task.target_col].to_numpy()
+    )
     keys = {entity.key, *entity.foreign_keys, entity.time}
     X, categorical, columns = typed_columns(entity.df, keys)
     return RelationalTask(
@@ -152,7 +159,9 @@ def _load_relbench(dataset: str, task_name: str, max_examples: int, seed: int) -
     )
 
 
-def _metrics(task: RelationalTask, y: np.ndarray, prediction: np.ndarray) -> dict[str, float]:
+def _metrics(
+    task: RelationalTask, y: np.ndarray, prediction: np.ndarray
+) -> dict[str, float]:
     """The RelBench metric comes first in each dict."""
     if task.task == "regression":
         mae = mean_absolute_error(y, prediction)
@@ -217,7 +226,9 @@ class RelationalGraphs:
             inputs.append(torch.from_numpy(self.embeddings[rows]))
         return tuple(tensor.to(self.device) for tensor in inputs)
 
-    def batches(self, split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
+    def batches(
+        self, split: str, rng: np.random.Generator | None = None
+    ) -> Iterable[Batch]:
         """Mini-batches of the examples of a split, for `Model.fit` and `Model.predict`."""
         rows = self.rows[split]
         order = rng.permutation(rows) if rng is not None else rows
@@ -226,7 +237,9 @@ class RelationalGraphs:
             yield self.inputs(batch), self.examples.y[batch]
 
 
-def _evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int) -> dict:
+def _evaluate(
+    data: RelationalTask, runner, args: argparse.Namespace, seed: int
+) -> dict:
     regression = data.task == "regression"
     y = {split: data.examples[split].y for split in SPLITS}
     result = {split: {"n_examples": len(y[split])} for split in SPLITS}
@@ -261,7 +274,10 @@ def _evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int)
         preprocessor = StandardScaler()
 
     preprocessor.fit(features["train"])
-    rows = {split: preprocessed(preprocessor, features[split], args.device) for split in SPLITS}
+    rows = {
+        split: preprocessed(preprocessor, features[split], args.device)
+        for split in SPLITS
+    }
     mlp_batches = row_batches(rows, y)
     out_dim = output_dim(regression, y["train"])
 
@@ -270,7 +286,9 @@ def _evaluate(data: RelationalTask, runner, args: argparse.Namespace, seed: int)
     result["seconds"][f"lr_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
     mlp = MLP(rows["train"].shape[1], out_dim).to(args.device)
-    mlp.fit(mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    mlp.fit(
+        mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE
+    )
     result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
     graphs = RelationalGraphs(data, args.num_neighbors, embeddings, args.device)
@@ -305,7 +323,10 @@ def _results_path(args: argparse.Namespace) -> Path:
         if args.embedding == "task"
         else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     )
-    return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+    return (
+        RESULTS_DIR
+        / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+    )
 
 
 def write_result(path: Path, result: dict) -> None:
@@ -319,7 +340,9 @@ def _evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
     result = {"task": name, "task_type": data.task, "seed": seed}
     if not select_pseudo_targets(data.X, data.categorical, 1, np.random.default_rng(0)):
         print(f"{name}: no usable column in the entity table", flush=True)
-        write_result(_results_path(args), {**result, "error": "no usable entity column"})
+        write_result(
+            _results_path(args), {**result, "error": "no usable entity column"}
+        )
         return
     runner = None
     if args.model != "raw":
@@ -364,16 +387,24 @@ def _run(args: argparse.Namespace) -> None:
             code = subprocess.run([*command, "--run", name, str(seed)]).returncode
             if code != 0:
                 print(f"{name} seed {seed}: exit code {code}", flush=True)
-                write_result(path, {"task": name, "seed": seed, "error": f"exit code {code}"})
+                write_result(
+                    path, {"task": name, "seed": seed, "error": f"exit code {code}"}
+                )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
-    parser.add_argument("--sizes", nargs="+", choices=list(TASK_SIZES), default=["small"])
+    parser.add_argument(
+        "--sizes", nargs="+", choices=list(TASK_SIZES), default=["small"]
+    )
     parser.add_argument("--tasks", nargs="+")
-    parser.add_argument("--run", nargs=2, metavar=("TASK", "SEED"), help=argparse.SUPPRESS)
-    parser.add_argument("--embedding", choices=["label-free", "task"], default="label-free")
+    parser.add_argument(
+        "--run", nargs=2, metavar=("TASK", "SEED"), help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--embedding", choices=["label-free", "task"], default="label-free"
+    )
     parser.add_argument("--n-seeds", type=int, default=1)
     parser.add_argument("--n-estimators", type=int)
     parser.add_argument("--embedding-estimators", type=int, default=1)

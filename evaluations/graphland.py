@@ -75,6 +75,7 @@ from evaluations.baseline_models import (
     row_batches,
 )
 
+
 RESULTS_DIR = Path("outputs/graphland")
 SPLITS = ("train", "val", "test")
 DATASET_SIZES = {
@@ -127,7 +128,9 @@ def _load_graphland(name: str, split_type: str) -> GraphTask:
     return GraphTask(dataset.task, n_classes, graphs)
 
 
-def _metrics(task: str, y: np.ndarray, prediction: np.ndarray, classes=None) -> dict[str, float]:
+def _metrics(
+    task: str, y: np.ndarray, prediction: np.ndarray, classes=None
+) -> dict[str, float]:
     match task:
         case "binary_classification":
             return {
@@ -147,7 +150,10 @@ def _metrics(task: str, y: np.ndarray, prediction: np.ndarray, classes=None) -> 
 def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> dict:
     regression = data.task == "regression"
     graphs = data.graphs
-    nodes = {split: np.flatnonzero(graphs[split][f"{split}_mask"].numpy()) for split in SPLITS}
+    nodes = {
+        split: np.flatnonzero(graphs[split][f"{split}_mask"].numpy())
+        for split in SPLITS
+    }
     y = {split: graphs[split].y.numpy()[nodes[split]] for split in SPLITS}
     classes = None if regression else np.unique(y["train"])
     result = {split: {"n_nodes": len(y[split])} for split in SPLITS}
@@ -161,12 +167,16 @@ def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> d
         features = apply_per_graph(
             Tensor.numpy, {split: graph.x for split, graph in graphs.items()}
         )
-        preprocessor = raw_feature_preprocessor(graphs["train"].x_categorical_mask.numpy())
+        preprocessor = raw_feature_preprocessor(
+            graphs["train"].x_categorical_mask.numpy()
+        )
     else:
         start = time.perf_counter()
         for split in ("val", "test"):
             prediction, model_classes = runner.predict(graphs[split], nodes[split])
-            result[split][args.model] = _metrics(data.task, y[split], prediction, model_classes)
+            result[split][args.model] = _metrics(
+                data.task, y[split], prediction, model_classes
+            )
         result["seconds"][args.model] = time.perf_counter() - start
 
         start = time.perf_counter()
@@ -181,15 +191,22 @@ def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> d
         preprocessor = StandardScaler()
 
     preprocessor.fit(features["train"][nodes["train"]])
-    x = apply_per_graph(partial(preprocessed, preprocessor, device=args.device), features)
+    x = apply_per_graph(
+        partial(preprocessed, preprocessor, device=args.device), features
+    )
     adjacencies = apply_per_graph(
-        lambda graph: adjacency(graph.edge_index, graph.num_nodes).to(args.device), graphs
+        lambda graph: adjacency(graph.edge_index, graph.num_nodes).to(args.device),
+        graphs,
     )
     rows = {split: x[split][nodes[split]] for split in SPLITS}
     mlp_batches = row_batches(rows, y)
     sage_batches = full_batches(
         {
-            split: (x[split], adjacencies[split], torch.as_tensor(nodes[split], device=args.device))
+            split: (
+                x[split],
+                adjacencies[split],
+                torch.as_tensor(nodes[split], device=args.device),
+            )
             for split in SPLITS
         },
         y,
@@ -201,11 +218,21 @@ def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> d
     result["seconds"][f"lr_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
     mlp = MLP(rows["train"].shape[1], out_dim).to(args.device)
-    mlp.fit(mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    mlp.fit(
+        mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE
+    )
     result["seconds"][f"mlp_{inputs}"] = time.perf_counter() - start
     start = time.perf_counter()
     sage = GraphSAGE(rows["train"].shape[1], out_dim).to(args.device)
-    sage.fit(sage_batches, y["train"], regression, val_score, seed, SAGE_EPOCHS, SAGE_PATIENCE)
+    sage.fit(
+        sage_batches,
+        y["train"],
+        regression,
+        val_score,
+        seed,
+        SAGE_EPOCHS,
+        SAGE_PATIENCE,
+    )
     result["seconds"][f"sage_{inputs}"] = time.perf_counter() - start
 
     for split in ("val", "test"):
@@ -215,7 +242,9 @@ def _evaluate(data: GraphTask, runner, args: argparse.Namespace, seed: int) -> d
             "sage": sage.predict(sage_batches, split),
         }
         for method, prediction in predictions.items():
-            result[split][f"{method}_{inputs}"] = _metrics(data.task, y[split], prediction, classes)
+            result[split][f"{method}_{inputs}"] = _metrics(
+                data.task, y[split], prediction, classes
+            )
     return result
 
 
@@ -227,15 +256,27 @@ def _results_path(args: argparse.Namespace) -> Path:
         if args.embedding == "task"
         else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
     )
-    return RESULTS_DIR / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+    return (
+        RESULTS_DIR
+        / f"{args.model}{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+    )
 
 
-def _evaluate_run(name: str, split_type: str, seed: int, args: argparse.Namespace) -> None:
+def _evaluate_run(
+    name: str, split_type: str, seed: int, args: argparse.Namespace
+) -> None:
     data = _load_graphland(name, split_type)
     runner = None
     if args.model != "raw":
-        runner = importlib.import_module(f"embedding.use_{args.model}").Runner(data, args, seed)
-    result = {"dataset": name, "split_type": split_type, "task": data.task, "seed": seed}
+        runner = importlib.import_module(f"embedding.use_{args.model}").Runner(
+            data, args, seed
+        )
+    result = {
+        "dataset": name,
+        "split_type": split_type,
+        "task": data.task,
+        "seed": seed,
+    }
     try:
         result.update(_evaluate(data, runner, args, seed))
         scores = "  ".join(
@@ -276,24 +317,34 @@ def _run(args: argparse.Namespace) -> None:
                 if (name, split_type, seed) in done:
                     continue
                 command = [sys.executable, "-m", "evaluations.graphland", *sys.argv[1:]]
-                code = subprocess.run([*command, "--run", name, split_type, str(seed)]).returncode
+                code = subprocess.run(
+                    [*command, "--run", name, split_type, str(seed)]
+                ).returncode
                 if code != 0:
-                    print(f"{name} {split_type} seed {seed}: exit code {code}", flush=True)
+                    print(
+                        f"{name} {split_type} seed {seed}: exit code {code}", flush=True
+                    )
                     error = {"dataset": name, "split_type": split_type, "seed": seed}
                     with path.open("a") as results:
-                        results.write(json.dumps({**error, "error": f"exit code {code}"}) + "\n")
+                        results.write(
+                            json.dumps({**error, "error": f"exit code {code}"}) + "\n"
+                        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
-    parser.add_argument("--sizes", nargs="+", choices=list(DATASET_SIZES), default=["small"])
+    parser.add_argument(
+        "--sizes", nargs="+", choices=list(DATASET_SIZES), default=["small"]
+    )
     parser.add_argument("--names", nargs="+")
     parser.add_argument("--split-types", nargs="+", default=["RL", "THI"])
     parser.add_argument(
         "--run", nargs=3, metavar=("NAME", "SPLIT_TYPE", "SEED"), help=argparse.SUPPRESS
     )
-    parser.add_argument("--embedding", choices=["label-free", "task"], default="label-free")
+    parser.add_argument(
+        "--embedding", choices=["label-free", "task"], default="label-free"
+    )
     parser.add_argument("--n-seeds", type=int, default=1)
     parser.add_argument("--n-estimators", type=int)
     parser.add_argument("--embedding-estimators", type=int, default=1)

@@ -10,10 +10,13 @@ from embedding.graph_data import GraphTask
 from embedding.label_free import fold_splits, select_pseudo_targets, split_pseudo_target
 from embedding.relational_data import RelationalTask
 
+
 TabICL = TabICLClassifier | TabICLRegressor
 
 
-def predict_with_embeddings(model: TabICL, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def predict_with_embeddings(
+    model: TabICL, X: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """Run a fitted TabICL model on X once.
 
     Return the predictions (class probabilities for a classifier) and the embeddings
@@ -25,13 +28,17 @@ def predict_with_embeddings(model: TabICL, X: np.ndarray) -> tuple[np.ndarray, n
 
     def capture(_module, inputs, _output):
         rows = inputs[0]
-        is_full_context_not_hierarchical_class_subset = rows.shape[1] == n_context + len(X)
+        is_full_context_not_hierarchical_class_subset = rows.shape[
+            1
+        ] == n_context + len(X)
         if is_full_context_not_hierarchical_class_subset:
             hidden.append(rows[:, n_context:].float().cpu())
 
     handle = model.model_.icl_predictor.decoder.register_forward_hook(capture)
     try:
-        predictions = model.predict_proba(X) if is_classifier(model) else model.predict(X)
+        predictions = (
+            model.predict_proba(X) if is_classifier(model) else model.predict(X)
+        )
     finally:
         handle.remove()
 
@@ -41,7 +48,11 @@ def predict_with_embeddings(model: TabICL, X: np.ndarray) -> tuple[np.ndarray, n
 
 
 def out_of_fold_embeddings(
-    model: TabICL, X: np.ndarray, y: np.ndarray, n_folds: int, groups: np.ndarray | None = None
+    model: TabICL,
+    X: np.ndarray,
+    y: np.ndarray,
+    n_folds: int,
+    groups: np.ndarray | None = None,
 ) -> np.ndarray:
     """Embed the training rows without their own labels in the context."""
     embeddings = None
@@ -70,7 +81,9 @@ def label_free_embeddings(
     shape (n_rows, n_targets * n_estimators * d_model).
     """
     embeddings = []
-    for target in select_pseudo_targets(X, categorical, n_targets, np.random.default_rng(seed)):
+    for target in select_pseudo_targets(
+        X, categorical, n_targets, np.random.default_rng(seed)
+    ):
         X_in, y = split_pseudo_target(X, target)
         tabicl_type = TabICLClassifier if target.classification else TabICLRegressor
         model = tabicl_type(n_estimators=n_estimators, random_state=seed, use_amp=True)
@@ -84,14 +97,20 @@ class Runner:
     def __init__(self, data: GraphTask, args: argparse.Namespace, seed: int):
         self.args = args
         self.seed = seed
-        self.tabicl_type = TabICLRegressor if data.task == "regression" else TabICLClassifier
+        self.tabicl_type = (
+            TabICLRegressor if data.task == "regression" else TabICLClassifier
+        )
 
     def _fit(self, graph: Data, n_estimators: int) -> TabICL:
-        model = self.tabicl_type(n_estimators=n_estimators, random_state=self.seed, use_amp=True)
+        model = self.tabicl_type(
+            n_estimators=n_estimators, random_state=self.seed, use_amp=True
+        )
         context = graph.train_mask.numpy()
         return model.fit(graph.x.numpy()[context], graph.y.numpy()[context])
 
-    def predict(self, graph: Data, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    def predict(
+        self, graph: Data, nodes: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         model = self._fit(graph, self.args.n_estimators)
         prediction = model.predict_proba if is_classifier(model) else model.predict
         return prediction(graph.x.numpy()[nodes]), getattr(model, "classes_", None)
@@ -102,7 +121,9 @@ class Runner:
 
     def out_of_fold(self, graph: Data, nodes: np.ndarray) -> np.ndarray:
         model = self.tabicl_type(
-            n_estimators=self.args.embedding_estimators, random_state=self.seed, use_amp=True
+            n_estimators=self.args.embedding_estimators,
+            random_state=self.seed,
+            use_amp=True,
         )
         X, y = graph.x.numpy()[nodes], graph.y.numpy()[nodes]
         return out_of_fold_embeddings(model, X, y, self.args.n_folds)
@@ -125,13 +146,19 @@ class RelBenchRunner:
         self.data = data
         self.args = args
         self.seed = seed
-        self.tabicl_type = TabICLRegressor if data.task == "regression" else TabICLClassifier
+        self.tabicl_type = (
+            TabICLRegressor if data.task == "regression" else TabICLClassifier
+        )
         train = data.examples["train"]
         size = min(args.context_size, len(train.y))
-        self.context = np.random.default_rng(seed).choice(len(train.y), size, replace=False)
+        self.context = np.random.default_rng(seed).choice(
+            len(train.y), size, replace=False
+        )
 
     def _model(self, n_estimators: int) -> TabICL:
-        return self.tabicl_type(n_estimators=n_estimators, random_state=self.seed, use_amp=True)
+        return self.tabicl_type(
+            n_estimators=n_estimators, random_state=self.seed, use_amp=True
+        )
 
     def _fit(self, n_estimators: int) -> TabICL:
         train = self.data.examples["train"]
@@ -154,7 +181,9 @@ class RelBenchRunner:
         train = self.data.examples["train"]
         model = self._model(self.args.embedding_estimators)
         X = self._features("train")
-        return out_of_fold_embeddings(model, X, train.y, self.args.n_folds, train.entity)
+        return out_of_fold_embeddings(
+            model, X, train.y, self.args.n_folds, train.entity
+        )
 
     def label_free(self) -> dict[str, np.ndarray]:
         """Embed each distinct entity once; examples of an entity share its embedding."""

@@ -63,6 +63,7 @@ from evaluations.baseline_models import (
     row_batches,
 )
 
+
 TALENT_URL = "https://huggingface.co/datasets/LAMDA-Tabular/TALENT/resolve/main/dataset-latest.zip"
 TALENT_DIR = Path("data/talent")
 RESULTS_DIR = Path("outputs/talent")
@@ -106,7 +107,9 @@ def _load_talent(name: str) -> TalentDataset:
     task = json.loads((directory / "info.json").read_text())["task_type"]
     features, categorical = [], []
     if (directory / "N_train.npy").exists():
-        N = {split: _load_split(directory, "N", split).astype(float) for split in SPLITS}
+        N = {
+            split: _load_split(directory, "N", split).astype(float) for split in SPLITS
+        }
         train_mean = np.nan_to_num(np.nanmean(N["train"], axis=0))
         for values in N.values():
             rows, columns = np.where(np.isnan(values))
@@ -116,10 +119,13 @@ def _load_talent(name: str) -> TalentDataset:
     if (directory / "C_train.npy").exists():
         C = {split: _load_split(directory, "C", split).astype(str) for split in SPLITS}
         C = {
-            split: np.where(np.isin(v, CATEGORICAL_NAN), "___null___", v) for split, v in C.items()
+            split: np.where(np.isin(v, CATEGORICAL_NAN), "___null___", v)
+            for split, v in C.items()
         }
         encoder = OrdinalEncoder(
-            handle_unknown="use_encoded_value", unknown_value=UNKNOWN_CODE, dtype="int64"
+            handle_unknown="use_encoded_value",
+            unknown_value=UNKNOWN_CODE,
+            dtype="int64",
         )
         encoder.fit(C["train"])
         C = {split: encoder.transform(values) for split, values in C.items()}
@@ -182,10 +188,17 @@ def _evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
 
     if args.model == "tabicl":
         start = time.perf_counter()
-        model = tabicl_type(n_estimators=args.n_estimators, random_state=seed, use_amp=True)
+        model = tabicl_type(
+            n_estimators=args.n_estimators, random_state=seed, use_amp=True
+        )
         model.fit(X["train"], y["train"])
-        prediction = model.predict(X["test"]) if regression else model.predict_proba(X["test"])
-        result["tabicl"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
+        prediction = (
+            model.predict(X["test"]) if regression else model.predict_proba(X["test"])
+        )
+        result["tabicl"] = {
+            "seconds": time.perf_counter() - start,
+            **scores(prediction),
+        }
 
         start = time.perf_counter()
         if args.embedding == "task":
@@ -194,7 +207,9 @@ def _evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
             )
             model.fit(X["train"], y["train"])
             features = {
-                "train": out_of_fold_embeddings(model, X["train"], y["train"], args.n_folds),
+                "train": out_of_fold_embeddings(
+                    model, X["train"], y["train"], args.n_folds
+                ),
                 "val": predict_with_embeddings(model, X["val"])[1],
                 "test": predict_with_embeddings(model, X["test"])[1],
             }
@@ -218,17 +233,30 @@ def _evaluate(name: str, seed: int, args: argparse.Namespace) -> dict:
         preprocessor = raw_feature_preprocessor(data.categorical)
 
     preprocessor.fit(features["train"])
-    rows = {split: preprocessed(preprocessor, features[split], args.device) for split in SPLITS}
+    rows = {
+        split: preprocessed(preprocessor, features[split], args.device)
+        for split in SPLITS
+    }
     mlp_batches = row_batches(rows, y)
     start = time.perf_counter()
     lr = LinearModel(regression).fit(rows["train"], y["train"], rows["val"], val_score)
     prediction = lr.predict(rows["test"])
-    result[f"lr_{inputs}"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
+    result[f"lr_{inputs}"] = {
+        "seconds": time.perf_counter() - start,
+        **scores(prediction),
+    }
     start = time.perf_counter()
-    mlp = MLP(rows["train"].shape[1], output_dim(regression, y["train"])).to(args.device)
-    mlp.fit(mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE)
+    mlp = MLP(rows["train"].shape[1], output_dim(regression, y["train"])).to(
+        args.device
+    )
+    mlp.fit(
+        mlp_batches, y["train"], regression, val_score, seed, MLP_EPOCHS, MLP_PATIENCE
+    )
     prediction = mlp.predict(mlp_batches, "test")
-    result[f"mlp_{inputs}"] = {"seconds": time.perf_counter() - start, **scores(prediction)}
+    result[f"mlp_{inputs}"] = {
+        "seconds": time.perf_counter() - start,
+        **scores(prediction),
+    }
     return result
 
 
@@ -244,7 +272,10 @@ def _run(args: argparse.Namespace) -> None:
             if args.embedding == "task"
             else f"pseudo{args.pseudo_targets}x{args.embedding_estimators}"
         )
-        path = RESULTS_DIR / f"tabicl{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+        path = (
+            RESULTS_DIR
+            / f"tabicl{args.n_estimators}_{embedding}_folds{args.n_folds}.jsonl"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     done = set()
     if path.exists():
@@ -268,7 +299,9 @@ def _run(args: argparse.Namespace) -> None:
                 result = _evaluate(name, seed, args)
                 metric = "rmse" if result["task"] == "regression" else "accuracy"
                 models = MODELS[args.model]
-                scores = "  ".join(f"{model} {result[model][metric]:.4f}" for model in models)
+                scores = "  ".join(
+                    f"{model} {result[model][metric]:.4f}" for model in models
+                )
                 print(f"{name} seed {seed} {metric}: {scores}", flush=True)
             except torch.cuda.OutOfMemoryError:
                 result = {"dataset": name, "seed": seed, "error": "OutOfMemoryError"}
@@ -281,9 +314,13 @@ def _run(args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=list(MODELS), required=True)
-    parser.add_argument("--sizes", nargs="+", choices=["small", "large"], default=["small"])
+    parser.add_argument(
+        "--sizes", nargs="+", choices=["small", "large"], default=["small"]
+    )
     parser.add_argument("--datasets", nargs="+")
-    parser.add_argument("--embedding", choices=["label-free", "task"], default="label-free")
+    parser.add_argument(
+        "--embedding", choices=["label-free", "task"], default="label-free"
+    )
     parser.add_argument("--n-seeds", type=int, default=15)
     parser.add_argument("--n-estimators", type=int, default=32)
     parser.add_argument("--embedding-estimators", type=int, default=1)

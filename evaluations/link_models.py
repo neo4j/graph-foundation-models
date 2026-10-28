@@ -22,6 +22,7 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 
 from evaluations.baseline_models import HIDDEN, MLP, WEIGHT_DECAY, GraphSAGE
 
+
 HITS = (10, 50)
 TRAIN_PAIRS = 65536
 SCORE_PAIRS = 1 << 20
@@ -47,13 +48,19 @@ def pair_keys(src: np.ndarray, dst: np.ndarray, n_nodes: int) -> np.ndarray:
 
 
 def sample_negatives(
-    pairs: np.ndarray, true_keys: np.ndarray, n_nodes: int, k: int, rng: np.random.Generator
+    pairs: np.ndarray,
+    true_keys: np.ndarray,
+    n_nodes: int,
+    k: int,
+    rng: np.random.Generator,
 ) -> np.ndarray:
     """K random second nodes per pair that are not adjacent to its first node."""
     src = np.repeat(pairs[0], k)
     dst = rng.integers(n_nodes, size=len(src))
     while True:
-        bad = (dst == src) | np.isin(pair_keys(src, dst, n_nodes), true_keys, kind="sort")
+        bad = (dst == src) | np.isin(
+            pair_keys(src, dst, n_nodes), true_keys, kind="sort"
+        )
         if not bad.any():
             return dst.reshape(pairs.shape[1], k)
         dst[bad] = rng.integers(n_nodes, size=bad.sum())
@@ -62,12 +69,18 @@ def sample_negatives(
 def ranking_metrics(positive: np.ndarray, negatives: np.ndarray) -> dict[str, float]:
     """MRR first, then Hits@K."""
     positive = positive[:, None]
-    rank = 1 + (negatives > positive).sum(axis=1) + 0.5 * (negatives == positive).sum(axis=1)
+    rank = (
+        1
+        + (negatives > positive).sum(axis=1)
+        + 0.5 * (negatives == positive).sum(axis=1)
+    )
     hits = {f"hits@{k}": float(np.mean(rank <= k)) for k in HITS}
     return {"mrr": float(np.mean(1 / rank)), **hits}
 
 
-def case_nodes(pairs: np.ndarray, negatives: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def case_nodes(
+    pairs: np.ndarray, negatives: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """First and second nodes of all cases: the positives first, then the negatives."""
     k = negatives.shape[1]
     src = np.concatenate([pairs[0], np.repeat(pairs[0], k)])
@@ -79,7 +92,9 @@ def split_scores(scores: np.ndarray, n_pairs: int) -> tuple[np.ndarray, np.ndarr
     return scores[:n_pairs], scores[n_pairs:].reshape(n_pairs, -1)
 
 
-def heuristic_scores(edge_index: Tensor, n_nodes: int, src: np.ndarray, dst: np.ndarray) -> dict:
+def heuristic_scores(
+    edge_index: Tensor, n_nodes: int, src: np.ndarray, dst: np.ndarray
+) -> dict:
     """Common neighbors, Adamic-Adar and resource allocation of each pair in the known graph."""
     rows, columns = edge_index.numpy()
     ones = np.ones(len(rows), dtype=np.float32)
@@ -119,7 +134,9 @@ class PairScorer(nn.Module):
 
 
 class LinkPredictor:
-    def __init__(self, in_dim: int, graph: bool, learning_rate: float, device: str, seed: int):
+    def __init__(
+        self, in_dim: int, graph: bool, learning_rate: float, device: str, seed: int
+    ):
         self.in_dim = in_dim
         self.graph = graph
         self.learning_rate = learning_rate
@@ -141,15 +158,22 @@ class LinkPredictor:
                 src, dst = train.pairs[:, order[start : start + TRAIN_PAIRS]]
                 negative = torch.randint(n_nodes, (len(src),), device=self.device)
                 h = self.model.encode(train.x, train.adjacency)
-                logits = torch.cat([self.model(h, src, dst), self.model(h, src, negative)])
-                labels = torch.cat([torch.ones(len(src)), torch.zeros(len(src))]).to(self.device)
+                logits = torch.cat(
+                    [self.model(h, src, dst), self.model(h, src, negative)]
+                )
+                labels = torch.cat([torch.ones(len(src)), torch.zeros(len(src))]).to(
+                    self.device
+                )
                 optimizer.zero_grad()
                 binary_cross_entropy_with_logits(logits, labels).backward()
                 optimizer.step()
             value = self.evaluate(val)["mrr"]
             if value > best:
                 best, bad_epochs = value, 0
-                state = {name: tensor.clone() for name, tensor in self.model.state_dict().items()}
+                state = {
+                    name: tensor.clone()
+                    for name, tensor in self.model.state_dict().items()
+                }
             else:
                 bad_epochs += 1
                 if bad_epochs == LINK_PATIENCE:
@@ -163,7 +187,9 @@ class LinkPredictor:
         self.model.eval()
         h = self.model.encode(graph.x, graph.adjacency)
         scores = [
-            self.model(h, src[start : start + SCORE_PAIRS], dst[start : start + SCORE_PAIRS]).cpu()
+            self.model(
+                h, src[start : start + SCORE_PAIRS], dst[start : start + SCORE_PAIRS]
+            ).cpu()
             for start in range(0, len(src), SCORE_PAIRS)
         ]
         return torch.cat(scores).numpy()
@@ -171,4 +197,6 @@ class LinkPredictor:
     def evaluate(self, graph: LinkGraph) -> dict[str, float]:
         src, dst = case_nodes(graph.pairs.cpu().numpy(), graph.negatives.cpu().numpy())
         src, dst = (torch.from_numpy(nodes).to(self.device) for nodes in (src, dst))
-        return ranking_metrics(*split_scores(self._scores(graph, src, dst), graph.pairs.shape[1]))
+        return ranking_metrics(
+            *split_scores(self._scores(graph, src, dst), graph.pairs.shape[1])
+        )

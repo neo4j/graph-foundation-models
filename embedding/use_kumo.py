@@ -23,8 +23,13 @@ from torch import Tensor
 from torch_geometric.data import Data
 
 from embedding.graph_data import GraphTask
-from embedding.label_free import fold_splits, pseudo_target_values, select_pseudo_targets
+from embedding.label_free import (
+    fold_splits,
+    pseudo_target_values,
+    select_pseudo_targets,
+)
 from embedding.relational_data import RelationalTask
+
 
 D_MODEL = 512
 TARGET = "__target__"
@@ -49,7 +54,11 @@ class EntityTask:
 
     def __post_init__(self) -> None:
         self.sampler = self.data.sampler(self.time_columns)
-        self.link = {"task_column": self.key, "table": self.table, "table_column": self.key}
+        self.link = {
+            "task_column": self.key,
+            "table": self.table,
+            "table_column": self.key,
+        }
 
     @property
     def groups(self) -> np.ndarray | None:
@@ -75,7 +84,11 @@ class EntityTask:
         numerical = table.columns[sdm.Stype.numerical]
         categorical = table.columns[sdm.Stype.categorical]
         X = np.concatenate(
-            [table.numerical.numpy(), table.categorical.code.numpy().astype(np.float32)], axis=1
+            [
+                table.numerical.numpy(),
+                table.categorical.code.numpy().astype(np.float32),
+            ],
+            axis=1,
         )
         mask = np.array([False] * len(numerical) + [True] * len(categorical))
         return X, mask, [*numerical, *categorical]
@@ -127,10 +140,14 @@ class KumoEmbedder:
         rng = np.random.default_rng(seed)
         context_rows = np.flatnonzero(context)
         if len(context_rows) > self.context_size:
-            context_rows = np.sort(rng.choice(context_rows, self.context_size, replace=False))
+            context_rows = np.sort(
+                rng.choice(context_rows, self.context_size, replace=False)
+            )
         query_rows = np.flatnonzero(query)
 
-        y_context = y[context_rows].astype(np.float32 if n_classes is None else np.int64)
+        y_context = y[context_rows].astype(
+            np.float32 if n_classes is None else np.int64
+        )
         y_context = torch.from_numpy(y_context).unsqueeze(-1)
         x_context = torch.cat(
             [
@@ -154,7 +171,9 @@ class KumoEmbedder:
         shape = (len(y),) if n_classes is None else (len(y), n_classes)
         prediction = np.zeros(shape, dtype=np.float32)
         embeddings = None
-        for rows in np.array_split(query_rows, max(1, len(query_rows) // self.batch_size)):
+        for rows in np.array_split(
+            query_rows, max(1, len(query_rows) // self.batch_size)
+        ):
             x_query, related = task.sampler(
                 task.examples[torch.from_numpy(rows)],
                 task.link,
@@ -170,9 +189,13 @@ class KumoEmbedder:
             else:
                 classes = [int(name) for name in out.columns[sdm.Stype.numerical]]
                 prediction[np.ix_(rows, classes)] = values
-            captured = torch.cat([c.reshape(-1, len(rows), D_MODEL) for c in self.captured])
+            captured = torch.cat(
+                [c.reshape(-1, len(rows), D_MODEL) for c in self.captured]
+            )
             if embeddings is None:
-                embeddings = np.zeros((len(y), captured.shape[0] * D_MODEL), dtype=np.float32)
+                embeddings = np.zeros(
+                    (len(y), captured.shape[0] * D_MODEL), dtype=np.float32
+                )
             embeddings[rows] = captured.movedim(0, 1).flatten(1).numpy()
         self.model.clear()
         return prediction, embeddings
@@ -194,7 +217,9 @@ class KumoEmbedder:
         """
         groups = None if task.groups is None else task.groups[nodes]
         embeddings = None
-        for context, query in fold_splits(n_classes is not None, n_folds, y[nodes], groups):
+        for context, query in fold_splits(
+            n_classes is not None, n_folds, y[nodes], groups
+        ):
             context_mask = np.zeros(len(y), dtype=bool)
             context_mask[nodes[context]] = True
             query_mask = np.zeros(len(y), dtype=bool)
@@ -203,7 +228,9 @@ class KumoEmbedder:
                 task, y, context_mask, query_mask, n_classes, n_estimators, seed
             )
             if embeddings is None:
-                embeddings = np.empty((len(nodes), fold_embeddings.shape[1]), dtype=np.float32)
+                embeddings = np.empty(
+                    (len(nodes), fold_embeddings.shape[1]), dtype=np.float32
+                )
             embeddings[query] = fold_embeddings[nodes[query]]
         return embeddings
 
@@ -226,12 +253,20 @@ class KumoEmbedder:
         """
         nodes = np.arange(len(task.entity_rows))
         embeddings = []
-        for target in select_pseudo_targets(X, categorical, n_targets, np.random.default_rng(seed)):
+        for target in select_pseudo_targets(
+            X, categorical, n_targets, np.random.default_rng(seed)
+        ):
             y, n_classes = pseudo_target_values(X[task.entity_rows], target)
             table = task.data.tables[task.table].drop_columns(names[target.column])
             embeddings.append(
                 self.out_of_fold_embeddings(
-                    task.with_table(table), y, nodes, n_classes, n_folds, n_estimators, seed
+                    task.with_table(table),
+                    y,
+                    nodes,
+                    n_classes,
+                    n_folds,
+                    n_estimators,
+                    seed,
                 )
             )
         return np.concatenate(embeddings, axis=1)
@@ -251,7 +286,8 @@ def _graph_task(graph: Data) -> EntityTask:
     src, dst = graph.edge_index.numpy()
     once = src < dst
     edges = sdm.TableTensor.from_pandas(
-        pd.DataFrame({"src": src[once], "dst": dst[once]}), stypes={"src": "id", "dst": "id"}
+        pd.DataFrame({"src": src[once], "dst": dst[once]}),
+        stypes={"src": "id", "dst": "id"},
     )
     data = sdm.RelationalData(
         tables={"nodes": nodes, "edges": edges},
@@ -265,7 +301,9 @@ def _graph_task(graph: Data) -> EntityTask:
             for key in ("src", "dst")
         ],
     )
-    return EntityTask(data, "nodes", NODE_ID, nodes[NODE_ID], np.arange(graph.num_nodes))
+    return EntityTask(
+        data, "nodes", NODE_ID, nodes[NODE_ID], np.arange(graph.num_nodes)
+    )
 
 
 class Runner:
@@ -297,7 +335,9 @@ class Runner:
             self.seed,
         )
 
-    def predict(self, graph: Data, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    def predict(
+        self, graph: Data, nodes: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         prediction = self._run(graph, self.args.n_estimators)[0][nodes]
         classes = None if self.n_classes is None else np.arange(self.n_classes)
         return prediction, classes
@@ -333,7 +373,9 @@ def _relational_task(data: RelationalTask) -> EntityTask:
     tables = {}
     for name, table in data.tables.items():
         keys = {table.key: "id", **dict.fromkeys(table.foreign_keys, "id")}
-        stypes = sdm.infer_stypes(table.df.head(10_000), keys, text="drop", unsupported="drop")
+        stypes = sdm.infer_stypes(
+            table.df.head(10_000), keys, text="drop", unsupported="drop"
+        )
         tables[name] = sdm.TableTensor.from_pandas(table.df, stypes=stypes)
     relationships = [
         {
@@ -345,12 +387,18 @@ def _relational_task(data: RelationalTask) -> EntityTask:
         for name, table in data.tables.items()
         for column, parent in table.foreign_keys.items()
     ]
-    time_columns = {name: table.time for name, table in data.tables.items() if table.time}
+    time_columns = {
+        name: table.time for name, table in data.tables.items() if table.time
+    }
     entity = data.tables[data.entity_table]
-    entity_rows = np.concatenate([examples.entity for examples in data.examples.values()])
+    entity_rows = np.concatenate(
+        [examples.entity for examples in data.examples.values()]
+    )
     times = np.concatenate([examples.time for examples in data.examples.values()])
     examples = sdm.TableTensor.from_pandas(
-        pd.DataFrame({entity.key: entity.df[entity.key].to_numpy()[entity_rows], "time": times}),
+        pd.DataFrame(
+            {entity.key: entity.df[entity.key].to_numpy()[entity_rows], "time": times}
+        ),
         stypes={entity.key: "id", "time": "datetime"},
     )
     return EntityTask(
@@ -376,9 +424,12 @@ class RelBenchRunner:
         )
         self.task = _relational_task(data)
         self.y = np.concatenate([examples.y for examples in data.examples.values()])
-        sizes = np.cumsum([0, *(len(examples.y) for examples in data.examples.values())])
+        sizes = np.cumsum(
+            [0, *(len(examples.y) for examples in data.examples.values())]
+        )
         self.rows = {
-            split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(data.examples)
+            split: np.arange(sizes[i], sizes[i + 1])
+            for i, split in enumerate(data.examples)
         }
 
     def _mask(self, split: str) -> np.ndarray:

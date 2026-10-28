@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+
 MAX_CATEGORIES = 200
 DAY = np.timedelta64(1, "D")
 
@@ -47,15 +48,22 @@ class RelationalTask:
 
     def entity_rows(self) -> np.ndarray:
         """The distinct entity rows of all examples, sorted."""
-        return np.unique(np.concatenate([examples.entity for examples in self.examples.values()]))
+        return np.unique(
+            np.concatenate([examples.entity for examples in self.examples.values()])
+        )
 
     def stacked(self) -> tuple[Examples, dict[str, np.ndarray]]:
         """All examples in split order, and the indices of each split in them."""
         splits = list(self.examples.values())
         fields = ("entity", "time", "y")
-        examples = Examples(*(np.concatenate([getattr(p, f) for p in splits]) for f in fields))
+        examples = Examples(
+            *(np.concatenate([getattr(p, f) for p in splits]) for f in fields)
+        )
         sizes = np.cumsum([0, *(len(p.y) for p in splits)])
-        rows = {split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(self.examples)}
+        rows = {
+            split: np.arange(sizes[i], sizes[i + 1])
+            for i, split in enumerate(self.examples)
+        }
         return examples, rows
 
 
@@ -79,7 +87,9 @@ def typed_columns(
             continue
         series = df[name]
         if pd.api.types.is_datetime64_any_dtype(series):
-            values = (series.to_numpy(dtype="datetime64[ns]") - np.datetime64(0, "ns")) / DAY
+            values = (
+                series.to_numpy(dtype="datetime64[ns]") - np.datetime64(0, "ns")
+            ) / DAY
             is_categorical = False
         elif pd.api.types.is_bool_dtype(series):
             values = series.astype("float64").to_numpy()
@@ -87,7 +97,10 @@ def typed_columns(
         elif pd.api.types.is_numeric_dtype(series):
             values = series.astype("float64").to_numpy()
             is_categorical = False
-        elif series.dropna().map(type).eq(str).all() and series.nunique() <= MAX_CATEGORIES:
+        elif (
+            series.dropna().map(type).eq(str).all()
+            and series.nunique() <= MAX_CATEGORIES
+        ):
             values = series.astype("category").cat.codes.to_numpy().astype(np.float64)
             values[values < 0] = np.nan
             is_categorical = True
@@ -141,14 +154,18 @@ class TemporalSampler:
         self.names = list(tables)
         self.stride = max(len(table.df) for table in tables.values())
         self.times = {
-            name: table.df[table.time].to_numpy(dtype="datetime64[ns]") if table.time else None
+            name: table.df[table.time].to_numpy(dtype="datetime64[ns]")
+            if table.time
+            else None
             for name, table in tables.items()
         }
         self.links = []
         for child, table in tables.items():
             for column, parent in table.foreign_keys.items():
                 parent_df = tables[parent].df
-                parent_row = pd.Index(parent_df[tables[parent].key]).get_indexer(table.df[column])
+                parent_row = pd.Index(parent_df[tables[parent].key]).get_indexer(
+                    table.df[column]
+                )
                 if self.times[child] is None:
                     times, rank = None, np.zeros(len(parent_row), dtype=np.int64)
                 else:
@@ -158,9 +175,13 @@ class TemporalSampler:
                 key = parent_row[valid] * ranks + rank[valid]
                 order = np.argsort(key, kind="stable")
                 children, key = valid[order], key[order]
-                pointer = np.searchsorted(parent_row[children], np.arange(len(parent_df) + 1))
+                pointer = np.searchsorted(
+                    parent_row[children], np.arange(len(parent_df) + 1)
+                )
                 self.links.append(
-                    Link(child, parent, parent_row, children, pointer, key, ranks, times)
+                    Link(
+                        child, parent, parent_row, children, pointer, key, ranks, times
+                    )
                 )
 
     def _allowed(self, table: str, rows: np.ndarray, times: np.ndarray) -> np.ndarray:
@@ -181,14 +202,22 @@ class TemporalSampler:
         start = np.maximum(start, end - k)
         counts = end - start
         source = np.repeat(np.arange(len(parents)), counts)
-        offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+        offsets = np.arange(counts.sum()) - np.repeat(
+            np.cumsum(counts) - counts, counts
+        )
         return link.children[np.repeat(start, counts) + offsets], source
 
-    def _node_key(self, example: np.ndarray, table: np.ndarray, row: np.ndarray) -> np.ndarray:
+    def _node_key(
+        self, example: np.ndarray, table: np.ndarray, row: np.ndarray
+    ) -> np.ndarray:
         return (example * len(self.names) + table) * self.stride + row
 
     def sample(
-        self, entity: str, entity_rows: np.ndarray, times: np.ndarray, num_neighbors: list[int]
+        self,
+        entity: str,
+        entity_rows: np.ndarray,
+        times: np.ndarray,
+        num_neighbors: list[int],
     ) -> Subgraph:
         example = np.arange(len(entity_rows))
         table = np.full(len(entity_rows), self.names.index(entity))
@@ -198,23 +227,40 @@ class TemporalSampler:
         for k in num_neighbors:
             found, origin = [], []
             for link in self.links:
-                child, parent = self.names.index(link.child), self.names.index(link.parent)
+                child, parent = (
+                    self.names.index(link.child),
+                    self.names.index(link.parent),
+                )
                 at_child = frontier[table[frontier] == child]
                 parents = link.parent_row[row[at_child]]
                 keep = parents >= 0
                 keep[keep] = self._allowed(
                     link.parent, parents[keep], times[example[at_child][keep]]
                 )
-                found.append((example[at_child][keep], np.full(keep.sum(), parent), parents[keep]))
+                found.append(
+                    (
+                        example[at_child][keep],
+                        np.full(keep.sum(), parent),
+                        parents[keep],
+                    )
+                )
                 origin.append(at_child[keep])
                 at_parent = frontier[table[frontier] == parent]
                 children, source = self._recent_children(
                     link, row[at_parent], times[example[at_parent]], k
                 )
-                found.append((example[at_parent][source], np.full(len(children), child), children))
+                found.append(
+                    (
+                        example[at_parent][source],
+                        np.full(len(children), child),
+                        children,
+                    )
+                )
                 origin.append(at_parent[source])
             pieces = zip(*found, strict=True)
-            new_example, new_table, new_row = (np.concatenate(piece) for piece in pieces)
+            new_example, new_table, new_row = (
+                np.concatenate(piece) for piece in pieces
+            )
             origin = np.concatenate(origin)
             keys = self._node_key(example, table, row)
             new_keys = self._node_key(new_example, new_table, new_row)
@@ -231,7 +277,9 @@ class TemporalSampler:
             frontier = np.arange(start, len(example))
             if len(frontier) == 0:
                 break
-        edge_index = np.concatenate(edges, axis=1) if edges else np.empty((2, 0), dtype=np.int64)
+        edge_index = (
+            np.concatenate(edges, axis=1) if edges else np.empty((2, 0), dtype=np.int64)
+        )
         return Subgraph(example, table, row, edge_index)
 
 
@@ -252,7 +300,9 @@ class PaddedFeatures:
         self.categorical = np.array([*categorical, False])
         self.width = width + 1
         self.times = {
-            name: table.df[table.time].to_numpy(dtype="datetime64[ns]") if table.time else None
+            name: table.df[table.time].to_numpy(dtype="datetime64[ns]")
+            if table.time
+            else None
             for name, table in tables.items()
         }
 
@@ -264,6 +314,9 @@ class PaddedFeatures:
             values, columns = self.columns[name]
             X[nodes, columns] = values[subgraph.row[nodes]]
             if self.times[name] is not None:
-                age = times[subgraph.example[nodes]] - self.times[name][subgraph.row[nodes]]
+                age = (
+                    times[subgraph.example[nodes]]
+                    - self.times[name][subgraph.row[nodes]]
+                )
                 X[nodes, -1] = age / DAY
         return X

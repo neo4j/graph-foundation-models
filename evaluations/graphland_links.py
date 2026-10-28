@@ -53,7 +53,11 @@ from evaluations.baseline_models import (
     preprocessed,
     raw_feature_preprocessor,
 )
-from evaluations.graphland import DEFAULT_ESTIMATORS, NO_TEMPORAL_SPLIT, graphland_dataset
+from evaluations.graphland import (
+    DEFAULT_ESTIMATORS,
+    NO_TEMPORAL_SPLIT,
+    graphland_dataset,
+)
 from evaluations.link_models import (
     LinkGraph,
     LinkPredictor,
@@ -64,6 +68,7 @@ from evaluations.link_models import (
     sample_negatives,
     split_scores,
 )
+
 
 RESULTS_DIR = Path("outputs/graphland_links")
 SPLITS = ("train", "val", "test")
@@ -107,12 +112,18 @@ def _known_graph(graph: Data, pairs: np.ndarray, train_mask: np.ndarray) -> Data
 
 
 def _cases(
-    pairs: np.ndarray, full: np.ndarray, n_nodes: int, args: argparse.Namespace, seed: int
+    pairs: np.ndarray,
+    full: np.ndarray,
+    n_nodes: int,
+    args: argparse.Namespace,
+    seed: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """At most --max-pairs positives, each with its negatives from the full graph."""
     rng = np.random.default_rng(seed)
     if pairs.shape[1] > args.max_pairs:
-        pairs = pairs[:, np.sort(rng.choice(pairs.shape[1], args.max_pairs, replace=False))]
+        pairs = pairs[
+            :, np.sort(rng.choice(pairs.shape[1], args.max_pairs, replace=False))
+        ]
     full_keys = np.sort(
         np.concatenate([pair_keys(*full, n_nodes), pair_keys(*full[::-1], n_nodes)])
     )
@@ -120,13 +131,18 @@ def _cases(
     return pairs, negatives
 
 
-def _random_split(name: str, args: argparse.Namespace, seed: int) -> dict[str, LinkSplit]:
+def _random_split(
+    name: str, args: argparse.Namespace, seed: int
+) -> dict[str, LinkSplit]:
     graph = graphland_dataset(name, "RL")[0]
     n_nodes = graph.num_nodes
     pairs = _undirected_pairs(graph.edge_index)
     order = np.random.default_rng(seed).permutation(pairs.shape[1])
     n_val, n_test = (int(FRACTIONS[split] * len(order)) for split in ("val", "test"))
-    held = {"val": pairs[:, order[:n_val]], "test": pairs[:, order[n_val : n_val + n_test]]}
+    held = {
+        "val": pairs[:, order[:n_val]],
+        "test": pairs[:, order[n_val : n_val + n_test]],
+    }
     train = pairs[:, order[n_val + n_test :]]
     known = _known_graph(graph, train, np.ones(n_nodes, dtype=bool))
     splits = {"train": LinkSplit(known, train, None)}
@@ -161,9 +177,13 @@ def _cold_split(name: str, args: argparse.Namespace, seed: int) -> dict[str, Lin
     return splits
 
 
-def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, seed: int) -> dict:
+def _evaluate(
+    splits: dict[str, LinkSplit], runner, args: argparse.Namespace, seed: int
+) -> dict:
     graphs = {split: link.graph for split, link in splits.items()}
-    result = {split: {"n_pairs": splits[split].pairs.shape[1]} for split in ("val", "test")}
+    result = {
+        split: {"n_pairs": splits[split].pairs.shape[1]} for split in ("val", "test")
+    }
     result["seconds"] = {}
     device = torch.device(args.device)
 
@@ -172,15 +192,21 @@ def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, se
         for split in ("val", "test"):
             link = splits[split]
             src, dst = case_nodes(link.pairs, link.negatives)
-            scores = heuristic_scores(link.graph.edge_index, link.graph.num_nodes, src, dst)
+            scores = heuristic_scores(
+                link.graph.edge_index, link.graph.num_nodes, src, dst
+            )
             for name, values in scores.items():
-                result[split][name] = ranking_metrics(*split_scores(values, link.pairs.shape[1]))
+                result[split][name] = ranking_metrics(
+                    *split_scores(values, link.pairs.shape[1])
+                )
         result["seconds"]["heuristics"] = time.perf_counter() - start
         inputs = "raw_features"
         features = apply_per_graph(
             Tensor.numpy, {split: graph.x for split, graph in graphs.items()}
         )
-        preprocessor = raw_feature_preprocessor(graphs["train"].x_categorical_mask.numpy())
+        preprocessor = raw_feature_preprocessor(
+            graphs["train"].x_categorical_mask.numpy()
+        )
     else:
         start = time.perf_counter()
         features = apply_per_graph(runner.label_free, graphs)
@@ -197,14 +223,18 @@ def _evaluate(splits: dict[str, LinkSplit], runner, args: argparse.Namespace, se
     link_graphs = {}
     for split, link in splits.items():
         pairs = torch.from_numpy(link.pairs).to(device)
-        negatives = None if link.negatives is None else torch.from_numpy(link.negatives).to(device)
+        negatives = (
+            None
+            if link.negatives is None
+            else torch.from_numpy(link.negatives).to(device)
+        )
         link_graphs[split] = LinkGraph(x[split], adjacencies[split], pairs, negatives)
     for method, graph in (("mlp", False), ("sage", True)):
         start = time.perf_counter()
         models = [
-            LinkPredictor(link_graphs["train"].x.shape[1], graph, learning_rate, device, seed).fit(
-                link_graphs["train"], link_graphs["val"]
-            )
+            LinkPredictor(
+                link_graphs["train"].x.shape[1], graph, learning_rate, device, seed
+            ).fit(link_graphs["train"], link_graphs["val"])
             for learning_rate in LEARNING_RATES
         ]
         model = max(models, key=lambda model: model.val_score)
@@ -221,13 +251,19 @@ def _results_path(args: argparse.Namespace) -> Path:
     return RESULTS_DIR / f"{args.model}_{embedding}_folds{args.n_folds}.jsonl"
 
 
-def _evaluate_run(name: str, split_type: str, seed: int, args: argparse.Namespace) -> None:
-    splits = (_random_split if split_type == "random" else _cold_split)(name, args, seed)
+def _evaluate_run(
+    name: str, split_type: str, seed: int, args: argparse.Namespace
+) -> None:
+    splits = (_random_split if split_type == "random" else _cold_split)(
+        name, args, seed
+    )
     runner = None
     if args.model != "raw":
         graphs = {split: link.graph for split, link in splits.items()}
         data = GraphTask("link_prediction", None, graphs)
-        runner = importlib.import_module(f"embedding.use_{args.model}").Runner(data, args, seed)
+        runner = importlib.import_module(f"embedding.use_{args.model}").Runner(
+            data, args, seed
+        )
     result = {"dataset": name, "split_type": split_type, "seed": seed}
     try:
         result.update(_evaluate(splits, runner, args, seed))
@@ -263,21 +299,36 @@ def _run(args: argparse.Namespace) -> None:
             for seed in range(args.n_seeds):
                 if (name, split_type, seed) in done:
                     continue
-                command = [sys.executable, "-m", "evaluations.graphland_links", *sys.argv[1:]]
-                code = subprocess.run([*command, "--run", name, split_type, str(seed)]).returncode
+                command = [
+                    sys.executable,
+                    "-m",
+                    "evaluations.graphland_links",
+                    *sys.argv[1:],
+                ]
+                code = subprocess.run(
+                    [*command, "--run", name, split_type, str(seed)]
+                ).returncode
                 if code != 0:
-                    print(f"{name} {split_type} seed {seed}: exit code {code}", flush=True)
+                    print(
+                        f"{name} {split_type} seed {seed}: exit code {code}", flush=True
+                    )
                     error = {"dataset": name, "split_type": split_type, "seed": seed}
                     with path.open("a") as results:
-                        results.write(json.dumps({**error, "error": f"exit code {code}"}) + "\n")
+                        results.write(
+                            json.dumps({**error, "error": f"exit code {code}"}) + "\n"
+                        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
-    parser.add_argument("--sizes", nargs="+", choices=list(GRAPH_SIZES), default=["small"])
+    parser.add_argument(
+        "--sizes", nargs="+", choices=list(GRAPH_SIZES), default=["small"]
+    )
     parser.add_argument("--names", nargs="+")
-    parser.add_argument("--split-types", nargs="+", choices=SPLIT_TYPES, default=SPLIT_TYPES)
+    parser.add_argument(
+        "--split-types", nargs="+", choices=SPLIT_TYPES, default=SPLIT_TYPES
+    )
     parser.add_argument(
         "--run", nargs=3, metavar=("NAME", "SPLIT_TYPE", "SEED"), help=argparse.SUPPRESS
     )

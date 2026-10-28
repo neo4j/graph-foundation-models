@@ -32,6 +32,7 @@ from torch.nn.functional import cross_entropy, mse_loss
 from torch_geometric.nn import SAGEConv
 from torch_geometric.utils import to_torch_csr_tensor
 
+
 INVERSE_REGULARIZATIONS = (1e-3, 1e-2, 1e-1, 1.0, 10.0)
 LEARNING_RATES = (1e-3, 1e-4)
 HIDDEN = 512
@@ -64,7 +65,11 @@ def raw_feature_preprocessor(categorical: np.ndarray) -> ColumnTransformer:
                 ),
                 np.flatnonzero(~categorical),
             ),
-            ("categorical", OneHotEncoder(handle_unknown="ignore"), np.flatnonzero(categorical)),
+            (
+                "categorical",
+                OneHotEncoder(handle_unknown="ignore"),
+                np.flatnonzero(categorical),
+            ),
         ],
         sparse_threshold=0,
     )
@@ -88,7 +93,11 @@ def row_batches(x: dict[str, Tensor], y: dict[str, np.ndarray]) -> Batches:
     """Mini-batches of the rows of each split."""
 
     def batches(split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
-        order = rng.permutation(len(y[split])) if rng is not None else np.arange(len(y[split]))
+        order = (
+            rng.permutation(len(y[split]))
+            if rng is not None
+            else np.arange(len(y[split]))
+        )
         for start in range(0, len(order), BATCH_ROWS):
             rows = order[start : start + BATCH_ROWS]
             yield (x[split][rows],), y[split][rows]
@@ -96,7 +105,9 @@ def row_batches(x: dict[str, Tensor], y: dict[str, np.ndarray]) -> Batches:
     return batches
 
 
-def full_batches(inputs: dict[str, tuple[Tensor, ...]], y: dict[str, np.ndarray]) -> Batches:
+def full_batches(
+    inputs: dict[str, tuple[Tensor, ...]], y: dict[str, np.ndarray]
+) -> Batches:
     """One batch per split with all its inputs, such as a whole graph."""
 
     def batches(split: str, rng: np.random.Generator | None = None) -> Iterable[Batch]:
@@ -134,13 +145,20 @@ class LinearModel:
         weight = torch.linalg.solve(x.T @ x + penalty, x.T @ (y - y_mean))
         return weight, y_mean - x_mean @ weight
 
-    def _fit_logistic(self, x: Tensor, codes: np.ndarray, C: float) -> tuple[Tensor, Tensor]:
+    def _fit_logistic(
+        self, x: Tensor, codes: np.ndarray, C: float
+    ) -> tuple[Tensor, Tensor]:
         y = torch.as_tensor(codes, device=x.device)
         n_rows, n_features = x.shape
-        weight = torch.zeros(n_features, len(self.classes_), device=x.device, requires_grad=True)
+        weight = torch.zeros(
+            n_features, len(self.classes_), device=x.device, requires_grad=True
+        )
         bias = torch.zeros(len(self.classes_), device=x.device, requires_grad=True)
         optimizer = torch.optim.LBFGS(
-            [weight, bias], max_iter=1000, tolerance_grad=1e-6, line_search_fn="strong_wolfe"
+            [weight, bias],
+            max_iter=1000,
+            tolerance_grad=1e-6,
+            line_search_fn="strong_wolfe",
         )
         penalty = 0.5 / (C * n_rows)
 
@@ -226,7 +244,9 @@ class Model(nn.Module):
     def _loss(self, outputs: Tensor, y: np.ndarray) -> Tensor:
         device = outputs.device
         if self.regression:
-            target = torch.as_tensor((y - self.y_mean) / self.y_std, dtype=torch.float32)
+            target = torch.as_tensor(
+                (y - self.y_mean) / self.y_std, dtype=torch.float32
+            )
             return mse_loss(outputs.squeeze(1), target.to(device))
         return cross_entropy(
             outputs, torch.as_tensor(np.searchsorted(self.classes_, y), device=device)
@@ -250,7 +270,10 @@ class MLP(Model):
     def __init__(self, in_dim: int, out_dim: int):
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Linear(in_dim, HIDDEN), nn.ReLU(), nn.Dropout(DROPOUT), nn.Linear(HIDDEN, out_dim)
+            nn.Linear(in_dim, HIDDEN),
+            nn.ReLU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(HIDDEN, out_dim),
         )
 
     def forward(self, x: Tensor) -> Tensor:
@@ -272,7 +295,11 @@ class GraphSAGE(Model):
         self.dropout = nn.Dropout(DROPOUT)
 
     def forward(
-        self, x: Tensor, edge_index: Tensor, nodes: Tensor, entity_x: Tensor | None = None
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        nodes: Tensor,
+        entity_x: Tensor | None = None,
     ) -> Tensor:
         h = self.dropout(torch.relu(self.input(x)))
         if entity_x is not None:

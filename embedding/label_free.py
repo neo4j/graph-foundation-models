@@ -12,7 +12,13 @@ pseudo-target is missing is never a context row.
 from dataclasses import dataclass
 
 import numpy as np
-from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
+from sklearn.model_selection import (
+    GroupKFold,
+    KFold,
+    StratifiedGroupKFold,
+    StratifiedKFold,
+)
+
 
 MAX_CLASSES = 10
 MAX_MISSING = 0.5
@@ -30,7 +36,9 @@ def _pseudo_target_kind(values: np.ndarray, categorical: bool) -> bool | None:
     distinct = np.unique(known)
     if len(distinct) < 2 or len(known) < (1 - MAX_MISSING) * len(values):
         return None
-    few_integers = len(distinct) <= MAX_CLASSES and np.all(distinct == np.round(distinct))
+    few_integers = len(distinct) <= MAX_CLASSES and np.all(
+        distinct == np.round(distinct)
+    )
     if categorical or few_integers:
         return True if len(distinct) <= MAX_CLASSES else None
     return False
@@ -44,11 +52,15 @@ def select_pseudo_targets(
         kind = _pseudo_target_kind(X[:, column], categorical[column])
         if kind is not None:
             candidates.append(PseudoTarget(column, kind))
-    chosen = rng.choice(len(candidates), size=min(n_targets, len(candidates)), replace=False)
+    chosen = rng.choice(
+        len(candidates), size=min(n_targets, len(candidates)), replace=False
+    )
     return [candidates[i] for i in sorted(chosen)]
 
 
-def pseudo_target_values(X: np.ndarray, target: PseudoTarget) -> tuple[np.ndarray, int | None]:
+def pseudo_target_values(
+    X: np.ndarray, target: PseudoTarget
+) -> tuple[np.ndarray, int | None]:
     """The pseudo-target of each row (class codes or values, NaN if missing) and its classes."""
     y = X[:, target.column].astype(np.float64)
     if not target.classification:
@@ -59,7 +71,9 @@ def pseudo_target_values(X: np.ndarray, target: PseudoTarget) -> tuple[np.ndarra
     return y, len(classes)
 
 
-def split_pseudo_target(X: np.ndarray, target: PseudoTarget) -> tuple[np.ndarray, np.ndarray]:
+def split_pseudo_target(
+    X: np.ndarray, target: PseudoTarget
+) -> tuple[np.ndarray, np.ndarray]:
     """Return the features without the pseudo-target column, and the pseudo-target values."""
     return np.delete(X, target.column, axis=1), pseudo_target_values(X, target)[0]
 
@@ -77,5 +91,7 @@ def fold_splits(
         splitter = StratifiedGroupKFold if classification else GroupKFold
     known = ~np.isnan(y.astype(np.float64))
     strata = np.where(known, y, -1) if classification else y
-    for context, query in splitter(n_folds, shuffle=True, random_state=0).split(y, strata, groups):
+    for context, query in splitter(n_folds, shuffle=True, random_state=0).split(
+        y, strata, groups
+    ):
         yield context[known[context]], query

@@ -25,8 +25,13 @@ from torch import Tensor
 from torch_geometric.data import Data
 
 from embedding.graph_data import GraphTask
-from embedding.label_free import fold_splits, pseudo_target_values, select_pseudo_targets
+from embedding.label_free import (
+    fold_splits,
+    pseudo_target_values,
+    select_pseudo_targets,
+)
 from embedding.relational_data import PaddedFeatures, RelationalTask, TemporalSampler
+
 
 CHECKPOINT = "hf://eremeev-d/graphpfn-1.3/graphpfn-adapters-1_3.pt"
 D_MODEL = 192
@@ -42,7 +47,9 @@ class FeaturePreprocessor:
     are constant on the train nodes are dropped.
     """
 
-    def __init__(self, numerical: np.ndarray, fraction: np.ndarray, categorical: np.ndarray):
+    def __init__(
+        self, numerical: np.ndarray, fraction: np.ndarray, categorical: np.ndarray
+    ):
         self.groups = {"normal": numerical, "uniform": fraction, "ordinal": categorical}
 
     def fit(self, X: np.ndarray, train_mask: np.ndarray) -> "FeaturePreprocessor":
@@ -54,7 +61,9 @@ class FeaturePreprocessor:
                 continue
             if name == "ordinal":
                 transform = OrdinalEncoder(
-                    handle_unknown="use_encoded_value", unknown_value=-1, dtype=np.float32
+                    handle_unknown="use_encoded_value",
+                    unknown_value=-1,
+                    dtype=np.float32,
                 ).fit(X[:, mask])
             else:
                 transform = QuantileTransformer(
@@ -84,7 +93,9 @@ def _task_type(n_classes: int | None) -> str:
 
 
 def _make_graph(edge_index: Tensor, n_nodes: int, device: torch.device) -> dgl.DGLGraph:
-    graph = dgl.graph((edge_index[0], edge_index[1]), num_nodes=n_nodes, idtype=torch.int32)
+    graph = dgl.graph(
+        (edge_index[0], edge_index[1]), num_nodes=n_nodes, idtype=torch.int32
+    )
     return prepare_graph(graph).to(device)
 
 
@@ -150,8 +161,12 @@ class GraphPFNEmbedder:
         else:
             prediction = torch.softmax(prediction[:, :n_classes], dim=1)
 
-        inverse = torch.argsort(torch.argsort((~context_mask).float(), stable=True), stable=True)
-        embeddings = torch.cat([captured[inverse.cpu()] for captured in self.captured], dim=1)
+        inverse = torch.argsort(
+            torch.argsort((~context_mask).float(), stable=True), stable=True
+        )
+        embeddings = torch.cat(
+            [captured[inverse.cpu()] for captured in self.captured], dim=1
+        )
         return prediction.float().cpu().numpy(), embeddings.numpy()
 
     def out_of_fold_embeddings(
@@ -175,7 +190,13 @@ class GraphPFNEmbedder:
             context_mask = np.zeros(features.shape[0], dtype=bool)
             context_mask[nodes[context]] = True
             _, fold_embeddings = self.run(
-                graph, features, y[context_mask], context_mask, n_classes, n_members, seed
+                graph,
+                features,
+                y[context_mask],
+                context_mask,
+                n_classes,
+                n_members,
+                seed,
             )
             embeddings[query] = fold_embeddings[nodes[query]]
         return embeddings
@@ -198,9 +219,13 @@ class GraphPFNEmbedder:
         """
         nodes = np.arange(features.shape[0])
         embeddings = []
-        for target in select_pseudo_targets(X, categorical, n_targets, np.random.default_rng(seed)):
+        for target in select_pseudo_targets(
+            X, categorical, n_targets, np.random.default_rng(seed)
+        ):
             y, n_classes = pseudo_target_values(X, target)
-            inputs = torch.cat([features[:, : target.column], features[:, target.column + 1 :]], 1)
+            inputs = torch.cat(
+                [features[:, : target.column], features[:, target.column + 1 :]], 1
+            )
             embeddings.append(
                 self.out_of_fold_embeddings(
                     graph, inputs, y, nodes, n_classes, n_folds, n_members, seed
@@ -230,7 +255,9 @@ class Runner:
         train = data.graphs["train"]
         self.categorical = train.x_categorical_mask.numpy()
         self.preprocessor = FeaturePreprocessor(
-            train.x_numerical_mask.numpy(), train.x_fraction_mask.numpy(), self.categorical
+            train.x_numerical_mask.numpy(),
+            train.x_fraction_mask.numpy(),
+            self.categorical,
         ).fit(train.x.numpy(), train.train_mask.numpy())
         self.prepared = {}
 
@@ -238,7 +265,10 @@ class Runner:
         if id(graph) not in self.prepared:
             dgl_graph = _make_graph(graph.edge_index, graph.num_nodes, self.device)
             features = self.preprocessor.transform(graph.x.numpy())
-            self.prepared[id(graph)] = dgl_graph, torch.from_numpy(features).to(self.device)
+            self.prepared[id(graph)] = (
+                dgl_graph,
+                torch.from_numpy(features).to(self.device),
+            )
         return self.prepared[id(graph)]
 
     def _run(self, graph: Data, n_members: int) -> tuple[np.ndarray, np.ndarray]:
@@ -254,7 +284,9 @@ class Runner:
             self.seed,
         )
 
-    def predict(self, graph: Data, nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    def predict(
+        self, graph: Data, nodes: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         prediction = self._run(graph, self.n_members)[0][nodes]
         classes = None if self.n_classes is None else np.arange(self.n_classes)
         return prediction, classes
@@ -330,7 +362,10 @@ class RelBenchRunner:
         """
         rows = np.concatenate([context, query])
         subgraph = self.sampler.sample(
-            self.data.entity_table, self.entity[rows], self.times[rows], self.args.num_neighbors
+            self.data.entity_table,
+            self.entity[rows],
+            self.times[rows],
+            self.args.num_neighbors,
         )
         X = self.padded.features(subgraph, self.times[rows])
         categorical = self.padded.categorical
@@ -338,7 +373,9 @@ class RelBenchRunner:
             keep = np.arange(X.shape[1]) != drop
             X, categorical = X[:, keep], categorical[keep]
         numerical = ~categorical
-        preprocessor = FeaturePreprocessor(numerical, np.zeros_like(numerical), categorical)
+        preprocessor = FeaturePreprocessor(
+            numerical, np.zeros_like(numerical), categorical
+        )
         features = preprocessor.fit(X, np.ones(len(X), dtype=bool)).transform(X)
         graph = _make_graph(torch.from_numpy(subgraph.edge_index), len(X), self.device)
         context_mask = np.zeros(len(X), dtype=bool)
@@ -373,7 +410,9 @@ class RelBenchRunner:
     def predict(self, split: str) -> np.ndarray:
         context = self._context(self.rows["train"])
         query = self.rows[split]
-        return self._batches(context, query, self.y, self.data.n_classes, self.args.n_estimators)[0]
+        return self._batches(
+            context, query, self.y, self.data.n_classes, self.args.n_estimators
+        )[0]
 
     def embed(self, split: str) -> np.ndarray:
         context = self._context(self.rows["train"])
@@ -382,11 +421,17 @@ class RelBenchRunner:
         return self._batches(context, query, self.y, self.data.n_classes, members)[1]
 
     def _out_of_fold(
-        self, rows: np.ndarray, y: np.ndarray, n_classes: int | None, drop: int | None = None
+        self,
+        rows: np.ndarray,
+        y: np.ndarray,
+        n_classes: int | None,
+        drop: int | None = None,
     ) -> np.ndarray:
         """Embed the given examples with the other given examples as context, by entity."""
         groups = self.entity[rows]
-        embeddings = np.empty((len(rows), self.args.embedding_estimators * D_MODEL), np.float32)
+        embeddings = np.empty(
+            (len(rows), self.args.embedding_estimators * D_MODEL), np.float32
+        )
         for context, query in fold_splits(
             n_classes is not None, self.args.n_folds, y[rows], groups
         ):
@@ -409,8 +454,12 @@ class RelBenchRunner:
         X, categorical = self.data.X, self.data.categorical
         offset = self.padded.columns[self.data.entity_table][1].start
         embeddings = []
-        for target in select_pseudo_targets(X, categorical, self.args.pseudo_targets, self.rng):
+        for target in select_pseudo_targets(
+            X, categorical, self.args.pseudo_targets, self.rng
+        ):
             y, n_classes = pseudo_target_values(X[self.entity], target)
-            embeddings.append(self._out_of_fold(rows, y, n_classes, offset + target.column))
+            embeddings.append(
+                self._out_of_fold(rows, y, n_classes, offset + target.column)
+            )
         embeddings = np.concatenate(embeddings, axis=1)
         return {split: embeddings[rows] for split, rows in self.rows.items()}

@@ -69,6 +69,7 @@ from evaluations.relbench import (
     write_result,
 )
 
+
 RESULTS_DIR = Path("outputs/relbench_links")
 SPLITS = ("train", "val", "test")
 TASK_SIZES = {
@@ -97,9 +98,13 @@ class Recommendation:
         return self.task.eval_k
 
 
-def _entity_task(table_name: str, tables: dict[str, Table], examples: dict) -> RelationalTask:
+def _entity_task(
+    table_name: str, tables: dict[str, Table], examples: dict
+) -> RelationalTask:
     table = tables[table_name]
-    X, categorical, columns = typed_columns(table.df, {table.key, *table.foreign_keys, table.time})
+    X, categorical, columns = typed_columns(
+        table.df, {table.key, *table.foreign_keys, table.time}
+    )
     return RelationalTask(
         tables, table_name, "regression", None, 1.0, examples, X, categorical, columns
     )
@@ -129,16 +134,24 @@ def _load_recommendation(
     for split, df in splits.items():
         times = df[task.time_col].to_numpy(dtype="datetime64[ns]")
         entity = src_rows.get_indexer(df[task.src_entity_col])
-        src_examples[split] = Examples(entity, times, np.zeros(len(df), dtype=np.float32))
+        src_examples[split] = Examples(
+            entity, times, np.zeros(len(df), dtype=np.float32)
+        )
         candidates = np.arange(len(dst_table.df))
         if dst_table.time:
             dated = dst_table.df[dst_table.time].to_numpy(dtype="datetime64[ns]")
             candidates = candidates[dated <= times.max()]
         dst_times = np.full(len(candidates), times.max(), dtype="datetime64[ns]")
-        dst_examples[split] = Examples(candidates, dst_times, np.zeros(len(candidates), np.float32))
+        dst_examples[split] = Examples(
+            candidates, dst_times, np.zeros(len(candidates), np.float32)
+        )
 
-    sources = np.repeat(np.arange(len(last)), last[task.dst_entity_col].map(len).to_numpy())
-    destinations = dst_rows.get_indexer(np.concatenate(last[task.dst_entity_col].to_list()))
+    sources = np.repeat(
+        np.arange(len(last)), last[task.dst_entity_col].map(len).to_numpy()
+    )
+    destinations = dst_rows.get_indexer(
+        np.concatenate(last[task.dst_entity_col].to_list())
+    )
     positions = np.searchsorted(dst_examples["train"].entity, destinations)
     return Recommendation(
         task,
@@ -160,7 +173,12 @@ def _history(rec: Recommendation, split: str) -> pd.DataFrame:
 
 
 def popularity(rec: Recommendation, split: str) -> np.ndarray:
-    top = _history(rec, split)[rec.task.dst_entity_col].value_counts().index[: rec.k].to_numpy()
+    top = (
+        _history(rec, split)[rec.task.dst_entity_col]
+        .value_counts()
+        .index[: rec.k]
+        .to_numpy()
+    )
     return np.tile(top, (len(rec.frames[split]), 1))
 
 
@@ -168,7 +186,9 @@ def past_visit(rec: Recommendation, split: str) -> np.ndarray:
     task = rec.task
     popular = popularity(rec, split)[0]
     counts = _history(rec, split).value_counts()
-    own = counts.reset_index().groupby(task.src_entity_col)[task.dst_entity_col].agg(list)
+    own = (
+        counts.reset_index().groupby(task.src_entity_col)[task.dst_entity_col].agg(list)
+    )
     prediction = np.empty((len(rec.frames[split]), rec.k), dtype=popular.dtype)
     for row, source in enumerate(rec.frames[split][task.src_entity_col]):
         visited = own.get(source, [])[: rec.k]
@@ -181,9 +201,13 @@ class RowInputs:
     """Tower inputs that are one vector per example: attributes or embeddings."""
 
     def __init__(self, features: dict[str, np.ndarray], device: torch.device):
-        self.x = torch.from_numpy(np.concatenate([features[split] for split in SPLITS])).to(device)
+        self.x = torch.from_numpy(
+            np.concatenate([features[split] for split in SPLITS])
+        ).to(device)
         sizes = np.cumsum([0, *(len(features[split]) for split in SPLITS)])
-        self.rows = {split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(SPLITS)}
+        self.rows = {
+            split: np.arange(sizes[i], sizes[i + 1]) for i, split in enumerate(SPLITS)
+        }
         self.in_dim = self.x.shape[1]
         self.entity_dim = None
 
@@ -200,7 +224,9 @@ def _tower(source, graph: bool) -> nn.Module:
 class Retriever:
     """Two towers whose dot product scores a (source example, destination example) pair."""
 
-    def __init__(self, src, dst, graph: bool, learning_rate: float, device: str, seed: int):
+    def __init__(
+        self, src, dst, graph: bool, learning_rate: float, device: str, seed: int
+    ):
         self.src, self.dst = src, dst
         self.graph = graph
         self.learning_rate = learning_rate
@@ -215,7 +241,9 @@ class Retriever:
         self.src_tower = _tower(self.src, self.graph).to(self.device)
         self.dst_tower = _tower(self.dst, self.graph).to(self.device)
         parameters = [*self.src_tower.parameters(), *self.dst_tower.parameters()]
-        optimizer = torch.optim.AdamW(parameters, lr=self.learning_rate, weight_decay=WEIGHT_DECAY)
+        optimizer = torch.optim.AdamW(
+            parameters, lr=self.learning_rate, weight_decay=WEIGHT_DECAY
+        )
         candidates = self.dst.rows["train"]
         best, bad_epochs = -np.inf, 0
         for _ in range(RETRIEVAL_EPOCHS):
@@ -226,19 +254,25 @@ class Retriever:
                 sources, positives = pairs[:, order[start : start + BATCH_PAIRS]]
                 negatives = rng.choice(candidates, n_negatives)
                 s = self.src_tower(*self.src.inputs(sources))
-                d = self.dst_tower(*self.dst.inputs(np.concatenate([positives, negatives])))
+                d = self.dst_tower(
+                    *self.dst.inputs(np.concatenate([positives, negatives]))
+                )
                 positive = (s * d[: len(sources)]).sum(dim=1, keepdim=True)
                 logits = torch.cat([positive, s @ d[len(sources) :].T], dim=1)
                 optimizer.zero_grad()
                 cross_entropy(
-                    logits, torch.zeros(len(sources), dtype=torch.long, device=self.device)
+                    logits,
+                    torch.zeros(len(sources), dtype=torch.long, device=self.device),
                 ).backward()
                 optimizer.step()
             value = score(self)
             if value > best:
                 best, bad_epochs = value, 0
                 state = [
-                    {name: tensor.clone() for name, tensor in tower.state_dict().items()}
+                    {
+                        name: tensor.clone()
+                        for name, tensor in tower.state_dict().items()
+                    }
                     for tower in (self.src_tower, self.dst_tower)
                 ]
             else:
@@ -272,12 +306,18 @@ class Retriever:
         return torch.cat(top).numpy()
 
 
-def _evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int) -> dict:
-    result = {split: {"n_examples": len(rec.frames[split])} for split in ("val", "test")}
+def _evaluate(
+    rec: Recommendation, runners, args: argparse.Namespace, seed: int
+) -> dict:
+    result = {
+        split: {"n_examples": len(rec.frames[split])} for split in ("val", "test")
+    }
     result["seconds"] = {}
     device = torch.device(args.device)
     dst_ids = (
-        rec.dst.tables[rec.dst.entity_table].df[rec.dst.tables[rec.dst.entity_table].key].to_numpy()
+        rec.dst.tables[rec.dst.entity_table]
+        .df[rec.dst.tables[rec.dst.entity_table].key]
+        .to_numpy()
     )
 
     def score(model: Retriever, split: str) -> dict:
@@ -290,7 +330,9 @@ def _evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int)
         for method in (popularity, past_visit):
             for split in ("val", "test"):
                 prediction = method(rec, split)
-                result[split][method.__name__] = rec.task.evaluate(prediction, rec.targets[split])
+                result[split][method.__name__] = rec.task.evaluate(
+                    prediction, rec.targets[split]
+                )
         result["seconds"]["heuristics"] = time.perf_counter() - start
         inputs = "raw_features"
         rows = []
@@ -298,7 +340,9 @@ def _evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int)
             preprocessor = raw_feature_preprocessor(data.categorical)
             preprocessor.fit(data.X[data.examples["train"].entity])
             features = {
-                split: preprocessor.transform(data.X[examples.entity]).astype(np.float32)
+                split: preprocessor.transform(data.X[examples.entity]).astype(
+                    np.float32
+                )
                 for split, examples in data.examples.items()
             }
             rows.append(RowInputs(features, device))
@@ -312,7 +356,9 @@ def _evaluate(rec: Recommendation, runners, args: argparse.Namespace, seed: int)
         rows = []
         for e in embeddings:
             scaler = StandardScaler().fit(e["train"])
-            features = {split: scaler.transform(e[split]).astype(np.float32) for split in SPLITS}
+            features = {
+                split: scaler.transform(e[split]).astype(np.float32) for split in SPLITS
+            }
             rows.append(RowInputs(features, device))
     graphs = [
         RelationalGraphs(data, args.num_neighbors, e, device)
@@ -346,16 +392,21 @@ def _evaluate_run(name: str, seed: int, args: argparse.Namespace) -> None:
     rec = _load_recommendation(dataset, task_name, args.max_examples, seed)
     result = {"task": name, "seed": seed}
     for data in (rec.src, rec.dst):
-        if not select_pseudo_targets(data.X, data.categorical, 1, np.random.default_rng(0)):
+        if not select_pseudo_targets(
+            data.X, data.categorical, 1, np.random.default_rng(0)
+        ):
             print(f"{name}: no usable column in table {data.entity_table}", flush=True)
             write_result(
-                _results_path(args), {**result, "error": f"no usable column in {data.entity_table}"}
+                _results_path(args),
+                {**result, "error": f"no usable column in {data.entity_table}"},
             )
             return
     runners = None
     if args.model != "raw":
         module = importlib.import_module(f"embedding.use_{args.model}")
-        runners = [module.RelBenchRunner(data, args, seed) for data in (rec.src, rec.dst)]
+        runners = [
+            module.RelBenchRunner(data, args, seed) for data in (rec.src, rec.dst)
+        ]
     try:
         result.update(_evaluate(rec, runners, args, seed))
         scores = "  ".join(
@@ -386,19 +437,30 @@ def _run(args: argparse.Namespace) -> None:
         for seed in range(args.n_seeds):
             if (name, seed) in done:
                 continue
-            command = [sys.executable, "-m", "evaluations.relbench_links", *sys.argv[1:]]
+            command = [
+                sys.executable,
+                "-m",
+                "evaluations.relbench_links",
+                *sys.argv[1:],
+            ]
             code = subprocess.run([*command, "--run", name, str(seed)]).returncode
             if code != 0:
                 print(f"{name} seed {seed}: exit code {code}", flush=True)
-                write_result(path, {"task": name, "seed": seed, "error": f"exit code {code}"})
+                write_result(
+                    path, {"task": name, "seed": seed, "error": f"exit code {code}"}
+                )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=[*DEFAULT_ESTIMATORS, "raw"], required=True)
-    parser.add_argument("--sizes", nargs="+", choices=list(TASK_SIZES), default=["small"])
+    parser.add_argument(
+        "--sizes", nargs="+", choices=list(TASK_SIZES), default=["small"]
+    )
     parser.add_argument("--tasks", nargs="+")
-    parser.add_argument("--run", nargs=2, metavar=("TASK", "SEED"), help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--run", nargs=2, metavar=("TASK", "SEED"), help=argparse.SUPPRESS
+    )
     parser.add_argument("--n-seeds", type=int, default=1)
     parser.add_argument("--negatives", type=int, default=256)
     parser.add_argument("--max-examples", type=int, default=20_000)
