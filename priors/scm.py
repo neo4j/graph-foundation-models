@@ -9,17 +9,15 @@ class MLP(torch.nn.Module):
     """Multi-layer perceptron."""
 
     def __init__(self, 
-        in_dim: int = 2, 
-        out_dim: int = 1,
+        in_dim: int = 2,
         hidden_dim: int = 100,
         num_hidden_layers: int = 4,
-        dropout: float = 0.1,
         activation: torch.nn.Module = torch.nn.ReLU()
     ):
         super().__init__()
         self.layers = torch.nn.Sequential(
-            *[torch.nn.Linear(in_dim, hidden_dim), activation, torch.nn.Dropout(dropout)] * num_hidden_layers,
-            torch.nn.Linear(hidden_dim, out_dim)
+            torch.nn.Linear(in_dim, hidden_dim), activation,
+            *[torch.nn.Sequential(torch.nn.Linear(hidden_dim, hidden_dim), activation) for _ in range(num_hidden_layers - 1)],
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -41,11 +39,19 @@ def trunc_norm_log_uniform(min_mean: float, max_mean: float):
     return truncnorm(-mean / std, math.inf, loc=mean, scale=std)
 
 
+def sample_mlp() -> MLP:
+    """Sample an MLP, this will be used to create the features (and labels)"""
+    return MLP(
+        in_dim=1 + round(trunc_norm_log_uniform(1, 12).rvs()),
+        hidden_dim=4 + round(trunc_norm_log_uniform(5, 130).rvs()),
+        num_hidden_layers=2 + round(trunc_norm_log_uniform(1, 6).rvs()),
+        activation=random.choice([torch.nn.Tanh, torch.nn.LeakyReLU, torch.nn.ELU, torch.nn.Identity])(),
+    )
+
+
 if __name__ == "__main__":
 
-    # samples 100 numbers from TNLU with min=1, max=6.
-    samples = trunc_norm_log_uniform(1, 6).rvs(100)
-    print(samples)
-
-    samples = trunc_norm_log_uniform(1, 6).rvs(100)
-    print(samples)
+    mlp1 = sample_mlp()
+    mlp2 = sample_mlp()
+    print(mlp1)
+    print(mlp2)
