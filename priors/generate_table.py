@@ -53,6 +53,44 @@ def sample_causes(num_rows: int, num_causes: int) -> torch.Tensor:
     return torch.stack(columns, dim=1)
 
 
+def _to_classes(values: torch.Tensor, num_classes: int, by_rank: bool, ordered_prob: float) -> torch.Tensor:
+    """Cut a column of values into at most `num_classes` classes, labelled 0, 1, ...
+
+    The cut points are the values of random rows (`by_rank`), or N(0, 1) draws on the
+    standardized values. With probability `ordered_prob`, the labels follow the order of the
+    values, or its reverse with probability 0.5. Otherwise, the labels are shuffled.
+    """
+    if by_rank:
+        cuts = values[torch.randint(len(values), (num_classes - 1,))]
+    else:
+        values = (values - values.mean()) / values.std()
+        cuts = torch.randn(num_classes - 1)
+    labels = (values[:, None] > cuts).sum(dim=1).unique(return_inverse=True)[1]
+    num_labels = labels.max().item() + 1
+    if random.random() < ordered_prob:
+        return labels if random.random() < 0.5 else num_labels - 1 - labels
+    return torch.randperm(num_labels)[labels]
+
+
+def _categorize_features(x: torch.Tensor) -> None:
+    """With probability 0.2, turn a random share of the feature columns into category labels, in place.
+
+    Each chosen column gets max(2, round(Gamma(1, 10))) categories, cut by rank.
+    """
+    if random.random() < 0.2:
+        column_prob = random.random()
+        for j in range(x.shape[1]):
+            if random.random() < column_prob:
+                num_categories = max(2, round(random.gammavariate(1, 10)))
+                x[:, j] = _to_classes(x[:, j], num_categories, by_rank=True, ordered_prob=0.3)
+
+
+def _targets_to_classes(y: torch.Tensor, max_classes: int) -> torch.Tensor:
+    """Turn the target into class labels: 2 classes, or 2 to `max_classes` classes, each with probability 0.5."""
+    num_classes = 2 if random.random() < 0.5 else random.randint(2, max_classes)
+    return _to_classes(y, num_classes, by_rank=random.random() < 0.5, ordered_prob=0.0)
+
+
 class TableGenerator:
     """
     First it will generate a SCM, then it will use it to generate a table (many rows)
@@ -60,17 +98,27 @@ class TableGenerator:
     post-processing of features and targets, and additional filtering, or rejecting bad rows/table.
     """
 
-    def __init__(self, num_rows: int = 1024, min_features: int = 2, max_features: int = 100):
+    def __init__(
+        self,
+        num_rows: int = 1024,
+        min_features: int = 2,
+        max_features: int = 100,
+        regression: bool = False,
+        max_classes: int = 10,
+    ):
         self.num_rows = num_rows
         self.min_features = min_features
         self.max_features = max_features
+        self.regression = regression
+        self.max_classes = max_classes
 
     @torch.no_grad()
     def generate(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Generate one table: features (num_rows, num_features) and targets (num_rows,).
 
         The number of features is uniform in [min_features, max_features]. A new SCM is sampled
-        until all values of the table are finite.
+        until all values of the table are finite. Some features may become categorical, and the
+        target becomes class labels unless `regression`.
         """
         num_features = random.randint(self.min_features, self.max_features)
         while True:
@@ -79,7 +127,11 @@ class TableGenerator:
             feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
             x, y = nodes[:, feature_nodes], nodes[:, target_node]
             if x.isfinite().all() and y.isfinite().all():
-                return x, y
+                break
+        _categorize_features(x)
+        if not self.regression:
+            y = _targets_to_classes(y, self.max_classes)
+        return x, y
 
 
 if __name__ == "__main__":
