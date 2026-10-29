@@ -27,6 +27,7 @@ class MLP(torch.nn.Module):
         noise_std: torch.Tensor,
     ):
         super().__init__()
+        self.in_dim = in_dim
         # bias is torch default, not sampled
         self.layers = torch.nn.ModuleList([
             #tabicl drops the first layer when sampling features for rows, so raw "causes" are never there.
@@ -156,13 +157,3 @@ def sample_feature_and_target_nodes(num_nodes: int, num_features: int) -> tuple[
         feature_nodes = feature_nodes.sort().values
     return feature_nodes, target_node
 
-
-if __name__ == "__main__":
-
-    num_features = random.randint(2, 100)
-    mlp = sample_mlp(num_features)
-    nodes = mlp(torch.randn(1024, mlp.layers[0][0].in_features))
-    feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
-    x, y = nodes[:, feature_nodes], nodes[:, target_node]
-    print(mlp)
-    print(x.shape, y.shape)
