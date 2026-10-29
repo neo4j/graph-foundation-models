@@ -5,6 +5,65 @@ import torch
 from scm import sample_mlp, sample_feature_and_target_nodes
 
 
+class TableGenerator:
+    """
+    First it will generate a SCM, then it will use it to generate a table (many rows)
+    That includes initialising the input, propagate through SCM,
+    post-processing of features and targets, and additional filtering, or rejecting bad rows/table.
+    """
+
+    def __init__(
+        self,
+        num_rows: int = 1024,
+        min_features: int = 2,
+        max_features: int = 100,
+        regression: bool = False,
+        max_classes: int = 10,
+    ):
+        self.num_rows = num_rows
+        self.min_features = min_features
+        self.max_features = max_features
+        self.regression = regression
+        self.max_classes = max_classes
+
+    @torch.no_grad()
+    def generate(self) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,) and num_train.
+
+        The first `num_train` rows are the train rows, and the others are the test rows. The
+        number of features is uniform in [min_features, max_features], and the train share is
+        uniform in [0.1, 0.9]. A new SCM is sampled until the table is valid.
+
+        A table is not valid if it has values that are not finite, only constant features, or,
+        for classification, no row order where the train and test rows have the same classes.
+        Some features become categorical. Then all features have their outliers clipped, are
+        standardized and are shuffled, and constant features are dropped. The target becomes
+        class labels, or is standardized for regression.
+        """
+        num_features = random.randint(self.min_features, self.max_features)
+        num_train = round(self.num_rows * random.uniform(0.1, 0.9))
+        while True:
+            mlp = sample_mlp(num_features)
+            nodes = mlp(sample_causes(self.num_rows, mlp.in_dim))
+            feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
+            x, y = nodes[:, feature_nodes], nodes[:, target_node]
+            if not (x.isfinite().all() and y.isfinite().all()):
+                continue
+            _categorize_features(x)
+            x = _standardize(_clip_outliers(x))
+            x = x[:, torch.randperm(num_features)]
+            # drop constant features
+            x = x[:, (x != x[0]).any(dim=0)]
+            if x.shape[1] == 0:
+                continue
+            if self.regression:
+                return x, _standardize(y), num_train
+            y = _targets_to_classes(y, self.max_classes)
+            order = _valid_row_order(y, num_train)
+            if order is not None:
+                return x[order], y[order], num_train
+
+
 def _categorical_column(num_rows: int) -> torch.Tensor:
     """A standardized column of 2 to 20 categories with random frequencies."""
     probs = torch.rand(random.randint(2, 20))
@@ -91,51 +150,36 @@ def _targets_to_classes(y: torch.Tensor, max_classes: int) -> torch.Tensor:
     return _to_classes(y, num_classes, by_rank=random.random() < 0.5, ordered_prob=0.0)
 
 
-class TableGenerator:
+def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:
+    """Clip each column to `threshold` stds around its mean.
+
+    The mean and std are computed a second time without the values outside the first
+    cut-off, so that the outliers do not make the cut-off wider.
     """
-    First it will generate a SCM, then it will use it to generate a table (many rows)
-    That includes initialising the input, propagate through SCM,
-    post-processing of features and targets, and additional filtering, or rejecting bad rows/table.
-    """
+    inside = (x - x.mean(dim=0)).abs() <= threshold * x.std(dim=0)
+    kept = torch.where(inside, x, torch.nan)
+    mean = kept.nanmean(dim=0)
+    std = (kept - mean).square().nanmean(dim=0).sqrt()
+    return x.clamp(mean - threshold * std, mean + threshold * std)
 
-    def __init__(
-        self,
-        num_rows: int = 1024,
-        min_features: int = 2,
-        max_features: int = 100,
-        regression: bool = False,
-        max_classes: int = 10,
-    ):
-        self.num_rows = num_rows
-        self.min_features = min_features
-        self.max_features = max_features
-        self.regression = regression
-        self.max_classes = max_classes
 
-    @torch.no_grad()
-    def generate(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Generate one table: features (num_rows, num_features) and targets (num_rows,).
+def _standardize(x: torch.Tensor) -> torch.Tensor:
+    """Scale each column to mean 0 and std 1, and clip the result to [-100, 100]."""
+    return ((x - x.mean(dim=0)) / x.std(dim=0).clamp(min=1e-6)).clamp(-100, 100)
 
-        The number of features is uniform in [min_features, max_features]. A new SCM is sampled
-        until all values of the table are finite. Some features may become categorical, and the
-        target becomes class labels unless `regression`.
-        """
-        num_features = random.randint(self.min_features, self.max_features)
-        while True:
-            mlp = sample_mlp(num_features)
-            nodes = mlp(sample_causes(self.num_rows, mlp.in_dim))
-            feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
-            x, y = nodes[:, feature_nodes], nodes[:, target_node]
-            if x.isfinite().all() and y.isfinite().all():
-                break
-        _categorize_features(x)
-        if not self.regression:
-            y = _targets_to_classes(y, self.max_classes)
-        return x, y
+
+def _valid_row_order(y: torch.Tensor, num_train: int, num_attempts: int = 10) -> torch.Tensor | None:
+    """A row order where the first `num_train` rows and the remaining test rows have the same classes."""
+    order = torch.arange(len(y))
+    for _ in range(num_attempts + 1):
+        train_classes, test_classes = y[order[:num_train]].unique(), y[order[num_train:]].unique()
+        if len(train_classes) >= 2 and torch.equal(train_classes, test_classes):
+            return order
+        order = torch.randperm(len(y))
+    return None
 
 
 if __name__ == "__main__":
 
-    x, y = TableGenerator().generate()
-    print(x.shape, y.shape)
-    breakpoint()
+    x, y, num_train = TableGenerator().generate()
+    print(x.shape, y.shape, num_train)
