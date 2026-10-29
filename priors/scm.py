@@ -28,14 +28,19 @@ class MLP(torch.nn.Module):
     ):
         super().__init__()
         # bias is torch default, not sampled
-        self.layers = torch.nn.Sequential(
+        self.layers = torch.nn.ModuleList([
             #tabicl drops the first layer when sampling features for rows, so raw "causes" are never there.
-            torch.nn.Linear(in_dim, hidden_dim), GaussianNoise(noise_std[0]), activation,
+            torch.nn.Sequential(torch.nn.Linear(in_dim, hidden_dim), GaussianNoise(noise_std[0]), activation),
             *[torch.nn.Sequential(torch.nn.Linear(hidden_dim, hidden_dim), GaussianNoise(noise_std[i]), activation) for i in range(1, num_hidden_layers)],
-        )
+        ])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.layers(x)
+        """The values of all nodes: the outputs of all layers, side by side."""
+        outputs = []
+        for layer in self.layers:
+            x = layer(x)
+            outputs.append(x)
+        return torch.cat(outputs, dim=1)
 
 
 def _log_uniform_mean_std(
@@ -99,10 +104,15 @@ def _sparsify(mlp: MLP, block_wise: bool, dropout_prob: float) -> None:
         linear.weight *= mask / math.sqrt(keep_prob)
 
 
-def sample_mlp() -> MLP:
-    """Sample an MLP, this will be used to create the features (and labels)"""
-    hidden_dim = 4 + round(trunc_norm_log_uniform(5, 130).rvs())
+def sample_mlp(num_features: int) -> MLP:
+    """Sample an MLP, this will be used to create the features (and labels)
+
+    The MLP has at least 2 * num_features nodes to pick the features and the target from.
+    (why 2x redundancy? follow TabICL/PFNv1)
+    """
     num_hidden_layers = 2 + round(trunc_norm_log_uniform(1, 6).rvs())
+    hidden_dim = 4 + round(trunc_norm_log_uniform(5, 130).rvs())
+    hidden_dim = max(hidden_dim, math.ceil(2 * num_features / num_hidden_layers))
     noise_std = trunc_norm_log_uniform(0.0001, 0.3).rvs()
 
     # Share Noise mean for nodes, True/False
@@ -127,9 +137,32 @@ def sample_mlp() -> MLP:
     return mlp
 
 
+def sample_feature_and_target_nodes(num_nodes: int, num_features: int) -> tuple[torch.Tensor, int]:
+    """Pick distinct nodes of the MLP for the features x_1, ..., x_k and the target y.
+
+    The last node is never a feature. Each of these is true with probability 0.5: the features
+    and the target are one contiguous run of nodes (in_clique), the target is the last node
+    (y_is_effect), and the features keep the node order (sort_features).
+    """
+    num_candidates = num_nodes - 1
+    if random.random() < 0.5:
+        start = random.randint(0, num_candidates - num_features - 1)
+        order = start + torch.randperm(num_features + 1)
+    else:
+        order = torch.randperm(num_candidates)
+    feature_nodes = order[1 : num_features + 1]
+    target_node = num_nodes - 1 if random.random() < 0.5 else order[0].item()
+    if random.random() < 0.5:
+        feature_nodes = feature_nodes.sort().values
+    return feature_nodes, target_node
+
+
 if __name__ == "__main__":
 
-    mlp1 = sample_mlp()
-    mlp2 = sample_mlp()
-    print(mlp1)
-    print(mlp2)
+    num_features = random.randint(2, 100)
+    mlp = sample_mlp(num_features)
+    nodes = mlp(torch.randn(1024, mlp.layers[0][0].in_features))
+    feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
+    x, y = nodes[:, feature_nodes], nodes[:, target_node]
+    print(mlp)
+    print(x.shape, y.shape)
