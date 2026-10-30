@@ -2,7 +2,8 @@ import random
 
 import numpy as np
 import torch
-from scm import sample_feature_and_target_nodes, sample_mlp, sample_scm_settings
+
+from priors.scm import sample_feature_and_target_nodes, sample_mlp, sample_scm_settings
 
 
 # The prior over table settings, as in TabICL v1 (prior/prior_config.py and prior/dataset.py).
