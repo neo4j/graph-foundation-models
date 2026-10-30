@@ -5,8 +5,19 @@ import torch
 from scipy.stats import truncnorm
 
 
+NUM_CAUSES_TNLU = (1, 12, 1)
+NUM_HIDDEN_LAYERS_TNLU = (1, 6, 2)
+HIDDEN_DIM_TNLU = (5, 130, 4)
+NOISE_STD_TNLU = (0.0001, 0.3, 0.0)
+INIT_STD_TNLU = (0.01, 10.0, 0.0)
+CAUSE_MODES = ("normal", "uniform", "mixed")
+ACTIVATIONS = (torch.nn.Tanh, torch.nn.LeakyReLU, torch.nn.ELU, torch.nn.Identity)
+MAX_DROPOUT_PROB = 0.9
+DROPOUT_BETA_RANGE = (0.1, 5.0)
+
 class GaussianNoise(torch.nn.Module):
     """Add zero-mean Gaussian noise with one std per node."""
+    # Possibly remove - redundant?
 
     def __init__(self, std: torch.Tensor):
         super().__init__()
@@ -59,6 +70,11 @@ def trunc_norm_log_uniform(min_mean: float, max_mean: float):
     return truncnorm(-mean / std, math.inf, loc=mean, scale=std)
 
 
+def sample_tnlu(min_mean: float, max_mean: float, lower_bound: float) -> float:
+    """Sample a value from TNLU(min_mean, max_mean), shifted by `lower_bound`."""
+    return lower_bound + trunc_norm_log_uniform(min_mean, max_mean).rvs()
+
+
 def _sample_weights(mlp: MLP, std: float) -> None:
     """Sample the weights of each linear layer from N(0, std^2). Keep the default biases."""
     for module in mlp.modules():
@@ -105,36 +121,47 @@ def _sparsify(mlp: MLP, block_wise: bool, dropout_prob: float) -> None:
         linear.weight *= mask / math.sqrt(keep_prob)
 
 
-def sample_mlp(num_features: int) -> MLP:
-    """Sample an MLP, this will be used to create the features (and labels)
+def sample_scm_settings(num_features: int) -> dict[str, object]:
+    """Sample the settings of one SCM from the prior constants.
 
     The MLP has at least 2 * num_features nodes to pick the features and the target from.
     (why 2x redundancy? follow TabICL/PFNv1)
     """
-    num_hidden_layers = 2 + round(trunc_norm_log_uniform(1, 6).rvs())
-    hidden_dim = 4 + round(trunc_norm_log_uniform(5, 130).rvs())
-    hidden_dim = max(hidden_dim, math.ceil(2 * num_features / num_hidden_layers))
-    noise_std = trunc_norm_log_uniform(0.0001, 0.3).rvs()
+    num_hidden_layers = round(sample_tnlu(*NUM_HIDDEN_LAYERS_TNLU))
+    hidden_dim = round(sample_tnlu(*HIDDEN_DIM_TNLU))
+    return {
+        "num_causes": round(sample_tnlu(*NUM_CAUSES_TNLU)),
+        "cause_modes": random.choice(CAUSE_MODES),
+        "cause_stats": random.random() < 0.5,
+        "num_hidden_layers": num_hidden_layers,
+        "hidden_dim": max(hidden_dim, math.ceil(2 * num_features / num_hidden_layers)),
+        "activation": random.choice(ACTIVATIONS),
+        "noise_std": sample_tnlu(*NOISE_STD_TNLU),
+        # Share Noise mean for nodes, True/False
+        "shared_noise": random.random() < 0.5,
+        "init_std": sample_tnlu(*INIT_STD_TNLU),
+        "block_wise": random.random() < 0.5,
+        "dropout_prob": MAX_DROPOUT_PROB
+        * random.betavariate(random.uniform(*DROPOUT_BETA_RANGE), random.uniform(*DROPOUT_BETA_RANGE)),
+    }
 
-    # Share Noise mean for nodes, True/False
-    if random.random() < 0.5:
-        noise_std = torch.full((num_hidden_layers, hidden_dim), noise_std)
+
+def sample_mlp(settings: dict[str, object]) -> MLP:
+    """Sample an MLP with the given settings: its noise std per node, its weights and which edges it drops."""
+    shape = (settings["num_hidden_layers"], settings["hidden_dim"])
+    if settings["shared_noise"]:
+        noise_std = torch.full(shape, settings["noise_std"])
     else:
-        noise_std = torch.randn(num_hidden_layers, hidden_dim).abs() * noise_std
-    
+        noise_std = torch.randn(shape).abs() * settings["noise_std"]
     mlp = MLP(
-        in_dim=1 + round(trunc_norm_log_uniform(1, 12).rvs()),
-        hidden_dim=hidden_dim,
-        num_hidden_layers=num_hidden_layers,
-        activation=random.choice([torch.nn.Tanh, torch.nn.LeakyReLU, torch.nn.ELU, torch.nn.Identity])(),
+        in_dim=settings["num_causes"],
+        hidden_dim=settings["hidden_dim"],
+        num_hidden_layers=settings["num_hidden_layers"],
+        activation=settings["activation"](),
         noise_std=noise_std,
     )
-    _sample_weights(mlp, std=trunc_norm_log_uniform(0.01, 10).rvs())
-    _sparsify(
-        mlp,
-        block_wise=random.random() < 0.5,
-        dropout_prob=0.9 * random.betavariate(random.uniform(0.1, 5), random.uniform(0.1, 5)),
-    )
+    _sample_weights(mlp, std=settings["init_std"])
+    _sparsify(mlp, block_wise=settings["block_wise"], dropout_prob=settings["dropout_prob"])
     return mlp
 
 

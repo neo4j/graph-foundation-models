@@ -2,7 +2,16 @@ import random
 
 import numpy as np
 import torch
-from scm import sample_mlp, sample_feature_and_target_nodes
+from scm import sample_feature_and_target_nodes, sample_mlp, sample_scm_settings
+
+
+# The prior over table settings, as in TabICL v1 (prior/prior_config.py and prior/dataset.py).
+TRAIN_SHARE_RANGE = (0.1, 0.9)
+MAX_MIXED_SKIP_PROB = 0.66
+CATEGORICAL_TABLE_PROB = 0.2
+NUM_CATEGORIES_GAMMA = (1.0, 10.0)
+CATEGORY_ORDERED_PROB = 0.3
+CLASS_ORDERED_PROB = 0.0
 
 
 class TableGenerator:
@@ -27,12 +36,12 @@ class TableGenerator:
         self.max_classes = max_classes
 
     @torch.no_grad()
-    def generate(self) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,) and num_train.
+    def generate(self) -> tuple[torch.Tensor, torch.Tensor, int, dict[str, object]]:
+        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,), num_train and the settings of the SCM.
 
         The first `num_train` rows are the train rows, and the others are the test rows. The
         number of features is uniform in [min_features, max_features], and the train share is
-        uniform in [0.1, 0.9]. A new SCM is sampled until the table is valid.
+        uniform in TRAIN_SHARE_RANGE. A new SCM is sampled until the table is valid.
 
         A table is not valid if it has values that are not finite, only constant features, or,
         for classification, no row order where the train and test rows have the same classes.
@@ -41,10 +50,12 @@ class TableGenerator:
         class labels, or is standardized for regression.
         """
         num_features = random.randint(self.min_features, self.max_features)
-        num_train = round(self.num_rows * random.uniform(0.1, 0.9))
+        num_train = round(self.num_rows * random.uniform(*TRAIN_SHARE_RANGE))
         while True:
-            mlp = sample_mlp(num_features)
-            nodes = mlp(sample_causes(self.num_rows, mlp.in_dim))
+            settings = sample_scm_settings(num_features)
+            mlp = sample_mlp(settings)
+            causes = sample_causes(self.num_rows, settings["num_causes"], settings["cause_modes"], settings["cause_stats"])
+            nodes = mlp(causes)
             feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
             x, y = nodes[:, feature_nodes], nodes[:, target_node]
             if not (x.isfinite().all() and y.isfinite().all()):
@@ -57,11 +68,11 @@ class TableGenerator:
             if x.shape[1] == 0:
                 continue
             if self.regression:
-                return x, _standardize(y), num_train
+                return x, _standardize(y), num_train, settings
             y = _targets_to_classes(y, self.max_classes)
             order = _valid_row_order(y, num_train)
             if order is not None:
-                return x[order], y[order], num_train
+                return x[order], y[order], num_train, settings
 
 
 def _categorical_column(num_rows: int) -> torch.Tensor:
@@ -92,22 +103,23 @@ def _mixed_column(
     return torch.rand(num_rows)
 
 
-def sample_causes(num_rows: int, num_causes: int) -> torch.Tensor:
+def sample_causes(num_rows: int, num_causes: int, mode: str, cause_stats: bool) -> torch.Tensor:
     """Sample the input causes of the SCM, of shape (num_rows, num_causes).
 
-    All columns are normal (skip_probs (0, 0, 0)), all are uniform in [0, 1) (skip_probs
-    (1, 1, 1)), or each is of a mixed type. Normal columns are standard, or have their own mean
-    and std that are sampled first.
+    In mode "normal", all columns are normal (skip_probs (0, 0, 0)). In mode "uniform", all are
+    uniform in [0, 1) (skip_probs (1, 1, 1)). In mode "mixed", each column is of a mixed type.
+    Normal columns are standard, or with `cause_stats` have their own mean and std that are
+    sampled first.
     """
-    if random.random() < 0.5:
+    if cause_stats:
         mean = torch.randn(num_causes)
         # large mean has large std - could remove
         std = (torch.randn(num_causes) * mean).abs()
     else:
         mean, std = torch.zeros(num_causes), torch.ones(num_causes)
-    mixed_skip_probs = (random.uniform(0, 0.66), random.uniform(0, 0.66), random.uniform(0, 0.66))
+    mixed_skip_probs = tuple(random.uniform(0, MAX_MIXED_SKIP_PROB) for _ in range(3))
     # all columns Normal, all columns Uniform, or mixed
-    skip_probs = random.choice([(0.0, 0.0, 0.0), (1.0, 1.0, 1.0), mixed_skip_probs])
+    skip_probs = {"normal": (0.0, 0.0, 0.0), "uniform": (1.0, 1.0, 1.0), "mixed": mixed_skip_probs}[mode]
     columns = [_mixed_column(num_rows, mean[i], std[i], skip_probs) for i in range(num_causes)]
     return torch.stack(columns, dim=1)
 
@@ -132,22 +144,22 @@ def _to_classes(values: torch.Tensor, num_classes: int, by_rank: bool, ordered_p
 
 
 def _categorize_features(x: torch.Tensor) -> None:
-    """With probability 0.2, turn a random share of the feature columns into category labels, in place.
+    """With probability CATEGORICAL_TABLE_PROB, turn a random share of the feature columns into category labels, in place.
 
-    Each chosen column gets max(2, round(Gamma(1, 10))) categories, cut by rank.
+    Each chosen column gets max(2, round(Gamma(*NUM_CATEGORIES_GAMMA))) categories, cut by rank.
     """
-    if random.random() < 0.2:
+    if random.random() < CATEGORICAL_TABLE_PROB:
         column_prob = random.random()
         for j in range(x.shape[1]):
             if random.random() < column_prob:
-                num_categories = max(2, round(random.gammavariate(1, 10)))
-                x[:, j] = _to_classes(x[:, j], num_categories, by_rank=True, ordered_prob=0.3)
+                num_categories = max(2, round(random.gammavariate(*NUM_CATEGORIES_GAMMA)))
+                x[:, j] = _to_classes(x[:, j], num_categories, by_rank=True, ordered_prob=CATEGORY_ORDERED_PROB)
 
 
 def _targets_to_classes(y: torch.Tensor, max_classes: int) -> torch.Tensor:
     """Turn the target into class labels: 2 classes, or 2 to `max_classes` classes, each with probability 0.5."""
     num_classes = 2 if random.random() < 0.5 else random.randint(2, max_classes)
-    return _to_classes(y, num_classes, by_rank=random.random() < 0.5, ordered_prob=0.0)
+    return _to_classes(y, num_classes, by_rank=random.random() < 0.5, ordered_prob=CLASS_ORDERED_PROB)
 
 
 def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:
@@ -181,5 +193,5 @@ def _valid_row_order(y: torch.Tensor, num_train: int, num_attempts: int = 10) ->
 
 if __name__ == "__main__":
 
-    x, y, num_train = TableGenerator().generate()
-    print(x.shape, y.shape, num_train)
+    x, y, num_train, settings = TableGenerator().generate()
+    print(x.shape, y.shape, num_train, settings)
