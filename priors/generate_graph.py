@@ -12,6 +12,7 @@ AVG_DEGREE_RANGE = (1.0, 30.0)
 MAX_BLOCKS = 10
 BLOCK_SIZE_CONCENTRATION_RANGE = (0.5, 10.0)
 IN_OUT_RATIO_RANGE = (0.1, 100.0)
+COVARIATE_BLOCKS_PROB = 0.5
 DEGREE_CORRECTED_PROB = 0.5
 DEGREE_SHAPE_RANGE = (1.5, 3.0)
 REWIRE_PROB_RANGE = (0.001, 1.0)
@@ -36,6 +37,7 @@ def sample_graph_settings() -> dict[str, object]:
             *BLOCK_SIZE_CONCENTRATION_RANGE
         )
         settings["in_out_ratio"] = _log_uniform(*IN_OUT_RATIO_RANGE)
+        settings["covariate_blocks"] = random.random() < COVARIATE_BLOCKS_PROB
         settings["degree_shape"] = (
             _log_uniform(*DEGREE_SHAPE_RANGE)
             if random.random() < DEGREE_CORRECTED_PROB
@@ -55,38 +57,58 @@ def _sample_degree_weights(num_nodes: int, degree_shape: float | None) -> torch.
     many edges. The degrees then follow a power law with exponent about degree_shape + 1.
     """
     if degree_shape is None:
-        return torch.ones(num_nodes) # falls back to SBM
+        return torch.ones(num_nodes)  # falls back to SBM
     weights = torch.distributions.Pareto(1.0, degree_shape).sample((num_nodes,))
     return weights / weights.mean()
 
 
-def sample_dc_sbm(
-    num_nodes: int,
-    avg_degree: float,
+def sample_blocks(
+    x: torch.Tensor,
     num_blocks: int,
     block_size_concentration: float,
-    in_out_ratio: float,
-    degree_shape: float | None,
+    covariate_blocks: bool,
 ) -> torch.Tensor:
-    """Sample an undirected degree-corrected SBM (DC-SBM).
+    """Sample the block of each node, of shape (num_nodes,).
 
     The block shares come from Dirichlet(block_size_concentration), so a small concentration
-    gives blocks of very different sizes. An edge inside a block is `in_out_ratio` times as
-    likely as an edge between two blocks: above 1 the blocks are communities, below 1 nodes
-    link mostly to other blocks. The probability of an edge is also multiplied by the degree
-    weights of its two nodes. The edge probabilities are scaled to give `avg_degree` on
-    average. Without `degree_shape` it is a plain SBM, and with one block also an ER graph.
-    One block with `degree_shape` gives a Chung-Lu graph.
-
+    gives blocks of very different sizes. Without `covariate_blocks`, the blocks are random and
+    independent of the node features `x`. With it, the nodes are sorted by a random linear
+    combination of their features and cut into blocks with these shares, as in a covariate
+    SBM. Nodes in one block then have similar values of this combination.
     """
     block_shares = torch.distributions.Dirichlet(
         torch.full((num_blocks,), block_size_concentration)
     ).sample()
-    blocks = torch.multinomial(block_shares, num_nodes, replacement=True)
+    if not covariate_blocks:
+        return torch.multinomial(block_shares, len(x), replacement=True)
+    projection = x @ torch.randn(x.shape[1])
+    # the categorical columns are represented as floats (scaled to N(0, 1)), so they won't dominate.
+    # but there is an implict ordering of the categorical columns - fix.
+    quantiles = projection.argsort().argsort() / len(x)
+    return torch.bucketize(quantiles, block_shares.cumsum(0)[:-1], right=True)
+    #the clustering does not appear very strong? maybe need to cluster over multiple projections (i.e centers)?
+
+
+def sample_dc_sbm(
+    blocks: torch.Tensor,
+    avg_degree: float,
+    in_out_ratio: float,
+    degree_shape: float | None,
+) -> torch.Tensor:
+    """Sample an undirected degree-corrected SBM (DC-SBM) on nodes with the given blocks.
+
+    An edge inside a block is `in_out_ratio` times as likely as an edge between two blocks:
+    above 1 the blocks are communities, below 1 nodes link mostly to other blocks. The
+    probability of an edge is also multiplied by the degree weights of its two nodes. The edge
+    probabilities are scaled to give `avg_degree` on average. Without `degree_shape` it is a
+    plain SBM, and with one block also an ER graph. One block with `degree_shape` gives a
+    Chung-Lu graph.
+    """
+    num_nodes = len(blocks)
     weights = _sample_degree_weights(num_nodes, degree_shape)
-    block_probs = 1 + (in_out_ratio - 1) * torch.eye(num_blocks)
+    same_block = blocks[:, None] == blocks[None, :]
     relative_probs = (
-        block_probs[blocks][:, blocks] * weights[:, None] * weights[None, :]
+        (1 + (in_out_ratio - 1) * same_block) * weights[:, None] * weights[None, :]
     )
     edge_probs = relative_probs * avg_degree * num_nodes / relative_probs.sum()
     # slow, num_nodes^2 because it's drawn every node pair
@@ -109,12 +131,13 @@ def sample_small_world(
     rewired = torch.rand(len(target)) < rewire_prob
     target[rewired] = torch.randint(num_nodes, (int(rewired.sum()),))
     edge_index = remove_self_loops(torch.stack([source, target]))[0]
+    # shuffle the node ids to avoid leakage
+    edge_index = torch.randperm(num_nodes)[edge_index]
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
 def sample_spatial(num_nodes: int, avg_degree: float, num_dims: int) -> torch.Tensor:
-    """Sample an undirected kNN graph of random points in space.
-    """
+    """Sample an undirected kNN graph of random points in space."""
     num_neighbors = max(1, round(avg_degree / KNN_DEGREE_FACTOR))
     points = torch.rand(num_nodes, num_dims)
     distances = torch.cdist(points, points).fill_diagonal_(math.inf)
@@ -124,14 +147,19 @@ def sample_spatial(num_nodes: int, avg_degree: float, num_dims: int) -> torch.Te
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
-def sample_topology(num_nodes: int, settings: dict[str, object]) -> torch.Tensor:
-    """Sample a graph with the given settings. Return its edge index of shape (2, num_edges)."""
+def sample_topology(x: torch.Tensor, settings: dict[str, object]) -> torch.Tensor:
+    """Sample a graph with the given settings on nodes with features `x`. Return its edge index of shape (2, num_edges)."""
+    num_nodes = len(x)
     if settings["graph_type"] == "dc_sbm":
-        edge_index = sample_dc_sbm(
-            num_nodes,
-            settings["avg_degree"],
+        blocks = sample_blocks(
+            x,
             settings["num_blocks"],
             settings["block_size_concentration"],
+            settings["covariate_blocks"],
+        )
+        edge_index = sample_dc_sbm(
+            blocks,
+            settings["avg_degree"],
             settings["in_out_ratio"],
             settings["degree_shape"],
         )
@@ -143,19 +171,19 @@ def sample_topology(num_nodes: int, settings: dict[str, object]) -> torch.Tensor
         edge_index = sample_spatial(
             num_nodes, settings["avg_degree"], settings["num_dims"]
         )
-    # shuffle the node ids to avoid leakage
-    return torch.randperm(num_nodes)[edge_index]
+    return edge_index
 
 
 def generate_graph(
     table_generator: TableGenerator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
     """Generate one graph: node features (num_nodes, num_features), node targets (num_nodes,), edge index (2, num_edges), num_train and the settings.
-    Feautures (plus targets) and topology are independent of each other and uncorrelated.
+    In a covariate SBM, the features set the blocks and so the topology. 
+    In all other graphs, the features (plus targets) and the topology are independent.
     """
     x, y, num_train, table_settings = table_generator.generate()
     graph_settings = sample_graph_settings()
-    edge_index = sample_topology(table_generator.num_rows, graph_settings)
+    edge_index = sample_topology(x, graph_settings)
     return (
         x,
         y,
