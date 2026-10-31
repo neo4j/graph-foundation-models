@@ -11,7 +11,8 @@ dependencies = [
     "pandas==3.0.6",
     "torch_geometric==2.8.1",
     "relbench==3.0.2",
-    "matplotlib==3.11.2"
+    "matplotlib==3.11.2",
+    "networkx==3.7"
 ]
 
 [build-system]
