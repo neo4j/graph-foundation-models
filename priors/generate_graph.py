@@ -11,12 +11,13 @@ GRAPH_TYPES = ("dc_sbm", "small_world", "spatial")
 AVG_DEGREE_RANGE = (1.0, 30.0)
 MAX_BLOCKS = 10
 BLOCK_SIZE_CONCENTRATION_RANGE = (0.5, 10.0)
+COVARIATE_PROB = 0.5
 IN_OUT_RATIO_RANGE = (0.1, 100.0)
-COVARIATE_BLOCKS_PROB = 0.5
 DEGREE_CORRECTED_PROB = 0.5
 DEGREE_SHAPE_RANGE = (1.5, 3.0)
 REWIRE_PROB_RANGE = (0.001, 1.0)
 SPATIAL_DIMS_RANGE = (2, 3)
+FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
 
 
@@ -37,7 +38,7 @@ def sample_graph_settings() -> dict[str, object]:
             *BLOCK_SIZE_CONCENTRATION_RANGE
         )
         settings["in_out_ratio"] = _log_uniform(*IN_OUT_RATIO_RANGE)
-        settings["covariate_blocks"] = random.random() < COVARIATE_BLOCKS_PROB
+        settings["covariate_blocks"] = random.random() < COVARIATE_PROB
         settings["degree_shape"] = (
             _log_uniform(*DEGREE_SHAPE_RANGE)
             if random.random() < DEGREE_CORRECTED_PROB
@@ -46,7 +47,9 @@ def sample_graph_settings() -> dict[str, object]:
     if settings["graph_type"] == "small_world":
         settings["rewire_prob"] = _log_uniform(*REWIRE_PROB_RANGE)
     if settings["graph_type"] == "spatial":
-        settings["num_dims"] = random.randint(*SPATIAL_DIMS_RANGE)
+        settings["covariate_points"] = random.random() < COVARIATE_PROB
+        if not settings["covariate_points"]:
+            settings["num_dims"] = random.randint(*SPATIAL_DIMS_RANGE)
     return settings
 
 
@@ -86,7 +89,7 @@ def sample_blocks(
     # but there is an implict ordering of the categorical columns - fix.
     quantiles = projection.argsort().argsort() / len(x)
     return torch.bucketize(quantiles, block_shares.cumsum(0)[:-1], right=True)
-    #the clustering does not appear very strong? maybe need to cluster over multiple projections (i.e centers)?
+    # the clustering does not appear very strong? maybe need to cluster over multiple projections (i.e centers)?
 
 
 def sample_dc_sbm(
@@ -136,10 +139,23 @@ def sample_small_world(
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
-def sample_spatial(num_nodes: int, avg_degree: float, num_dims: int) -> torch.Tensor:
-    """Sample an undirected kNN graph of random points in space."""
+def sample_feature_points(x: torch.Tensor) -> torch.Tensor:
+    """A random subset of the features with random weights.
+
+    The number of kept features is uniform from 2 to num_features (1 if there is only 1).
+    Each kept feature is multiplied by a log-uniform weight in FEATURE_WEIGHT_RANGE.
+    """
+    num_features = x.shape[1]
+    num_kept = random.randint(min(2, num_features), num_features)
+    kept = torch.randperm(num_features)[:num_kept]
+    log_weights = torch.empty(num_kept).uniform_(*map(math.log, FEATURE_WEIGHT_RANGE))
+    return x[:, kept] * log_weights.exp()
+
+
+def sample_spatial(points: torch.Tensor, avg_degree: float) -> torch.Tensor:
+    """Sample an undirected kNN graph of the given points, of shape (num_nodes, num_dims)."""
+    num_nodes = len(points)
     num_neighbors = max(1, round(avg_degree / KNN_DEGREE_FACTOR))
-    points = torch.rand(num_nodes, num_dims)
     distances = torch.cdist(points, points).fill_diagonal_(math.inf)
     neighbors = distances.topk(num_neighbors, largest=False).indices
     source = torch.arange(num_nodes).repeat_interleave(num_neighbors)
@@ -168,9 +184,12 @@ def sample_topology(x: torch.Tensor, settings: dict[str, object]) -> torch.Tenso
             num_nodes, settings["avg_degree"], settings["rewire_prob"]
         )
     if settings["graph_type"] == "spatial":
-        edge_index = sample_spatial(
-            num_nodes, settings["avg_degree"], settings["num_dims"]
+        points = (
+            sample_feature_points(x)
+            if settings["covariate_points"]
+            else torch.rand(num_nodes, settings["num_dims"])
         )
+        edge_index = sample_spatial(points, settings["avg_degree"])
     return edge_index
 
 
@@ -178,8 +197,9 @@ def generate_graph(
     table_generator: TableGenerator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
     """Generate one graph: node features (num_nodes, num_features), node targets (num_nodes,), edge index (2, num_edges), num_train and the settings.
-    In a covariate SBM, the features set the blocks and so the topology. 
-    In all other graphs, the features (plus targets) and the topology are independent.
+    In a covariate SBM, the features set the blocks and so the topology. In a feature kNN
+    graph, a weighted subset of the features are the points. In all other graphs, the
+    features (plus targets) and the topology are independent.
     """
     x, y, num_train, table_settings = table_generator.generate()
     graph_settings = sample_graph_settings()
