@@ -1,5 +1,6 @@
 import math
 import random
+from collections.abc import Callable
 
 import torch
 from scipy.stats import truncnorm
@@ -28,7 +29,11 @@ class GaussianNoise(torch.nn.Module):
 
 
 class MLP(torch.nn.Module):
-    """Multi-layer perceptron with Gaussian noise added after each linear layer."""
+    """Multi-layer perceptron with Gaussian noise added after each linear layer.
+
+    Each layer also has a neighbor linear map without bias. It is used only when the rows are
+    the nodes of a graph, so that a row also depends on the rows of its neighbors.
+    """
 
     def __init__(self, 
         in_dim: int,
@@ -45,12 +50,30 @@ class MLP(torch.nn.Module):
             torch.nn.Sequential(torch.nn.Linear(in_dim, hidden_dim), GaussianNoise(noise_std[0]), activation),
             *[torch.nn.Sequential(torch.nn.Linear(hidden_dim, hidden_dim), GaussianNoise(noise_std[i]), activation) for i in range(1, num_hidden_layers)],
         ])
+        self.neighbor_linears = torch.nn.ModuleList([
+            torch.nn.Linear(in_dim, hidden_dim, bias=False),
+            *[torch.nn.Linear(hidden_dim, hidden_dim, bias=False) for _ in range(1, num_hidden_layers)],
+        ])
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """The values of all nodes: the outputs of all layers, side by side."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        neighbor_strength: float = 0.0,
+    ) -> torch.Tensor:
+        """The values of all nodes: the outputs of all layers, side by side.
+
+        With a positive `neighbor_strength`, the rows are the nodes of a graph, and `aggregate`
+        maps values of shape (num_rows, num_columns) to the aggregated values of the neighbors
+        of each row, of the same shape. Each layer then adds `neighbor_strength` times its
+        neighbor linear map of the aggregated input, before the noise and the activation.
+        """
         outputs = []
-        for layer in self.layers:
-            x = layer(x)
+        for (linear, noise, activation), neighbor_linear in zip(self.layers, self.neighbor_linears, strict=True):
+            hidden = linear(x)
+            if neighbor_strength > 0:
+                hidden = hidden + neighbor_strength * neighbor_linear(aggregate(x))
+            x = activation(noise(hidden))
             outputs.append(x)
         return torch.cat(outputs, dim=1)
 

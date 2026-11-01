@@ -1,5 +1,6 @@
 import math
 import random
+from functools import partial
 
 import torch
 from torch_geometric.utils import remove_self_loops, to_undirected
@@ -14,6 +15,9 @@ MAX_BLOCKS = 10
 BLOCK_SIZE_CONCENTRATION_RANGE = (0.5, 10.0)
 COVARIATE_PROB = 0.5
 COVARIATE_SOURCES = ("x", "y", "z")
+NEIGHBOR_PROB = 0.5
+NEIGHBOR_STRENGTH_RANGE = (0.1, 10.0)
+AGGREGATORS = ("mean", "amax", "sum")
 IN_OUT_RATIO_RANGE = (0.1, 100.0)
 DEGREE_CORRECTED_PROB = 0.5
 DEGREE_SHAPE_RANGE = (1.5, 3.0)
@@ -34,12 +38,17 @@ def sample_graph_settings() -> dict[str, object]:
     A DC-SBM or a spatial graph is a covariate graph with COVARIATE_PROB: its topology then
     depends on node covariates, made from the features x, the target y and the hidden values
     z. A random non-empty set of these sources is used, with shares from a flat Dirichlet.
+    All other graphs have an independent topology. With NEIGHBOR_PROB, the node values then
+    depend on the neighbors in the SCM, with a log-uniform strength in NEIGHBOR_STRENGTH_RANGE
+    and shares of the AGGREGATORS from a flat Dirichlet.
+    When strength is 0, the node values are independent of the topology.
     """
     graph_type = random.choice(GRAPH_TYPES)
     settings = {
         "graph_type": graph_type,
         "avg_degree": _log_uniform(*AVG_DEGREE_RANGE),
-        "covariate": graph_type in COVARIATE_GRAPH_TYPES and random.random() < COVARIATE_PROB,
+        "covariate": graph_type in COVARIATE_GRAPH_TYPES
+        and random.random() < COVARIATE_PROB,
     }
     if settings["covariate"]:
         sources = random.sample(
@@ -47,6 +56,14 @@ def sample_graph_settings() -> dict[str, object]:
         )
         shares = torch.distributions.Dirichlet(torch.ones(len(sources))).sample()
         settings["covariate_shares"] = dict(zip(sources, shares.tolist(), strict=True))
+    elif random.random() < NEIGHBOR_PROB:
+        settings["neighbor_strength"] = _log_uniform(*NEIGHBOR_STRENGTH_RANGE)
+        shares = torch.distributions.Dirichlet(torch.ones(len(AGGREGATORS))).sample()
+        settings["aggregator_shares"] = dict(
+            zip(AGGREGATORS, shares.tolist(), strict=True)
+        )
+    else:
+        settings["neighbor_strength"] = 0.0
     if settings["graph_type"] == "dc_sbm":
         settings["num_blocks"] = random.randint(1, MAX_BLOCKS)
         settings["block_size_concentration"] = _log_uniform(
@@ -198,16 +215,12 @@ def sample_spatial(points: torch.Tensor, avg_degree: float) -> torch.Tensor:
 
 
 def sample_topology(
-    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, settings: dict[str, object]
+    num_nodes: int, settings: dict[str, object], covariates: torch.Tensor | None
 ) -> torch.Tensor:
-    """Sample a graph with the given settings on nodes with features `x`, targets `y` and hidden values `z`. Return its edge index of shape (2, num_edges)."""
-    num_nodes = len(x)
-    sources = {"x": x, "y": y[:, None].float(), "z": z}
-    covariates = (
-        sample_covariates(sources, settings["covariate_shares"])
-        if settings["covariate"]
-        else None
-    )
+    """Sample a graph with the given settings. Return its edge index of shape (2, num_edges).
+
+    A DC-SBM or a spatial graph uses the node `covariates` if there are any.
+    """
     if settings["graph_type"] == "dc_sbm":
         blocks = sample_blocks(
             num_nodes,
@@ -228,25 +241,74 @@ def sample_topology(
     if settings["graph_type"] == "spatial":
         points = (
             covariates
-            if settings["covariate"]
+            if covariates is not None
             else torch.rand(num_nodes, settings["num_dims"])
         )
         edge_index = sample_spatial(points, settings["avg_degree"])
     return edge_index
 
 
+def aggregate_neighbors(
+    values: torch.Tensor, edge_index: torch.Tensor, aggregator_shares: dict[str, float]
+) -> torch.Tensor:
+    """Aggregate the values of the neighbors of each node, with one random aggregator per column.
+
+    Each column of `values` (num_nodes, num_columns) gets the mean, the max (amax) or the sum
+    over the neighbors, with probabilities `aggregator_shares`. The sum is divided by the average degree,
+    so that it has the scale of the mean at a node of average degree.
+    Nodes without neighbors get a 0 contribution, so it's the original SCM values.
+    """
+    source, target = edge_index
+    shares = torch.tensor(list(aggregator_shares.values()))
+    choices = torch.multinomial(shares, values.shape[1], replacement=True)
+    aggregated = torch.zeros_like(values)
+    for index, aggregator in enumerate(aggregator_shares):
+        columns = choices == index
+        messages = values[:, columns][source]
+        if aggregator == "sum":
+            messages = messages * len(values) / len(source)
+        aggregated[:, columns] = torch.zeros_like(values[:, columns]).scatter_reduce(
+            0,
+            target[:, None].expand_as(messages),
+            messages,
+            aggregator,
+            include_self=False,
+        )
+    return aggregated
+
+
 def generate_graph(
     table_generator: TableGenerator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
     """Generate one graph: node features (num_nodes, num_features), node targets (num_nodes,), edge index (2, num_edges), num_train and the settings.
-    In a covariate SBM, the covariates set the blocks and so the topology. 
-    In a covariate kNN graph, the covariates are the points. 
-    The covariates mix the features, the target and the hidden SCM values, which share causes with the features and the target. 
-    In all other graphs, the features (plus targets) and the topology are independent.
+    In a covariate SBM, the covariates set the blocks and so the topology.
+    In a covariate kNN graph, the covariates are the points.
+    The covariates mix the features, the target and the hidden SCM values, which share causes with the features and the target.
+    In all other graphs, the topology is sampled first, independently. Then the table is
+    generated on it, where each node also depends on its neighbors with `neighbor_strength`.
+    With strength 0, the features (plus targets) and the topology are independent.
     """
-    x, y, z, num_train, table_settings = table_generator.generate()
+    num_nodes = table_generator.num_rows
     graph_settings = sample_graph_settings()
-    edge_index = sample_topology(x, y, z, graph_settings)
+    if graph_settings["covariate"]:
+        x, y, z, num_train, table_settings = table_generator.generate()
+        sources = {"x": x, "y": y[:, None].float(), "z": z}
+        covariates = sample_covariates(sources, graph_settings["covariate_shares"])
+        edge_index = sample_topology(num_nodes, graph_settings, covariates)
+    else:
+        edge_index = sample_topology(num_nodes, graph_settings, None)
+        aggregate = (
+            partial(
+                aggregate_neighbors,
+                edge_index=edge_index,
+                aggregator_shares=graph_settings["aggregator_shares"],
+            )
+            if graph_settings["neighbor_strength"] > 0
+            else None
+        )
+        x, y, z, num_train, table_settings = table_generator.generate(
+            aggregate, graph_settings["neighbor_strength"]
+        )
     return (
         x,
         y,

@@ -1,4 +1,5 @@
 import random
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -37,7 +38,11 @@ class TableGenerator:
         self.max_classes = max_classes
 
     @torch.no_grad()
-    def generate(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
+    def generate(
+        self,
+        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        neighbor_strength: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
         """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,), 
         hidden values (num_rows, num_hidden), num_train and the settings of the SCM.
 
@@ -51,6 +56,12 @@ class TableGenerator:
         standardized and are shuffled, and constant features are dropped. The target becomes
         class labels, or is standardized for regression.
 
+        With a positive `neighbor_strength`, the rows are the nodes of a graph, and `aggregate`
+        gives the aggregated values of the neighbors of each row. 
+        Each row depends on its neighbors in the SCM (see MLP).
+        The row order must then stay the same, so the table is valid only if the first `num_train`
+        rows and the test rows have the same classes.
+
         The hidden values are the SCM nodes that are neither features nor the target. They are
         not part of the table. They are supposed to be used to generate
         a graph topology that is "intertwined" with the node features (through the SCM).
@@ -61,7 +72,7 @@ class TableGenerator:
             settings = sample_scm_settings(num_features)
             mlp = sample_mlp(settings)
             causes = sample_causes(self.num_rows, settings["num_causes"], settings["cause_modes"], settings["cause_stats"])
-            nodes = mlp(causes)
+            nodes = mlp(causes, aggregate, neighbor_strength)
             feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
             if not nodes.isfinite().all():
                 continue
@@ -80,7 +91,8 @@ class TableGenerator:
             if self.regression:
                 return x, _standardize(y), z, num_train, settings
             y = _targets_to_classes(y, self.max_classes)
-            order = _valid_row_order(y, num_train)
+            # for graphs, if the row order is invalid (i.e some class missing in test), simple drop everything and try again from scratch
+            order = _valid_row_order(y, num_train, num_attempts=0 if neighbor_strength > 0 else 10)
             if order is not None:
                 return x[order], y[order], z[order], num_train, settings
 

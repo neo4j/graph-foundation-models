@@ -33,7 +33,7 @@ def sample_2d_graph(
 
 
 def graph_title(settings: dict[str, object]) -> str:
-    """One line that names the topology settings of a graph."""
+    """One line that names the topology settings of a graph, and a second line for the neighbor settings."""
     if settings["graph_type"] == "dc_sbm":
         shape = f"SBM, {settings['num_blocks']} blocks, in/out {settings['in_out_ratio']:.2g}"
         if settings["degree_shape"] is not None:
@@ -50,7 +50,14 @@ def graph_title(settings: dict[str, object]) -> str:
             for name, share in settings["covariate_shares"].items()
         )
         shape = f"covariate {shape}, {shares}"
-    return f"{shape}, degree {settings['avg_degree']:.1f}"
+    title = f"{shape}, degree {settings['avg_degree']:.1f}"
+    if not settings["covariate"] and settings["neighbor_strength"] > 0:
+        aggregators = " ".join(
+            f"{name} {share:.2f}"
+            for name, share in settings["aggregator_shares"].items()
+        )
+        title = f"{title}\nneighbor strength {settings['neighbor_strength']:.2g}, {aggregators}"
+    return title
 
 
 def spring_layout(edge_index: torch.Tensor, num_nodes: int) -> np.ndarray:
@@ -125,7 +132,8 @@ def plot_graphs(
         "the table plots. Right: the edges, drawn so that linked nodes are close. Color is the class "
         "of a node in both panels. Title: topology, average degree; SCM settings of the node table. "
         "Covariate graphs link nodes by covariates that mix the features x, the target y and hidden SCM "
-        "values z, with the shares in the title; other topologies are independent of x and y.",
+        "values z, with the shares in the title. In other graphs, node values depend on the neighbors in the SCM "
+        "with the neighbor strength in the title, or are independent of the topology without it.",
         fontsize=8.5,
         color=MUTED_INK,
         wrap=True,
