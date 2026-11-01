@@ -8,10 +8,12 @@ from priors.generate_table import TableGenerator
 
 
 GRAPH_TYPES = ("dc_sbm", "small_world", "spatial")
+COVARIATE_GRAPH_TYPES = ("dc_sbm", "spatial")
 AVG_DEGREE_RANGE = (1.0, 30.0)
 MAX_BLOCKS = 10
 BLOCK_SIZE_CONCENTRATION_RANGE = (0.5, 10.0)
 COVARIATE_PROB = 0.5
+COVARIATE_SOURCES = ("x", "y", "z")
 IN_OUT_RATIO_RANGE = (0.1, 100.0)
 DEGREE_CORRECTED_PROB = 0.5
 DEGREE_SHAPE_RANGE = (1.5, 3.0)
@@ -27,18 +29,30 @@ def _log_uniform(low: float, high: float) -> float:
 
 
 def sample_graph_settings() -> dict[str, object]:
-    """Sample the settings of a DC-SBM, a small-world or a spatial graph."""
+    """Sample the settings of a DC-SBM, a small-world or a spatial graph.
+
+    A DC-SBM or a spatial graph is a covariate graph with COVARIATE_PROB: its topology then
+    depends on node covariates, made from the features x, the target y and the hidden values
+    z. A random non-empty set of these sources is used, with shares from a flat Dirichlet.
+    """
+    graph_type = random.choice(GRAPH_TYPES)
     settings = {
-        "graph_type": random.choice(GRAPH_TYPES),
+        "graph_type": graph_type,
         "avg_degree": _log_uniform(*AVG_DEGREE_RANGE),
+        "covariate": graph_type in COVARIATE_GRAPH_TYPES and random.random() < COVARIATE_PROB,
     }
+    if settings["covariate"]:
+        sources = random.sample(
+            COVARIATE_SOURCES, random.randint(1, len(COVARIATE_SOURCES))
+        )
+        shares = torch.distributions.Dirichlet(torch.ones(len(sources))).sample()
+        settings["covariate_shares"] = dict(zip(sources, shares.tolist(), strict=True))
     if settings["graph_type"] == "dc_sbm":
         settings["num_blocks"] = random.randint(1, MAX_BLOCKS)
         settings["block_size_concentration"] = _log_uniform(
             *BLOCK_SIZE_CONCENTRATION_RANGE
         )
         settings["in_out_ratio"] = _log_uniform(*IN_OUT_RATIO_RANGE)
-        settings["covariate_blocks"] = random.random() < COVARIATE_PROB
         settings["degree_shape"] = (
             _log_uniform(*DEGREE_SHAPE_RANGE)
             if random.random() < DEGREE_CORRECTED_PROB
@@ -47,8 +61,7 @@ def sample_graph_settings() -> dict[str, object]:
     if settings["graph_type"] == "small_world":
         settings["rewire_prob"] = _log_uniform(*REWIRE_PROB_RANGE)
     if settings["graph_type"] == "spatial":
-        settings["covariate_points"] = random.random() < COVARIATE_PROB
-        if not settings["covariate_points"]:
+        if not settings["covariate"]:
             settings["num_dims"] = random.randint(*SPATIAL_DIMS_RANGE)
     return settings
 
@@ -66,28 +79,28 @@ def _sample_degree_weights(num_nodes: int, degree_shape: float | None) -> torch.
 
 
 def sample_blocks(
-    x: torch.Tensor,
+    num_nodes: int,
     num_blocks: int,
     block_size_concentration: float,
-    covariate_blocks: bool,
+    covariates: torch.Tensor | None,
 ) -> torch.Tensor:
     """Sample the block of each node, of shape (num_nodes,).
 
     The block shares come from Dirichlet(block_size_concentration), so a small concentration
-    gives blocks of very different sizes. Without `covariate_blocks`, the blocks are random and
-    independent of the node features `x`. With it, the nodes are sorted by a random linear
-    combination of their features and cut into blocks with these shares, as in a covariate
-    SBM. Nodes in one block then have similar values of this combination.
+    gives blocks of very different sizes. Without `covariates`, the blocks are random. With
+    them, the nodes are sorted by a random linear combination of their covariates and cut into
+    blocks with these shares, as in a covariate SBM. Nodes in one block then have similar
+    values of this combination.
     """
     block_shares = torch.distributions.Dirichlet(
         torch.full((num_blocks,), block_size_concentration)
     ).sample()
-    if not covariate_blocks:
-        return torch.multinomial(block_shares, len(x), replacement=True)
-    projection = x @ torch.randn(x.shape[1])
+    if covariates is None:
+        return torch.multinomial(block_shares, num_nodes, replacement=True)
+    projection = covariates @ torch.randn(covariates.shape[1])
     # the categorical columns are represented as floats (scaled to N(0, 1)), so they won't dominate.
     # but there is an implict ordering of the categorical columns - fix.
-    quantiles = projection.argsort().argsort() / len(x)
+    quantiles = projection.argsort().argsort() / num_nodes
     return torch.bucketize(quantiles, block_shares.cumsum(0)[:-1], right=True)
     # the clustering does not appear very strong? maybe need to cluster over multiple projections (i.e centers)?
 
@@ -139,17 +152,38 @@ def sample_small_world(
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
-def sample_feature_points(x: torch.Tensor) -> torch.Tensor:
-    """A random subset of the features with random weights.
+def sample_weighted_columns(values: torch.Tensor) -> torch.Tensor:
+    """A random subset of the columns with random weights.
 
-    The number of kept features is uniform from 2 to num_features (1 if there is only 1).
-    Each kept feature is multiplied by a log-uniform weight in FEATURE_WEIGHT_RANGE.
+    The number of kept columns is uniform from 2 to num_columns (1 if there is only 1).
+    Each kept column is multiplied by a log-uniform weight in FEATURE_WEIGHT_RANGE.
     """
-    num_features = x.shape[1]
-    num_kept = random.randint(min(2, num_features), num_features)
-    kept = torch.randperm(num_features)[:num_kept]
+    num_columns = values.shape[1]
+    num_kept = random.randint(min(2, num_columns), num_columns)
+    kept = torch.randperm(num_columns)[:num_kept]
     log_weights = torch.empty(num_kept).uniform_(*map(math.log, FEATURE_WEIGHT_RANGE))
-    return x[:, kept] * log_weights.exp()
+    return values[:, kept] * log_weights.exp()
+
+
+def _unit_variance(values: torch.Tensor) -> torch.Tensor:
+    """Scale the columns together, so that their variances sum to 1."""
+    return values / values.var(dim=0).sum().sqrt().clamp(min=1e-6)
+
+
+def sample_covariates(
+    sources: dict[str, torch.Tensor], shares: dict[str, float]
+) -> torch.Tensor:
+    """Node covariates that the topology depends on, of shape (num_nodes, num_covariates).
+
+    They are weighted columns of each source in `shares` concatenated. Each part (x,y,z) is scaled to
+    a total variance of 1, then by the square root of its share. So a source makes up its
+    share of the squared distance between two random nodes on average.
+    """
+    parts = [
+        _unit_variance(sample_weighted_columns(sources[name])) * math.sqrt(share)
+        for name, share in shares.items()
+    ]
+    return torch.cat(parts, dim=1)
 
 
 def sample_spatial(points: torch.Tensor, avg_degree: float) -> torch.Tensor:
@@ -163,15 +197,23 @@ def sample_spatial(points: torch.Tensor, avg_degree: float) -> torch.Tensor:
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
-def sample_topology(x: torch.Tensor, settings: dict[str, object]) -> torch.Tensor:
-    """Sample a graph with the given settings on nodes with features `x`. Return its edge index of shape (2, num_edges)."""
+def sample_topology(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, settings: dict[str, object]
+) -> torch.Tensor:
+    """Sample a graph with the given settings on nodes with features `x`, targets `y` and hidden values `z`. Return its edge index of shape (2, num_edges)."""
     num_nodes = len(x)
+    sources = {"x": x, "y": y[:, None].float(), "z": z}
+    covariates = (
+        sample_covariates(sources, settings["covariate_shares"])
+        if settings["covariate"]
+        else None
+    )
     if settings["graph_type"] == "dc_sbm":
         blocks = sample_blocks(
-            x,
+            num_nodes,
             settings["num_blocks"],
             settings["block_size_concentration"],
-            settings["covariate_blocks"],
+            covariates,
         )
         edge_index = sample_dc_sbm(
             blocks,
@@ -185,8 +227,8 @@ def sample_topology(x: torch.Tensor, settings: dict[str, object]) -> torch.Tenso
         )
     if settings["graph_type"] == "spatial":
         points = (
-            sample_feature_points(x)
-            if settings["covariate_points"]
+            covariates
+            if settings["covariate"]
             else torch.rand(num_nodes, settings["num_dims"])
         )
         edge_index = sample_spatial(points, settings["avg_degree"])
@@ -197,13 +239,14 @@ def generate_graph(
     table_generator: TableGenerator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
     """Generate one graph: node features (num_nodes, num_features), node targets (num_nodes,), edge index (2, num_edges), num_train and the settings.
-    In a covariate SBM, the features set the blocks and so the topology. In a feature kNN
-    graph, a weighted subset of the features are the points. In all other graphs, the
-    features (plus targets) and the topology are independent.
+    In a covariate SBM, the covariates set the blocks and so the topology. 
+    In a covariate kNN graph, the covariates are the points. 
+    The covariates mix the features, the target and the hidden SCM values, which share causes with the features and the target. 
+    In all other graphs, the features (plus targets) and the topology are independent.
     """
-    x, y, num_train, table_settings = table_generator.generate()
+    x, y, z, num_train, table_settings = table_generator.generate()
     graph_settings = sample_graph_settings()
-    edge_index = sample_topology(x, graph_settings)
+    edge_index = sample_topology(x, y, z, graph_settings)
     return (
         x,
         y,

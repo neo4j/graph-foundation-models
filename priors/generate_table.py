@@ -37,8 +37,9 @@ class TableGenerator:
         self.max_classes = max_classes
 
     @torch.no_grad()
-    def generate(self) -> tuple[torch.Tensor, torch.Tensor, int, dict[str, object]]:
-        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,), num_train and the settings of the SCM.
+    def generate(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
+        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,), 
+        hidden values (num_rows, num_hidden), num_train and the settings of the SCM.
 
         The first `num_train` rows are the train rows, and the others are the test rows. The
         number of features is uniform in [min_features, max_features], and the train share is
@@ -49,6 +50,10 @@ class TableGenerator:
         Some features become categorical. Then all features have their outliers clipped, are
         standardized and are shuffled, and constant features are dropped. The target becomes
         class labels, or is standardized for regression.
+
+        The hidden values are the SCM nodes that are neither features nor the target. They are
+        not part of the table. They are supposed to be used to generate
+        a graph topology that is "intertwined" with the node features (through the SCM).
         """
         num_features = random.randint(self.min_features, self.max_features)
         num_train = round(self.num_rows * random.uniform(*TRAIN_SHARE_RANGE))
@@ -58,9 +63,13 @@ class TableGenerator:
             causes = sample_causes(self.num_rows, settings["num_causes"], settings["cause_modes"], settings["cause_stats"])
             nodes = mlp(causes)
             feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
-            x, y = nodes[:, feature_nodes], nodes[:, target_node]
-            if not (x.isfinite().all() and y.isfinite().all()):
+            if not nodes.isfinite().all():
                 continue
+            is_hidden = torch.ones(nodes.shape[1], dtype=torch.bool)
+            is_hidden[feature_nodes] = False
+            is_hidden[target_node] = False
+            x, y, z = nodes[:, feature_nodes], nodes[:, target_node], nodes[:, is_hidden]
+            z = _standardize(_clip_outliers(z))
             _categorize_features(x)
             x = _standardize(_clip_outliers(x))
             x = x[:, torch.randperm(num_features)]
@@ -69,11 +78,11 @@ class TableGenerator:
             if x.shape[1] == 0:
                 continue
             if self.regression:
-                return x, _standardize(y), num_train, settings
+                return x, _standardize(y), z, num_train, settings
             y = _targets_to_classes(y, self.max_classes)
             order = _valid_row_order(y, num_train)
             if order is not None:
-                return x[order], y[order], num_train, settings
+                return x[order], y[order], z[order], num_train, settings
 
 
 def _categorical_column(num_rows: int) -> torch.Tensor:
@@ -194,5 +203,5 @@ def _valid_row_order(y: torch.Tensor, num_train: int, num_attempts: int = 10) ->
 
 if __name__ == "__main__":
 
-    x, y, num_train, settings = TableGenerator().generate()
-    print(x.shape, y.shape, num_train, settings)
+    x, y, z, num_train, settings = TableGenerator().generate()
+    print(x.shape, y.shape, z.shape, num_train, settings)

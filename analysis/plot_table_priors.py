@@ -15,7 +15,7 @@ SURFACE, INK, MUTED_INK = "#fcfcfb", "#0b0b0b", "#52514e"
 def sample_2d_table(generator: TableGenerator) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
     """A table with exactly 2 features, and its SCM settings. Tables that lost a constant feature are sampled again."""
     while True:
-        x, y, _, settings = generator.generate()
+        x, y, _, _, settings = generator.generate()
         if x.shape[1] == 2:
             return x, y, settings
 

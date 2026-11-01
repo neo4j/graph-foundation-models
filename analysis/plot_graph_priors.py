@@ -38,16 +38,18 @@ def graph_title(settings: dict[str, object]) -> str:
         shape = f"SBM, {settings['num_blocks']} blocks, in/out {settings['in_out_ratio']:.2g}"
         if settings["degree_shape"] is not None:
             shape = f"DC-{shape}, shape {settings['degree_shape']:.2g}"
-        if settings["covariate_blocks"]:
-            shape = f"covariate {shape}"
     if settings["graph_type"] == "small_world":
         shape = f"small world, rewire {settings['rewire_prob']:.2g}"
     if settings["graph_type"] == "spatial":
         shape = (
-            "feature kNN"
-            if settings["covariate_points"]
-            else f"spatial kNN, {settings['num_dims']}D"
+            "kNN" if settings["covariate"] else f"spatial kNN, {settings['num_dims']}D"
         )
+    if settings["covariate"]:
+        shares = " ".join(
+            f"{name} {share:.2f}"
+            for name, share in settings["covariate_shares"].items()
+        )
+        shape = f"covariate {shape}, {shares}"
     return f"{shape}, degree {settings['avg_degree']:.1f}"
 
 
@@ -122,8 +124,8 @@ def plot_graphs(
         f"Each pair is one graph with {num_nodes} nodes. Left: node feature 1 against feature 2, as in "
         "the table plots. Right: the edges, drawn so that linked nodes are close. Color is the class "
         "of a node in both panels. Title: topology, average degree; SCM settings of the node table. "
-        "Covariate SBMs take their blocks from the node features and feature kNN graphs link nodes with close "
-        "features; other topologies are independent of the features.",
+        "Covariate graphs link nodes by covariates that mix the features x, the target y and hidden SCM "
+        "values z, with the shares in the title; other topologies are independent of x and y.",
         fontsize=8.5,
         color=MUTED_INK,
         wrap=True,
