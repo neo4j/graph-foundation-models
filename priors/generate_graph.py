@@ -249,7 +249,10 @@ def sample_topology(
 
 
 def aggregate_neighbors(
-    values: torch.Tensor, edge_index: torch.Tensor, aggregator_shares: dict[str, float]
+    values: torch.Tensor,
+    edge_index: torch.Tensor,
+    aggregator_shares: dict[str, float],
+    strength: float,
 ) -> torch.Tensor:
     """Aggregate the values of the neighbors of each node, with one random aggregator per column.
 
@@ -257,6 +260,7 @@ def aggregate_neighbors(
     over the neighbors, with probabilities `aggregator_shares`. The sum is divided by the average degree,
     so that it has the scale of the mean at a node of average degree.
     Nodes without neighbors get a 0 contribution, so it's the original SCM values.
+    The result is multiplied by `strength`.
     """
     source, target = edge_index
     shares = torch.tensor(list(aggregator_shares.values()))
@@ -274,7 +278,7 @@ def aggregate_neighbors(
             aggregator,
             include_self=False,
         )
-    return aggregated
+    return strength * aggregated
 
 
 def generate_graph(
@@ -302,13 +306,12 @@ def generate_graph(
                 aggregate_neighbors,
                 edge_index=edge_index,
                 aggregator_shares=graph_settings["aggregator_shares"],
+                strength=graph_settings["neighbor_strength"],
             )
             if graph_settings["neighbor_strength"] > 0
             else None
         )
-        x, y, z, num_train, table_settings = table_generator.generate(
-            aggregate, graph_settings["neighbor_strength"]
-        )
+        x, y, z, num_train, table_settings = table_generator.generate(aggregate)
     return (
         x,
         y,

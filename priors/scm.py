@@ -59,20 +59,19 @@ class MLP(torch.nn.Module):
         self,
         x: torch.Tensor,
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        neighbor_strength: float = 0.0,
     ) -> torch.Tensor:
         """The values of all nodes: the outputs of all layers, side by side.
 
-        With a positive `neighbor_strength`, the rows are the nodes of a graph, and `aggregate`
-        maps values of shape (num_rows, num_columns) to the aggregated values of the neighbors
-        of each row, of the same shape. Each layer then adds `neighbor_strength` times its
-        neighbor linear map of the aggregated input, before the noise and the activation.
+        With `aggregate`, the rows are the nodes of a graph. It maps values of shape
+        (num_rows, num_columns) to the aggregated values of the neighbors of each row, of the
+        same shape. Each layer then adds its neighbor linear map of the aggregated input,
+        before the noise and the activation.
         """
         outputs = []
         for (linear, noise, activation), neighbor_linear in zip(self.layers, self.neighbor_linears, strict=True):
             hidden = linear(x)
-            if neighbor_strength > 0:
-                hidden = hidden + neighbor_strength * neighbor_linear(aggregate(x))
+            if aggregate is not None:
+                hidden = hidden + neighbor_linear(aggregate(x))
             x = activation(noise(hidden))
             outputs.append(x)
         return torch.cat(outputs, dim=1)
