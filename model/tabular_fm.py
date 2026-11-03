@@ -12,6 +12,7 @@ NUM_INDUCING = 128
 NUM_COLUMN_BLOCKS = 3
 NUM_CLS_TOKENS = 4
 NUM_ROW_BLOCKS = 3
+NUM_ICL_BLOCKS = 12
 
 
 class CellEmbedding(nn.Module):
@@ -168,6 +169,41 @@ class RowEncoder(nn.Module):
         return self.norm(tokens[:, : len(self.cls_tokens)]).flatten(1)
 
 
+class InContextLearner(nn.Module):
+    """TF_icl. Train rows get the embedding of their class, then transformer blocks run over the rows of the table.
+
+    All rows attend only to the train rows, so test rows do not affect each other.
+    An MLP maps the normalized test rows to class logits.
+    """
+
+    def __init__(
+        self, embed_dim: int, num_heads: int, max_classes: int, num_blocks: int
+    ):
+        super().__init__()
+        self.target_embedding = nn.Embedding(max_classes, embed_dim)
+        self.blocks = nn.ModuleList(
+            AttentionBlock(embed_dim, num_heads) for _ in range(num_blocks)
+        )
+        self.norm = nn.LayerNorm(embed_dim)
+        self.head = nn.Sequential(
+            nn.Linear(embed_dim, 2 * embed_dim),
+            nn.GELU(),
+            nn.Linear(2 * embed_dim, max_classes),
+        )
+
+    def forward(self, rows: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
+        """Predict the test rows from the row embeddings (num_rows, embed_dim), where the first rows are the train rows with classes `y_train` (num_train,).
+
+        Return the logits of the test rows, of shape (num_test, max_classes).
+        """
+        num_train = len(y_train)
+        rows[:num_train] += self.target_embedding(y_train)
+        rows = rows[None]
+        for block in self.blocks:
+            rows = block(rows, rows[:, :num_train])
+        return self.head(self.norm(rows[0, num_train:]))
+
+
 class TabularFM(nn.Module):
     """Tabular foundation model that predicts the classes of test rows from the train rows of a table, following TabICLv2."""
 
@@ -180,6 +216,7 @@ class TabularFM(nn.Module):
         num_column_blocks: int = 3,
         num_cls_tokens: int = 4,
         num_row_blocks: int = 3,
+        num_icl_blocks: int = 12,
     ):
         super().__init__()
         self.cell_embedding = CellEmbedding(embed_dim, max_classes)
@@ -189,15 +226,19 @@ class TabularFM(nn.Module):
         self.row_encoder = RowEncoder(
             embed_dim, num_heads, num_cls_tokens, num_row_blocks
         )
+        self.in_context_learner = InContextLearner(
+            num_cls_tokens * embed_dim, num_heads, max_classes, num_icl_blocks
+        )
 
     def forward(self, x: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
         """Run the model on the table `x` (num_rows, num_columns) whose first rows are the train rows with classes `y_train` (num_train,).
 
-        Return the row embeddings, of shape (num_rows, num_cls_tokens * embed_dim).
+        Return the logits of the test rows, of shape (num_test, max_classes).
         """
         embeddings = self.cell_embedding(x, y_train)
         embeddings = self.column_encoder(embeddings, len(y_train))
-        return self.row_encoder(embeddings)
+        rows = self.row_encoder(embeddings)
+        return self.in_context_learner(rows, y_train)
 
 
 if __name__ == "__main__":
@@ -211,6 +252,7 @@ if __name__ == "__main__":
         num_column_blocks=NUM_COLUMN_BLOCKS,
         num_cls_tokens=NUM_CLS_TOKENS,
         num_row_blocks=NUM_ROW_BLOCKS,
+        num_icl_blocks=NUM_ICL_BLOCKS,
     )
     output = tabular_fm(x, y[:num_train])
     print(x.shape, num_train, output.shape)
