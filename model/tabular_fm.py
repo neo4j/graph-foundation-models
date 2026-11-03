@@ -1,19 +1,6 @@
 import torch
 import torch.nn as nn
 
-from priors.generate_table import TableGenerator
-
-
-NUM_ROWS = 100
-MAX_CLASSES = 10
-EMBED_DIM = 128
-NUM_HEADS = 8
-NUM_INDUCING = 128
-NUM_COLUMN_BLOCKS = 3
-NUM_CLS_TOKENS = 4
-NUM_ROW_BLOCKS = 3
-NUM_ICL_BLOCKS = 12
-
 
 class CellEmbedding(nn.Module):
     """Embed each cell of a table into a vector.
@@ -150,9 +137,11 @@ class RowEncoder(nn.Module):
         The IDs are drawn again at each forward pass, no column order dependency.
         A learnable projection maps them into the embedding space.
         """
+        # possibly reuse at batch-level?
         column_ids = torch.randn(
             embeddings.shape[1],
             self.column_id_projection.in_features,
+            device=embeddings.device,
         )
         return embeddings + self.column_id_projection(column_ids)
 
@@ -239,21 +228,3 @@ class TabularFM(nn.Module):
         embeddings = self.column_encoder(embeddings, len(y_train))
         rows = self.row_encoder(embeddings)
         return self.in_context_learner(rows, y_train)
-
-
-if __name__ == "__main__":
-    table_generator = TableGenerator(num_rows=NUM_ROWS, max_classes=MAX_CLASSES)
-    x, y, _, num_train, _ = table_generator.generate()
-    tabular_fm = TabularFM(
-        embed_dim=EMBED_DIM,
-        max_classes=MAX_CLASSES,
-        num_heads=NUM_HEADS,
-        num_inducing=NUM_INDUCING,
-        num_column_blocks=NUM_COLUMN_BLOCKS,
-        num_cls_tokens=NUM_CLS_TOKENS,
-        num_row_blocks=NUM_ROW_BLOCKS,
-        num_icl_blocks=NUM_ICL_BLOCKS,
-    )
-    output = tabular_fm(x, y[:num_train])
-    print(x.shape, num_train, output.shape)
-    print(output)
