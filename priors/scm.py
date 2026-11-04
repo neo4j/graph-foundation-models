@@ -142,6 +142,7 @@ def sample_scm_settings(
     init_std_tnlu: list[float],
     cause_modes: list[str],
     activations: list[str],
+    block_wise_prob: float,
     max_dropout_prob: float,
     dropout_beta_range: list[float],
 ) -> dict[str, object]:
@@ -163,7 +164,7 @@ def sample_scm_settings(
         # Share Noise mean for nodes, True/False
         "shared_noise": random.random() < 0.5,
         "init_std": sample_tnlu(*init_std_tnlu),
-        "block_wise": random.random() < 0.5,
+        "block_wise": random.random() < block_wise_prob,
         "dropout_prob": max_dropout_prob
         * random.betavariate(random.uniform(*dropout_beta_range), random.uniform(*dropout_beta_range)),
     }

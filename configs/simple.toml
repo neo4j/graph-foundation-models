@@ -1,0 +1,46 @@
+[data.table]
+num_rows = 256
+min_features = 2
+max_features = 100
+max_classes = 10
+regression = false
+train_share_range = [0.1, 0.9]
+max_mixed_skip_prob = 0.66
+categorical_table_prob = 0.0
+num_categories_gamma = [1.0, 10.0]
+category_ordered_prob = 0.3
+class_ordered_prob = 0.0
+
+
+
+[data.scm]
+num_causes_tnlu = [0.5, 2.0, 2]
+num_hidden_layers_tnlu = [0.01, 0.02, 1]
+hidden_dim_tnlu = [5, 130, 4]
+noise_std_tnlu = [0.0001, 0.01, 0.0]
+init_std_tnlu = [0.5, 2.0, 0.0]
+cause_modes = ["normal"]
+activations = ["Identity"]
+block_wise_prob = 0.0
+max_dropout_prob = 0.0
+dropout_beta_range = [0.1, 5.0]
+
+[model]
+embed_dim = 128
+num_heads = 8
+num_inducing = 128
+num_column_blocks = 3
+num_cls_tokens = 4
+num_row_blocks = 3
+num_icl_blocks = 12
+
+[optimizer]
+learning_rate = 1e-4
+weight_decay = 0.0
+warmup_share = 0.2
+max_grad_norm = 1.0
+
+[train]
+num_steps = 1000
+batch_size = 16
+log_interval = 50

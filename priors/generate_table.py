@@ -224,9 +224,12 @@ def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:
     """Clip each column to `threshold` stds around its mean.
 
     The mean and std are computed a second time without the values outside the first
-    cut-off, so that the outliers do not make the cut-off wider.
+    cut-off, so that the outliers do not make the cut-off wider. The first std is at least 1e-6,
+    so that the rounding error of the mean does not put all values of a constant column outside.
     """
-    inside = (x - x.mean(dim=0)).abs() <= threshold * x.std(dim=0)
+    # clamp minimal std to not possibly make a constant column all outside. but columns with all tiny values can be clamped "up"?
+    # nearly constant columsn remain
+    inside = (x - x.mean(dim=0)).abs() <= threshold * x.std(dim=0).clamp(min=1e-6)
     kept = torch.where(inside, x, torch.nan)
     mean = kept.nanmean(dim=0)
     std = (kept - mean).square().nanmean(dim=0).sqrt()
