@@ -54,6 +54,11 @@ def submodule_gradient_norms(model: nn.Module) -> dict[str, float]:
     }
 
 
+def flat_gradient(model: nn.Module) -> torch.Tensor:
+    """All gradients of the model in one vector."""
+    return torch.cat([p.grad.flatten() for p in model.parameters()])
+
+
 def train_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -61,16 +66,18 @@ def train_step(
     batch_size: int,
     max_grad_norm: float,
     device: torch.device,
-) -> tuple[list[dict[str, float]], dict[str, float]]:
+) -> tuple[list[dict[str, float]], dict[str, float], list[float]]:
     """Do one optimizer step on `batch_size` new tables from the prior.
 
     The model sees one table at a time. The gradients of the tables add up, and the loss of each
     table is the cross-entropy over its test rows.
-    Return the metrics of each table, and the gradient norms before clipping.
+    Return the metrics of each table, the gradient norms before clipping, and the gradient norm
+    of each table.
     """
     model.train()
     optimizer.zero_grad()
-    metrics = []
+    metrics, table_grad_norms = [], []
+    previous_gradient = 0
     for _ in range(batch_size):
         # maybe do a curriculum and bundle some distributions together
         x, y, _, num_train, settings = table_generator.generate()
@@ -83,12 +90,17 @@ def train_step(
             )
         (loss / batch_size).backward()
         metrics.append(table_metrics(logits.detach(), y[:num_train], y[num_train:]))
+        gradient = flat_gradient(model)
+        table_grad_norms.append(
+            (batch_size * (gradient - previous_gradient)).norm().item()
+        )
+        previous_gradient = gradient
     grad_norms = submodule_gradient_norms(model)
     grad_norms["grad_norm"] = nn.utils.clip_grad_norm_(
         model.parameters(), max_grad_norm
     ).item()
     optimizer.step()
-    return metrics, grad_norms
+    return metrics, grad_norms, table_grad_norms
 
 
 def summarize_gradients(
@@ -100,6 +112,29 @@ def summarize_gradients(
         **mean_metrics(grad_norms),
         "grad_norm_max": max(totals),
         "clipped_share": sum(total > max_grad_norm for total in totals) / len(totals),
+    }
+
+
+def gradient_noise(
+    grad_norms: list[dict[str, float]], table_grad_norms: list[float], batch_size: int
+) -> dict[str, float]:
+    """Estimate the squared norm of the true mean gradient (signal), the total variance of the table gradients (noise), and their ratio (noise scale).
+
+    The noise scale is the batch size where the noise and the signal of the mean gradient are equal.
+    The estimates are unbiased, from the squared norms of the batch gradients and the table gradients
+    (McCandlish et al., 2018). A negative signal means that the signal is too small to measure.
+    Also return the largest table gradient norm.
+    """
+    batch_grad_norms = [norms["grad_norm"] for norms in grad_norms]
+    batch_square = sum(norm**2 for norm in batch_grad_norms) / len(batch_grad_norms)
+    table_square = sum(norm**2 for norm in table_grad_norms) / len(table_grad_norms)
+    signal = (batch_size * batch_square - table_square) / (batch_size - 1)
+    noise = batch_size * (table_square - batch_square) / (batch_size - 1)
+    return {
+        "table_grad_norm_max": max(table_grad_norms),
+        "grad_signal": signal,
+        "grad_noise": noise,
+        "noise_scale": noise / signal,
     }
 
 
@@ -153,10 +188,11 @@ if __name__ == "__main__":
         optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
     )
     interval_metrics, interval_grad_norms = [], []
+    interval_table_grad_norms = []
 
     for step in range(1, train_config["num_steps"] + 1):
         lr = scheduler.get_last_lr()[0]
-        metrics, grad_norms = train_step(
+        metrics, grad_norms, table_grad_norms = train_step(
             model,
             optimizer,
             table_generator,
@@ -170,13 +206,18 @@ if __name__ == "__main__":
         )
         interval_metrics += metrics
         interval_grad_norms.append(grad_norms)
+        interval_table_grad_norms += table_grad_norms
         if step % train_config["log_interval"] == 0:
             logger.info(f"steps {step - train_config['log_interval'] + 1}-{step}")
             logger.info(f"  train: {format_metrics(mean_metrics(interval_metrics))}")
             logger.info(
                 f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, optimizer_config['max_grad_norm']))}"
             )
+            logger.info(
+                f"  gradient noise: {format_metrics(gradient_noise(interval_grad_norms, interval_table_grad_norms, train_config['batch_size']))}"
+            )
             log_evaluation("prior", evaluate(model, prior_tables, device))
             log_evaluation("real", evaluate(model, real_tables, device))
             interval_metrics, interval_grad_norms = [], []
+            interval_table_grad_norms = []
     torch.save(model.state_dict(), run_dir / "tabular_fm.pt")
