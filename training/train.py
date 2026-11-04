@@ -1,5 +1,8 @@
+import argparse
 import logging
+import shutil
 import sys
+import tomllib
 from datetime import datetime
 from pathlib import Path
 
@@ -19,30 +22,8 @@ from training.evaluation import (
 )
 
 
-NUM_ROWS = 256
-MAX_CLASSES = 10
-EMBED_DIM = 128
-NUM_HEADS = 8
-NUM_INDUCING = 128
-NUM_COLUMN_BLOCKS = 3
-NUM_CLS_TOKENS = 4
-NUM_ROW_BLOCKS = 3
-NUM_ICL_BLOCKS = 12
-NUM_STEPS = 100
-BATCH_SIZE = 8
-LEARNING_RATE = 1e-4
-WARMUP_SHARE = 0.2
-MAX_GRAD_NORM = 1.0
-LOG_INTERVAL = 10
-CHECKPOINT_PATH = (
-    Path(__file__).parents[1] / "outputs" / "checkpoints" / "tabular_fm.pt"
-)
-LOG_PATH = (
-    Path(__file__).parents[1]
-    / "outputs"
-    / "logs"
-    / f"train_{datetime.now():%Y%m%d_%H%M%S}.log"
-)
+CONFIGS_DIR = Path(__file__).parents[1] / "configs"
+RUNS_DIR = Path(__file__).parents[1] / "outputs" / "runs"
 
 logger = logging.getLogger(__name__)
 
@@ -128,38 +109,53 @@ def log_evaluation(name: str, results: dict[str, dict[str, float]]) -> None:
         logger.info(f"  {name} {group}: {format_metrics(metrics)}")
 
 
-if __name__ == "__main__":
-    """Train the tabular foundation model on tables from the prior, then save its weights."""
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+def main(config_path: Path) -> None:
+    """Train the tabular foundation model on tables from the prior, as set in the TOML file `config_path`.
+
+    Save the config, the log and the model weights in a new directory under `outputs/runs`.
+    """
+    with open(config_path, "rb") as f:
+        config = tomllib.load(f)
+    data, optimizer_config, train = config["data"], config["optimizer"], config["train"]
+    run_dir = RUNS_DIR / f"{config_path.stem}_{datetime.now():%Y%m%d_%H%M%S}"
+    run_dir.mkdir(parents=True)
+    shutil.copy(config_path, run_dir / "config.toml")
     logging.basicConfig(
         level=logging.INFO,
         format="%(message)s",
-        handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(LOG_PATH)],
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(run_dir / "train.log"),
+        ],
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    table_generator = TableGenerator(num_rows=NUM_ROWS, max_classes=MAX_CLASSES)
-    prior_tables = load_prior_tables(NUM_ROWS, MAX_CLASSES)
+    table_generator = TableGenerator(**data)
+    prior_tables = load_prior_tables(**data)
     real_tables = load_real_tables()
-    model = TabularFM(
-        embed_dim=EMBED_DIM,
-        max_classes=MAX_CLASSES,
-        num_heads=NUM_HEADS,
-        num_inducing=NUM_INDUCING,
-        num_column_blocks=NUM_COLUMN_BLOCKS,
-        num_cls_tokens=NUM_CLS_TOKENS,
-        num_row_blocks=NUM_ROW_BLOCKS,
-        num_icl_blocks=NUM_ICL_BLOCKS,
-    ).to(device)
+    model = TabularFM(max_classes=data["max_classes"], **config["model"]).to(device)
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=LEARNING_RATE, weight_decay=0.0
+        model.parameters(),
+        lr=optimizer_config["learning_rate"],
+        weight_decay=optimizer_config["weight_decay"],
     )
-    scheduler = build_scheduler(optimizer, NUM_STEPS, WARMUP_SHARE)
+    scheduler = build_scheduler(
+        optimizer, train["num_steps"], optimizer_config["warmup_share"]
+    )
+    max_grad_norm, log_interval = (
+        optimizer_config["max_grad_norm"],
+        train["log_interval"],
+    )
     interval_metrics, interval_grad_norms = [], []
 
-    for step in range(1, NUM_STEPS + 1):
+    for step in range(1, train["num_steps"] + 1):
         lr = scheduler.get_last_lr()[0]
         metrics, grad_norms = train_step(
-            model, optimizer, table_generator, BATCH_SIZE, MAX_GRAD_NORM, device
+            model,
+            optimizer,
+            table_generator,
+            train["batch_size"],
+            max_grad_norm,
+            device,
         )
         scheduler.step()
         logger.info(
@@ -167,14 +163,24 @@ if __name__ == "__main__":
         )
         interval_metrics += metrics
         interval_grad_norms.append(grad_norms)
-        if step % LOG_INTERVAL == 0:
-            logger.info(f"steps {step - LOG_INTERVAL + 1}-{step}")
+        if step % log_interval == 0:
+            logger.info(f"steps {step - log_interval + 1}-{step}")
             logger.info(f"  train: {format_metrics(mean_metrics(interval_metrics))}")
             logger.info(
-                f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, MAX_GRAD_NORM))}"
+                f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, max_grad_norm))}"
             )
             log_evaluation("prior", evaluate(model, prior_tables, device))
             log_evaluation("real", evaluate(model, real_tables, device))
             interval_metrics, interval_grad_norms = [], []
-    CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), CHECKPOINT_PATH)
+    torch.save(model.state_dict(), run_dir / "tabular_fm.pt")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="TOML config file, as a name in `configs` or an absolute path.",
+    )
+    main(CONFIGS_DIR / parser.parse_args().config)
