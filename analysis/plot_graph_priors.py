@@ -16,7 +16,7 @@ from analysis.plot_table_priors import (
     style_panel,
 )
 from priors.generate_graph import generate_graph
-from priors.generate_table import TableGenerator
+from priors.generate_table import TableGenerator, load_data_config
 
 
 EDGE_COLOR = "#a8a7a2"
@@ -88,12 +88,14 @@ def plot_graphs(
     Each graph has two panels: its node features as in the table plots, and its topology
     drawn with a force-directed layout. Both color the nodes by class.
     """
-    table_generator = TableGenerator(
-        num_rows=num_nodes,
-        min_features=2,
-        max_features=2,
-        max_classes=len(CLASS_COLORS),
-    )
+    data_config = load_data_config()
+    table_config = data_config["table"] | {
+        "num_rows": num_nodes,
+        "min_features": 2,
+        "max_features": 2,
+        "max_classes": len(CLASS_COLORS),
+    }
+    table_generator = TableGenerator(**table_config, scm_config=data_config["scm"])
     figure = plt.figure(
         figsize=(4.4 * num_grid_columns, 2.6 * num_grid_rows + 0.9),
         facecolor=SURFACE,

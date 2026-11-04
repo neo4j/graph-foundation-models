@@ -109,14 +109,23 @@ def log_evaluation(name: str, results: dict[str, dict[str, float]]) -> None:
         logger.info(f"  {name} {group}: {format_metrics(metrics)}")
 
 
-def main(config_path: Path) -> None:
-    """Train the tabular foundation model on tables from the prior, as set in the TOML file `config_path`.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("base.toml"),
+        help="TOML config file, as a name in `configs` or an absolute path. Default: base.toml.",
+    )
 
-    Save the config, the log and the model weights in a new directory under `outputs/runs`.
-    """
+    config_path = CONFIGS_DIR / parser.parse_args().config
     with open(config_path, "rb") as f:
         config = tomllib.load(f)
-    data, optimizer_config, train = config["data"], config["optimizer"], config["train"]
+    data_config, optimizer_config, train_config = (
+        config["data"],
+        config["optimizer"],
+        config["train"],
+    )
     run_dir = RUNS_DIR / f"{config_path.stem}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True)
     shutil.copy(config_path, run_dir / "config.toml")
@@ -129,32 +138,30 @@ def main(config_path: Path) -> None:
         ],
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    table_generator = TableGenerator(**data)
-    prior_tables = load_prior_tables(**data)
+    table_generator = TableGenerator.from_config(data_config)
+    prior_tables = load_prior_tables(data_config)
     real_tables = load_real_tables()
-    model = TabularFM(max_classes=data["max_classes"], **config["model"]).to(device)
+    model = TabularFM(
+        max_classes=data_config["table"]["max_classes"], **config["model"]
+    ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=optimizer_config["learning_rate"],
         weight_decay=optimizer_config["weight_decay"],
     )
     scheduler = build_scheduler(
-        optimizer, train["num_steps"], optimizer_config["warmup_share"]
-    )
-    max_grad_norm, log_interval = (
-        optimizer_config["max_grad_norm"],
-        train["log_interval"],
+        optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
     )
     interval_metrics, interval_grad_norms = [], []
 
-    for step in range(1, train["num_steps"] + 1):
+    for step in range(1, train_config["num_steps"] + 1):
         lr = scheduler.get_last_lr()[0]
         metrics, grad_norms = train_step(
             model,
             optimizer,
             table_generator,
-            train["batch_size"],
-            max_grad_norm,
+            train_config["batch_size"],
+            optimizer_config["max_grad_norm"],
             device,
         )
         scheduler.step()
@@ -163,24 +170,13 @@ def main(config_path: Path) -> None:
         )
         interval_metrics += metrics
         interval_grad_norms.append(grad_norms)
-        if step % log_interval == 0:
-            logger.info(f"steps {step - log_interval + 1}-{step}")
+        if step % train_config["log_interval"] == 0:
+            logger.info(f"steps {step - train_config['log_interval'] + 1}-{step}")
             logger.info(f"  train: {format_metrics(mean_metrics(interval_metrics))}")
             logger.info(
-                f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, max_grad_norm))}"
+                f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, optimizer_config['max_grad_norm']))}"
             )
             log_evaluation("prior", evaluate(model, prior_tables, device))
             log_evaluation("real", evaluate(model, real_tables, device))
             interval_metrics, interval_grad_norms = [], []
     torch.save(model.state_dict(), run_dir / "tabular_fm.pt")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument(
-        "--config",
-        type=Path,
-        required=True,
-        help="TOML config file, as a name in `configs` or an absolute path.",
-    )
-    main(CONFIGS_DIR / parser.parse_args().config)

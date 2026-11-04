@@ -1,6 +1,28 @@
-[data]
+[data.table]
 num_rows = 256
+min_features = 2
+max_features = 100
 max_classes = 10
+regression = false
+train_share_range = [0.1, 0.9]
+max_mixed_skip_prob = 0.66
+categorical_table_prob = 0.2
+num_categories_gamma = [1.0, 10.0]
+category_ordered_prob = 0.3
+class_ordered_prob = 0.0
+
+
+# Each *_tnlu is [min_mean, max_mean, lower_bound] of sample_tnlu.
+[data.scm]
+num_causes_tnlu = [1, 12, 1]
+num_hidden_layers_tnlu = [1, 6, 2]
+hidden_dim_tnlu = [5, 130, 4]
+noise_std_tnlu = [0.0001, 0.3, 0.0]
+init_std_tnlu = [0.01, 10.0, 0.0]
+cause_modes = ["normal", "uniform", "mixed"]
+activations = ["Tanh", "LeakyReLU", "ELU", "Identity"]
+max_dropout_prob = 0.9
+dropout_beta_range = [0.1, 5.0]
 
 [model]
 embed_dim = 128

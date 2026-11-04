@@ -53,16 +53,20 @@ def format_metrics(metrics: dict[str, float]) -> str:
     return "  ".join(f"{key} {value:.4f}" for key, value in metrics.items())
 
 
-def make_prior_tables(num_rows: int, max_classes: int, seed: int = 0) -> list[Table]:
+def make_prior_tables(
+    data_config: dict[str, dict[str, object]], seed: int = 0
+) -> list[Table]:
     """One table from the prior for each group of few or many features, and binary or multiclass targets."""
     random.seed(seed)
     np.random.seed(seed)  # noqa: NPY002
     torch.manual_seed(seed)
     tables = []
     for features, (min_features, max_features) in PRIOR_FEATURE_RANGES.items():
-        table_generator = TableGenerator(
-            num_rows, min_features, max_features, max_classes=max_classes
-        )
+        table_config = data_config["table"] | {
+            "min_features": min_features,
+            "max_features": max_features,
+        }
+        table_generator = TableGenerator(**table_config, scm_config=data_config["scm"])
         for binary in (True, False):
             x, y, _, num_train, _ = table_generator.generate()
             while (y.max().item() == 1) != binary:
@@ -72,11 +76,11 @@ def make_prior_tables(num_rows: int, max_classes: int, seed: int = 0) -> list[Ta
     return tables
 
 
-def load_prior_tables(num_rows: int, max_classes: int) -> list[Table]:
+def load_prior_tables(data_config: dict[str, dict[str, object]]) -> list[Table]:
     """Load the fixed prior tables, or make and save them if they do not exist yet."""
     if not PRIOR_TABLES_PATH.exists():
         PRIOR_TABLES_PATH.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(make_prior_tables(num_rows, max_classes), PRIOR_TABLES_PATH)
+        torch.save(make_prior_tables(data_config), PRIOR_TABLES_PATH)
     return torch.load(PRIOR_TABLES_PATH)
 
 

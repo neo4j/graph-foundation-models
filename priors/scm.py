@@ -6,16 +6,6 @@ import torch
 from scipy.stats import truncnorm
 
 
-NUM_CAUSES_TNLU = (1, 12, 1)
-NUM_HIDDEN_LAYERS_TNLU = (1, 6, 2)
-HIDDEN_DIM_TNLU = (5, 130, 4)
-NOISE_STD_TNLU = (0.0001, 0.3, 0.0)
-INIT_STD_TNLU = (0.01, 10.0, 0.0)
-CAUSE_MODES = ("normal", "uniform", "mixed")
-ACTIVATIONS = (torch.nn.Tanh, torch.nn.LeakyReLU, torch.nn.ELU, torch.nn.Identity)
-MAX_DROPOUT_PROB = 0.9
-DROPOUT_BETA_RANGE = (0.1, 5.0)
-
 class GaussianNoise(torch.nn.Module):
     """Add zero-mean Gaussian noise with one std per node."""
     # Possibly remove - redundant?
@@ -143,28 +133,39 @@ def _sparsify(mlp: MLP, block_wise: bool, dropout_prob: float) -> None:
         linear.weight *= mask / math.sqrt(keep_prob)
 
 
-def sample_scm_settings(num_features: int) -> dict[str, object]:
-    """Sample the settings of one SCM from the prior constants.
+def sample_scm_settings(
+    num_features: int,
+    num_causes_tnlu: list[float],
+    num_hidden_layers_tnlu: list[float],
+    hidden_dim_tnlu: list[float],
+    noise_std_tnlu: list[float],
+    init_std_tnlu: list[float],
+    cause_modes: list[str],
+    activations: list[str],
+    max_dropout_prob: float,
+    dropout_beta_range: list[float],
+) -> dict[str, object]:
+    """Sample the settings of one SCM, from the [data.scm] settings of the config.
 
     The MLP has at least 2 * num_features nodes to pick the features and the target from.
     (why 2x redundancy? follow TabICL/PFNv1)
     """
-    num_hidden_layers = round(sample_tnlu(*NUM_HIDDEN_LAYERS_TNLU))
-    hidden_dim = round(sample_tnlu(*HIDDEN_DIM_TNLU))
+    num_hidden_layers = round(sample_tnlu(*num_hidden_layers_tnlu))
+    hidden_dim = round(sample_tnlu(*hidden_dim_tnlu))
     return {
-        "num_causes": round(sample_tnlu(*NUM_CAUSES_TNLU)),
-        "cause_modes": random.choice(CAUSE_MODES),
+        "num_causes": round(sample_tnlu(*num_causes_tnlu)),
+        "cause_modes": random.choice(cause_modes),
         "cause_stats": random.random() < 0.5,
         "num_hidden_layers": num_hidden_layers,
         "hidden_dim": max(hidden_dim, math.ceil(2 * num_features / num_hidden_layers)),
-        "activation": random.choice(ACTIVATIONS),
-        "noise_std": sample_tnlu(*NOISE_STD_TNLU),
+        "activation": getattr(torch.nn, random.choice(activations)),
+        "noise_std": sample_tnlu(*noise_std_tnlu),
         # Share Noise mean for nodes, True/False
         "shared_noise": random.random() < 0.5,
-        "init_std": sample_tnlu(*INIT_STD_TNLU),
+        "init_std": sample_tnlu(*init_std_tnlu),
         "block_wise": random.random() < 0.5,
-        "dropout_prob": MAX_DROPOUT_PROB
-        * random.betavariate(random.uniform(*DROPOUT_BETA_RANGE), random.uniform(*DROPOUT_BETA_RANGE)),
+        "dropout_prob": max_dropout_prob
+        * random.betavariate(random.uniform(*dropout_beta_range), random.uniform(*dropout_beta_range)),
     }
 
 

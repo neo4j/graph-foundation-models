@@ -5,7 +5,7 @@ from functools import partial
 import torch
 from torch_geometric.utils import remove_self_loops, to_undirected
 
-from priors.generate_table import TableGenerator
+from priors.generate_table import TableGenerator, load_data_config
 
 
 GRAPH_TYPES = ("dc_sbm", "small_world", "spatial")
@@ -322,5 +322,5 @@ def generate_graph(
 
 
 if __name__ == "__main__":
-    x, y, edge_index, num_train, settings = generate_graph(TableGenerator())
+    x, y, edge_index, num_train, settings = generate_graph(TableGenerator.from_config(load_data_config()))
     print(x.shape, y.shape, edge_index.shape, num_train, settings["graph"])

@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from priors.generate_table import TableGenerator
+from priors.generate_table import TableGenerator, load_data_config
 
 
 CLASS_COLORS = ["#2a78d6", "#eb6834", "#1baf7a"]
@@ -41,7 +41,9 @@ def style_panel(ax: plt.Axes) -> None:
 
 def plot_tables(num_grid_rows: int, num_grid_columns: int, path: Path) -> None:
     """Plot a grid of 2-feature classification tables: one point per row, colored by class."""
-    generator = TableGenerator(min_features=2, max_features=2, max_classes=len(CLASS_COLORS))
+    data_config = load_data_config()
+    table_config = data_config["table"] | {"min_features": 2, "max_features": 2, "max_classes": len(CLASS_COLORS)}
+    generator = TableGenerator(**table_config, scm_config=data_config["scm"])
     figure, axes = plt.subplots(
         num_grid_rows, num_grid_columns, figsize=(2.2 * num_grid_columns, 2.5 * num_grid_rows + 0.9)
     )
