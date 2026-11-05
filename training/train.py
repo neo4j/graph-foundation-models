@@ -1,7 +1,9 @@
 import argparse
+import json
 import logging
 import shutil
 import sys
+import time
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -13,8 +15,11 @@ import torch.nn.functional as F
 from model.tabular_fm import TabularFM
 from priors.generate_table import TableGenerator
 from training.evaluation import (
+    baseline_records,
+    class_probabilities,
     evaluate,
     format_metrics,
+    group_means,
     load_prior_tables,
     load_real_tables,
     mean_metrics,
@@ -66,30 +71,33 @@ def train_step(
     batch_size: int,
     max_grad_norm: float,
     device: torch.device,
-) -> tuple[list[dict[str, float]], dict[str, float], list[float]]:
+) -> tuple[list[dict[str, float]], dict[str, float], list[float], float]:
     """Do one optimizer step on `batch_size` new tables from the prior.
 
     The model sees one table at a time. The gradients of the tables add up, and the loss of each
     table is the cross-entropy over its test rows.
-    Return the metrics of each table, the gradient norms before clipping, and the gradient norm
-    of each table.
+    Return the metrics of each table, the gradient norms before clipping, the gradient norm
+    of each table, and the seconds spent to generate the tables.
     """
     model.train()
     optimizer.zero_grad()
     metrics, table_grad_norms = [], []
     previous_gradient = 0
+    generation_seconds = 0.0
     for _ in range(batch_size):
         # maybe do a curriculum and bundle some distributions together
+        start = time.perf_counter()
         x, y, _, num_train, settings = table_generator.generate()
-        x, y = x.to(device), y.to(device)
-        logits = model(x, y[:num_train])
-        loss = F.cross_entropy(logits, y[num_train:])
+        generation_seconds += time.perf_counter() - start
+        logits = model(x.to(device), y[:num_train].to(device))
+        loss = F.cross_entropy(logits, y[num_train:].to(device))
         if not loss.isfinite():
             raise RuntimeError(
                 f"Loss is {loss.item()} on a table with settings {settings}"
             )
         (loss / batch_size).backward()
-        metrics.append(table_metrics(logits.detach(), y[:num_train], y[num_train:]))
+        probs = class_probabilities(logits.detach(), y[:num_train]).cpu()
+        metrics.append(table_metrics(probs, y[:num_train], y[num_train:]))
         gradient = flat_gradient(model)
         table_grad_norms.append(
             (batch_size * (gradient - previous_gradient)).norm().item()
@@ -100,7 +108,7 @@ def train_step(
         model.parameters(), max_grad_norm
     ).item()
     optimizer.step()
-    return metrics, grad_norms, table_grad_norms
+    return metrics, grad_norms, table_grad_norms, generation_seconds
 
 
 def summarize_gradients(
@@ -138,10 +146,16 @@ def gradient_noise(
     }
 
 
-def log_evaluation(name: str, results: dict[str, dict[str, float]]) -> None:
-    """Log the evaluation metrics of each group of a validation set."""
-    for group, metrics in results.items():
+def log_evaluation(
+    name: str, model_name: str, step: int, records: list[dict[str, object]], path: Path
+) -> None:
+    """Log the mean metrics of each group of the validation set `name`, and append the record of each table to the JSON lines file `path`."""
+    for group, metrics in group_means(records).items():
         logger.info(f"  {name} {group}: {format_metrics(metrics)}")
+    with open(path, "a") as f:
+        for record in records:
+            line = {"set": name, "model": model_name, "step": step, **record}
+            f.write(json.dumps(line) + "\n")
 
 
 if __name__ == "__main__":
@@ -174,8 +188,16 @@ if __name__ == "__main__":
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     table_generator = TableGenerator.from_config(data_config)
-    prior_tables = load_prior_tables(data_config)
-    real_tables = load_real_tables()
+    validation_sets = {
+        "prior": load_prior_tables(data_config, config_path.stem),
+        "real": load_real_tables(),
+    }
+    records_path = run_dir / "eval.jsonl"
+    for name, tables in validation_sets.items():
+        for model_name, records in baseline_records(tables).items():
+            logger.info(f"baseline {model_name}")
+            log_evaluation(name, model_name, 0, records, records_path)
+    
     model = TabularFM(
         max_classes=data_config["table"]["max_classes"], **config["model"]
     ).to(device)
@@ -192,7 +214,8 @@ if __name__ == "__main__":
 
     for step in range(1, train_config["num_steps"] + 1):
         lr = scheduler.get_last_lr()[0]
-        metrics, grad_norms, table_grad_norms = train_step(
+        start = time.perf_counter()
+        metrics, grad_norms, table_grad_norms, generation_seconds = train_step(
             model,
             optimizer,
             table_generator,
@@ -202,7 +225,8 @@ if __name__ == "__main__":
         )
         scheduler.step()
         logger.info(
-            f"step {step}  {format_metrics(mean_metrics(metrics))}  lr {lr:.2e}"
+            f"step {step}  {format_metrics(mean_metrics(metrics))}  lr {lr:.2e}  "
+            f"seconds {time.perf_counter() - start:.2f}  prior_seconds {generation_seconds:.2f}"
         )
         interval_metrics += metrics
         interval_grad_norms.append(grad_norms)
@@ -216,8 +240,11 @@ if __name__ == "__main__":
             logger.info(
                 f"  gradient noise: {format_metrics(gradient_noise(interval_grad_norms, interval_table_grad_norms, train_config['batch_size']))}"
             )
-            log_evaluation("prior", evaluate(model, prior_tables, device))
-            log_evaluation("real", evaluate(model, real_tables, device))
+            for name, tables in validation_sets.items():
+                records = evaluate(model, tables, device)
+                log_evaluation(name, "tabular_fm", step, records, records_path)
             interval_metrics, interval_grad_norms = [], []
             interval_table_grad_norms = []
+        if step == train_config["num_steps"] // 2:
+            torch.save(model.state_dict(), run_dir / f"tabular_fm_step{step}.pt")
     torch.save(model.state_dict(), run_dir / "tabular_fm.pt")

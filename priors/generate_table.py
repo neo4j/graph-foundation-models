@@ -1,3 +1,4 @@
+import math
 import random
 import tomllib
 from collections.abc import Callable
@@ -27,7 +28,8 @@ class TableGenerator:
 
     def __init__(
         self,
-        num_rows: int,
+        min_rows: int,
+        max_rows: int,
         min_features: int,
         max_features: int,
         max_classes: int,
@@ -40,7 +42,8 @@ class TableGenerator:
         class_ordered_prob: float,
         scm_config: dict[str, object],
     ):
-        self.num_rows = num_rows
+        self.min_rows = min_rows
+        self.max_rows = max_rows
         self.min_features = min_features
         self.max_features = max_features
         self.max_classes = max_classes
@@ -58,17 +61,23 @@ class TableGenerator:
         """A table generator with the [data.table] and [data.scm] settings of a config."""
         return cls(**data_config["table"], scm_config=data_config["scm"])
 
+    def sample_num_rows(self) -> int:
+        """A number of rows, log-uniform in [min_rows, max_rows]."""
+        return round(math.exp(random.uniform(math.log(self.min_rows), math.log(self.max_rows))))
+
     @torch.no_grad()
     def generate(
         self,
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        num_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
         """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,), 
         hidden values (num_rows, num_hidden), num_train and the settings of the SCM.
 
-        The first `num_train` rows are the train rows, and the others are the test rows. The
-        number of features is uniform in [min_features, max_features], and the train share is
-        uniform in `train_share_range`. A new SCM is sampled until the table is valid.
+        The first `num_train` rows are the train rows, and the others are the test rows. Without
+        `num_rows`, the number of rows is sampled with `sample_num_rows`. The number of features is
+        uniform in [min_features, max_features], and the train share is uniform in
+        `train_share_range`. A new SCM is sampled until the table is valid.
 
         A table is not valid if it has values that are not finite, only constant features, or,
         for classification, no row order where the train and test rows have the same classes.
@@ -86,13 +95,15 @@ class TableGenerator:
         not part of the table. They are supposed to be used to generate
         a graph topology that is "intertwined" with the node features (through the SCM).
         """
+        if num_rows is None:
+            num_rows = self.sample_num_rows()
         num_features = random.randint(self.min_features, self.max_features)
-        num_train = round(self.num_rows * random.uniform(*self.train_share_range))
+        num_train = round(num_rows * random.uniform(*self.train_share_range))
         while True:
             settings = sample_scm_settings(num_features, **self.scm_config)
             mlp = sample_mlp(settings)
             causes = sample_causes(
-                self.num_rows,
+                num_rows,
                 settings["num_causes"],
                 settings["cause_modes"],
                 settings["cause_stats"],

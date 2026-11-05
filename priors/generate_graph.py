@@ -292,10 +292,10 @@ def generate_graph(
     generated on it, where each node also depends on its neighbors with `neighbor_strength`.
     With strength 0, the features (plus targets) and the topology are independent.
     """
-    num_nodes = table_generator.num_rows
+    num_nodes = table_generator.sample_num_rows()
     graph_settings = sample_graph_settings()
     if graph_settings["covariate"]:
-        x, y, z, num_train, table_settings = table_generator.generate()
+        x, y, z, num_train, table_settings = table_generator.generate(num_rows=num_nodes)
         sources = {"x": x, "y": y[:, None].float(), "z": z}
         covariates = sample_covariates(sources, graph_settings["covariate_shares"])
         edge_index = sample_topology(num_nodes, graph_settings, covariates)
@@ -311,7 +311,7 @@ def generate_graph(
             if graph_settings["neighbor_strength"] > 0
             else None
         )
-        x, y, z, num_train, table_settings = table_generator.generate(aggregate)
+        x, y, z, num_train, table_settings = table_generator.generate(aggregate, num_nodes)
     return (
         x,
         y,

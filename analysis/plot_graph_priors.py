@@ -90,7 +90,8 @@ def plot_graphs(
     """
     data_config = load_data_config()
     table_config = data_config["table"] | {
-        "num_rows": num_nodes,
+        "min_rows": num_nodes,
+        "max_rows": num_nodes,
         "min_features": 2,
         "max_features": 2,
         "max_classes": len(CLASS_COLORS),

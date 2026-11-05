@@ -1,5 +1,6 @@
 [data.table]
-num_rows = 256
+min_rows = 256
+max_rows = 256
 min_features = 2
 max_features = 100
 max_classes = 10
