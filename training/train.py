@@ -197,7 +197,7 @@ if __name__ == "__main__":
         for model_name, records in baseline_records(tables).items():
             logger.info(f"baseline {model_name}")
             log_evaluation(name, model_name, 0, records, records_path)
-    
+
     model = TabularFM(
         max_classes=data_config["table"]["max_classes"], **config["model"]
     ).to(device)

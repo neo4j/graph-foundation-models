@@ -29,7 +29,7 @@ from priors.generate_table import TableGenerator
 
 PRIOR_TABLES_DIR = Path(__file__).parents[1] / "data" / "validation" / "prior"
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
-PRIOR_NUM_ROWS = (128, 215, 362, 609, 1024)
+PRIOR_NUM_ROWS = (128, 215, 362, 609, 1024, 2048, 4096)
 PRIOR_TABLES_PER_NUM_ROWS = 5
 REAL_DATASETS = {
     "iris": partial(load_iris, return_X_y=True),
@@ -130,7 +130,8 @@ def make_prior_tables(
     """Tables from the prior for each group of few or many features, and binary or multiclass targets.
 
     Each group has PRIOR_TABLES_PER_NUM_ROWS tables for each number of rows in PRIOR_NUM_ROWS,
-    with half of the rows as train rows.
+    with half of the rows as train rows. Tables with more rows than the training tables
+    (`max_rows`) are in separate groups, to measure how the model generalizes to more rows.
     """
     random.seed(seed)
     np.random.seed(seed)  # noqa: NPY002
@@ -144,8 +145,10 @@ def make_prior_tables(
         }
         table_generator = TableGenerator(**table_config, scm_config=data_config["scm"])
         for binary in (True, False):
-            group = f"{features}, {'binary' if binary else 'multiclass'}"
             for num_rows in PRIOR_NUM_ROWS:
+                group = f"{features}, {'binary' if binary else 'multiclass'}"
+                if num_rows > data_config["table"]["max_rows"]:
+                    group += f", >{data_config['table']['max_rows']} rows"
                 for _ in range(PRIOR_TABLES_PER_NUM_ROWS):
                     tables.append(
                         (group, *_generate_table(table_generator, num_rows, binary))

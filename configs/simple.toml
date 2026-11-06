@@ -7,7 +7,7 @@ max_classes = 10
 regression = false
 train_share_range = [0.3, 0.8]
 max_mixed_skip_prob = 0.66
-categorical_table_prob = 0.0
+categorical_table_prob = 0.2
 num_categories_gamma = [1.0, 10.0]
 category_ordered_prob = 0.3
 class_ordered_prob = 0.0
@@ -46,6 +46,6 @@ warmup_share = 0.02
 max_grad_norm = 1.0
 
 [train]
-num_steps = 10000
+num_steps = 20000
 batch_size = 64
 log_interval = 100
