@@ -5,24 +5,11 @@ from functools import partial
 import torch
 from torch_geometric.utils import remove_self_loops, to_undirected
 
-from priors.generate_table import TableGenerator, load_data_config
+from priors.generate_table import BASE_CONFIG_PATH, TableGenerator, load_data_config
 
 
-GRAPH_TYPES = ("dc_sbm", "small_world", "spatial")
+GRAPH_BASE_CONFIG_PATH = BASE_CONFIG_PATH.with_name("graph_base.toml")
 COVARIATE_GRAPH_TYPES = ("dc_sbm", "spatial")
-AVG_DEGREE_RANGE = (1.0, 30.0)
-MAX_BLOCKS = 10
-BLOCK_SIZE_CONCENTRATION_RANGE = (0.5, 10.0)
-COVARIATE_PROB = 0.5
-COVARIATE_SOURCES = ("x", "y", "z")
-NEIGHBOR_PROB = 0.5
-NEIGHBOR_STRENGTH_RANGE = (0.1, 10.0)
-AGGREGATORS = ("mean", "amax", "sum")
-IN_OUT_RATIO_RANGE = (0.1, 100.0)
-DEGREE_CORRECTED_PROB = 0.5
-DEGREE_SHAPE_RANGE = (1.5, 3.0)
-REWIRE_PROB_RANGE = (0.001, 1.0)
-SPATIAL_DIMS_RANGE = (2, 3)
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
 
@@ -32,54 +19,72 @@ def _log_uniform(low: float, high: float) -> float:
     return math.exp(random.uniform(math.log(low), math.log(high)))
 
 
-def sample_graph_settings() -> dict[str, object]:
-    """Sample the settings of a DC-SBM, a small-world or a spatial graph.
+def sample_graph_settings(
+    graph_types: list[str],
+    avg_degree_range: list[float],
+    covariate_prob: float,
+    covariate_sources: list[str],
+    neighbor_prob: float,
+    neighbor_strength_range: list[float],
+    aggregators: list[str],
+    num_blocks_range: list[int],
+    block_size_concentration_range: list[float],
+    in_out_ratio_range: list[float],
+    degree_corrected_prob: float,
+    degree_shape_range: list[float],
+    rewire_prob_range: list[float],
+    spatial_dims_range: list[int],
+) -> dict[str, object]:
+    """Sample the settings of one graph, from the [data.graph] settings of the config.
 
-    A DC-SBM or a spatial graph is a covariate graph with COVARIATE_PROB: its topology then
+    The graph is a DC-SBM ("dc_sbm"), a small-world ("small_world") or a spatial ("spatial")
+    graph, uniform over `graph_types`. All *_range settings are log-uniform, except the
+    integer ones, which are uniform.
+    A DC-SBM or a spatial graph is a covariate graph with `covariate_prob`: its topology then
     depends on node covariates, made from the features x, the target y and the hidden values
-    z. A random non-empty set of these sources is used, with shares from a flat Dirichlet.
-    All other graphs have an independent topology. With NEIGHBOR_PROB, the node values then
-    depend on the neighbors in the SCM, with a log-uniform strength in NEIGHBOR_STRENGTH_RANGE
-    and shares of the AGGREGATORS from a flat Dirichlet.
+    z. A random non-empty set of the `covariate_sources` is used, with shares from a flat Dirichlet.
+    All other graphs have an independent topology. With `neighbor_prob`, the node values then
+    depend on the neighbors in the SCM, with a strength in `neighbor_strength_range`
+    and shares of the `aggregators` from a flat Dirichlet.
     When strength is 0, the node values are independent of the topology.
     """
-    graph_type = random.choice(GRAPH_TYPES)
+    graph_type = random.choice(graph_types)
     settings = {
         "graph_type": graph_type,
-        "avg_degree": _log_uniform(*AVG_DEGREE_RANGE),
+        "avg_degree": _log_uniform(*avg_degree_range),
         "covariate": graph_type in COVARIATE_GRAPH_TYPES
-        and random.random() < COVARIATE_PROB,
+        and random.random() < covariate_prob,
     }
     if settings["covariate"]:
         sources = random.sample(
-            COVARIATE_SOURCES, random.randint(1, len(COVARIATE_SOURCES))
+            covariate_sources, random.randint(1, len(covariate_sources))
         )
         shares = torch.distributions.Dirichlet(torch.ones(len(sources))).sample()
         settings["covariate_shares"] = dict(zip(sources, shares.tolist(), strict=True))
-    elif random.random() < NEIGHBOR_PROB:
-        settings["neighbor_strength"] = _log_uniform(*NEIGHBOR_STRENGTH_RANGE)
-        shares = torch.distributions.Dirichlet(torch.ones(len(AGGREGATORS))).sample()
+    elif random.random() < neighbor_prob:
+        settings["neighbor_strength"] = _log_uniform(*neighbor_strength_range)
+        shares = torch.distributions.Dirichlet(torch.ones(len(aggregators))).sample()
         settings["aggregator_shares"] = dict(
-            zip(AGGREGATORS, shares.tolist(), strict=True)
+            zip(aggregators, shares.tolist(), strict=True)
         )
     else:
         settings["neighbor_strength"] = 0.0
     if settings["graph_type"] == "dc_sbm":
-        settings["num_blocks"] = random.randint(1, MAX_BLOCKS)
+        settings["num_blocks"] = random.randint(*num_blocks_range)
         settings["block_size_concentration"] = _log_uniform(
-            *BLOCK_SIZE_CONCENTRATION_RANGE
+            *block_size_concentration_range
         )
-        settings["in_out_ratio"] = _log_uniform(*IN_OUT_RATIO_RANGE)
+        settings["in_out_ratio"] = _log_uniform(*in_out_ratio_range)
         settings["degree_shape"] = (
-            _log_uniform(*DEGREE_SHAPE_RANGE)
-            if random.random() < DEGREE_CORRECTED_PROB
+            _log_uniform(*degree_shape_range)
+            if random.random() < degree_corrected_prob
             else None
         )
     if settings["graph_type"] == "small_world":
-        settings["rewire_prob"] = _log_uniform(*REWIRE_PROB_RANGE)
+        settings["rewire_prob"] = _log_uniform(*rewire_prob_range)
     if settings["graph_type"] == "spatial":
         if not settings["covariate"]:
-            settings["num_dims"] = random.randint(*SPATIAL_DIMS_RANGE)
+            settings["num_dims"] = random.randint(*spatial_dims_range)
     return settings
 
 
@@ -283,8 +288,13 @@ def aggregate_neighbors(
 
 def generate_graph(
     table_generator: TableGenerator,
+    graph_config: dict[str, object],
+    num_nodes: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
     """Generate one graph: node features (num_nodes, num_features), node targets (num_nodes,), edge index (2, num_edges), num_train and the settings.
+
+    The graph settings are sampled from `graph_config`, the [data.graph] settings of the config.
+    Without `num_nodes`, the number of nodes is sampled with `table_generator.sample_num_rows`.
     In a covariate SBM, the covariates set the blocks and so the topology.
     In a covariate kNN graph, the covariates are the points.
     The covariates mix the features, the target and the hidden SCM values, which share causes with the features and the target.
@@ -292,8 +302,9 @@ def generate_graph(
     generated on it, where each node also depends on its neighbors with `neighbor_strength`.
     With strength 0, the features (plus targets) and the topology are independent.
     """
-    num_nodes = table_generator.sample_num_rows()
-    graph_settings = sample_graph_settings()
+    if num_nodes is None:
+        num_nodes = table_generator.sample_num_rows()
+    graph_settings = sample_graph_settings(**graph_config)
     if graph_settings["covariate"]:
         x, y, z, num_train, table_settings = table_generator.generate(num_rows=num_nodes)
         sources = {"x": x, "y": y[:, None].float(), "z": z}
@@ -322,5 +333,8 @@ def generate_graph(
 
 
 if __name__ == "__main__":
-    x, y, edge_index, num_train, settings = generate_graph(TableGenerator.from_config(load_data_config()))
+    data_config = load_data_config(GRAPH_BASE_CONFIG_PATH)
+    x, y, edge_index, num_train, settings = generate_graph(
+        TableGenerator.from_config(data_config), data_config["graph"]
+    )
     print(x.shape, y.shape, edge_index.shape, num_train, settings["graph"])

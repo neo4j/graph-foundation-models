@@ -1,0 +1,181 @@
+import argparse
+import logging
+import shutil
+import sys
+import time
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from model.tabular_fm import TabularFM
+from priors.generate_graph import generate_graph
+from priors.generate_table import TableGenerator
+from training.evaluation import (
+    class_probabilities,
+    format_metrics,
+    mean_metrics,
+    table_metrics,
+)
+from training.graph_evaluation import (
+    baseline_records,
+    evaluate,
+    load_prior_graphs,
+    load_real_graphs,
+)
+from training.train import (
+    CONFIGS_DIR,
+    RUNS_DIR,
+    build_scheduler,
+    flat_gradient,
+    gradient_noise,
+    log_evaluation,
+    submodule_gradient_norms,
+    summarize_gradients,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+def train_step(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    table_generator: TableGenerator,
+    graph_config: dict[str, object],
+    batch_size: int,
+    max_grad_norm: float,
+    device: torch.device,
+) -> tuple[list[dict[str, float]], dict[str, float], list[float], float]:
+    """Do one optimizer step on `batch_size` new graphs from the prior.
+
+    The model sees one graph at a time, and only its node features, not its edges. The gradients
+    of the graphs add up, and the loss of each graph is the cross-entropy over its test nodes.
+    Return the metrics of each graph, the gradient norms before clipping, the gradient norm
+    of each graph, and the seconds spent to generate the graphs.
+    """
+    model.train()
+    optimizer.zero_grad()
+    metrics, graph_grad_norms = [], []
+    previous_gradient = 0
+    generation_seconds = 0.0
+    for _ in range(batch_size):
+        start = time.perf_counter()
+        x, y, _, num_train, settings = generate_graph(table_generator, graph_config)
+        generation_seconds += time.perf_counter() - start
+        logits = model(x.to(device), y[:num_train].to(device))
+        loss = F.cross_entropy(logits, y[num_train:].to(device))
+        if not loss.isfinite():
+            raise RuntimeError(
+                f"Loss is {loss.item()} on a graph with settings {settings}"
+            )
+        (loss / batch_size).backward()
+        probs = class_probabilities(logits.detach(), y[:num_train]).cpu()
+        metrics.append(table_metrics(probs, y[:num_train], y[num_train:]))
+        gradient = flat_gradient(model)
+        graph_grad_norms.append(
+            (batch_size * (gradient - previous_gradient)).norm().item()
+        )
+        previous_gradient = gradient
+    grad_norms = submodule_gradient_norms(model)
+    grad_norms["grad_norm"] = nn.utils.clip_grad_norm_(
+        model.parameters(), max_grad_norm
+    ).item()
+    optimizer.step()
+    return metrics, grad_norms, graph_grad_norms, generation_seconds
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("graph_base.toml"),
+        help="TOML config file, as a name in `configs` or an absolute path. Default: graph_base.toml.",
+    )
+
+    config_path = CONFIGS_DIR / parser.parse_args().config
+    with open(config_path, "rb") as f:
+        config = tomllib.load(f)
+    data_config, optimizer_config, train_config = (
+        config["data"],
+        config["optimizer"],
+        config["train"],
+    )
+    run_dir = RUNS_DIR / f"{config_path.stem}_{datetime.now():%Y%m%d_%H%M%S}"
+    run_dir.mkdir(parents=True)
+    shutil.copy(config_path, run_dir / "config.toml")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(run_dir / "train.log"),
+        ],
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    table_generator = TableGenerator.from_config(data_config)
+    validation_sets = {
+        "prior": load_prior_graphs(data_config, config_path.stem),
+        "real": load_real_graphs(),
+    }
+    records_path = run_dir / "eval.jsonl"
+    for name, graphs in validation_sets.items():
+        for model_name, records in baseline_records(graphs).items():
+            logger.info(f"baseline {model_name}")
+            log_evaluation(name, model_name, 0, records, records_path)
+
+    model = TabularFM(
+        max_classes=data_config["table"]["max_classes"], **config["model"]
+    ).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=optimizer_config["learning_rate"],
+        weight_decay=optimizer_config["weight_decay"],
+    )
+    scheduler = build_scheduler(
+        optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
+    )
+    interval_metrics, interval_grad_norms = [], []
+    interval_graph_grad_norms = []
+
+    for step in range(1, train_config["num_steps"] + 1):
+        lr = scheduler.get_last_lr()[0]
+        start = time.perf_counter()
+        metrics, grad_norms, graph_grad_norms, generation_seconds = train_step(
+            model,
+            optimizer,
+            table_generator,
+            data_config["graph"],
+            train_config["batch_size"],
+            optimizer_config["max_grad_norm"],
+            device,
+        )
+        scheduler.step()
+        logger.info(
+            f"step {step}  {format_metrics(mean_metrics(metrics))}  lr {lr:.2e}  "
+            f"seconds {time.perf_counter() - start:.2f}  prior_seconds {generation_seconds:.2f}"
+        )
+        interval_metrics += metrics
+        interval_grad_norms.append(grad_norms)
+        interval_graph_grad_norms += graph_grad_norms
+        if step % train_config["log_interval"] == 0:
+            logger.info(f"steps {step - train_config['log_interval'] + 1}-{step}")
+            logger.info(f"  train: {format_metrics(mean_metrics(interval_metrics))}")
+            logger.info(
+                f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, optimizer_config['max_grad_norm']))}"
+            )
+            logger.info(
+                f"  gradient noise: {format_metrics(gradient_noise(interval_grad_norms, interval_graph_grad_norms, train_config['batch_size']))}"
+            )
+            for name, graphs in validation_sets.items():
+                records = evaluate(model, graphs, device)
+                log_evaluation(name, "tabular_fm", step, records, records_path)
+            interval_metrics, interval_grad_norms = [], []
+            interval_graph_grad_norms = []
+        if step == train_config["num_steps"] // 2:
+            torch.save(model.state_dict(), run_dir / f"tabular_fm_step{step}.pt")
+    torch.save(model.state_dict(), run_dir / "tabular_fm.pt")

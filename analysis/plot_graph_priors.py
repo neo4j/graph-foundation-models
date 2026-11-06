@@ -15,7 +15,7 @@ from analysis.plot_table_priors import (
     settings_title,
     style_panel,
 )
-from priors.generate_graph import generate_graph
+from priors.generate_graph import GRAPH_BASE_CONFIG_PATH, generate_graph
 from priors.generate_table import TableGenerator, load_data_config
 
 
@@ -23,11 +23,11 @@ EDGE_COLOR = "#a8a7a2"
 
 
 def sample_2d_graph(
-    table_generator: TableGenerator,
+    table_generator: TableGenerator, graph_config: dict[str, object]
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, object]]:
     """A graph with exactly 2 node features, and its settings. Graphs that lost a constant feature are sampled again."""
     while True:
-        x, y, edge_index, _, settings = generate_graph(table_generator)
+        x, y, edge_index, _, settings = generate_graph(table_generator, graph_config)
         if x.shape[1] == 2:
             return x, y, edge_index, settings
 
@@ -88,7 +88,7 @@ def plot_graphs(
     Each graph has two panels: its node features as in the table plots, and its topology
     drawn with a force-directed layout. Both color the nodes by class.
     """
-    data_config = load_data_config()
+    data_config = load_data_config(GRAPH_BASE_CONFIG_PATH)
     table_config = data_config["table"] | {
         "min_rows": num_nodes,
         "max_rows": num_nodes,
@@ -105,7 +105,7 @@ def plot_graphs(
         2, 1, height_ratios=[0.9, 2.6 * num_grid_rows], facecolor=SURFACE
     )
     for subfigure in body.subfigures(num_grid_rows, num_grid_columns).flat:
-        x, y, edge_index, settings = sample_2d_graph(table_generator)
+        x, y, edge_index, settings = sample_2d_graph(table_generator, data_config["graph"])
         colors = [CLASS_COLORS[label] for label in y.tolist()]
         feature_ax, graph_ax = subfigure.subplots(1, 2)
         feature_ax.scatter(x[:, 0], x[:, 1], c=colors, s=4, linewidths=0, alpha=0.8)
