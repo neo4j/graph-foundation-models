@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from priors.scm import sample_feature_and_target_nodes, sample_mlp, sample_scm_settings
+from priors.scm import sample_feature_and_target_nodes, sample_scm, sample_scm_settings
 
 
 BASE_CONFIG_PATH = Path(__file__).parents[1] / "configs" / "base.toml"
@@ -101,7 +101,7 @@ class TableGenerator:
         num_train = round(num_rows * random.uniform(*self.train_share_range))
         while True:
             settings = sample_scm_settings(num_features, **self.scm_config)
-            mlp = sample_mlp(settings)
+            scm = sample_scm(settings)
             causes = sample_causes(
                 num_rows,
                 settings["num_causes"],
@@ -109,7 +109,7 @@ class TableGenerator:
                 settings["cause_stats"],
                 self.max_mixed_skip_prob,
             )
-            nodes = mlp(causes, aggregate)
+            nodes = scm(causes, aggregate)
             feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
             if not nodes.isfinite().all():
                 continue

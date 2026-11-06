@@ -25,6 +25,10 @@ activations = ["LeakyReLU", "ELU", "Identity"]
 block_wise_prob = 0.25
 max_dropout_prob = 0.5
 dropout_beta_range = [0.1, 5.0]
+skip_edges_prob = 0.5
+node_type_table_probs = { tree = 0.3, product = 0.2 }
+num_trees_range = [1, 32]
+tree_depth_range = [1, 6]
 
 [model]
 embed_dim = 128
