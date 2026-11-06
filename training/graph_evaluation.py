@@ -226,7 +226,7 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
 def evaluate(
     model: nn.Module, graphs: list[Graph], device: torch.device, seed: int = 0
 ) -> list[dict[str, object]]:
-    """The record of the model on each graph. The model sees only the node features, not the edges.
+    """The record of the model on each graph.
 
     The column IDs are drawn with a fixed seed, so the results of different steps can be compared.
     The random state of training does not change.
@@ -236,8 +236,10 @@ def evaluate(
     with torch.random.fork_rng():
         torch.manual_seed(seed)
         for graph in graphs:
-            _, x, y, _, num_train = graph
-            logits = model(x.to(device), y[:num_train].to(device))
+            _, x, y, edge_index, num_train = graph
+            logits = model(
+                x.to(device), y[:num_train].to(device), edge_index.to(device)
+            )
             probs = class_probabilities(logits, y[:num_train]).cpu()
             records.append(graph_record(graph, probs))
     return records

@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.tabular_fm import TabularFM
+from model.graph_fm import GraphFM
 from priors.generate_graph import generate_graph
 from priors.generate_table import TableGenerator
 from training.evaluation import (
@@ -52,8 +52,7 @@ def train_step(
 ) -> tuple[list[dict[str, float]], dict[str, float], list[float], float]:
     """Do one optimizer step on `batch_size` new graphs from the prior.
 
-    The model sees one graph at a time, and only its node features, not its edges. The gradients
-    of the graphs add up, and the loss of each graph is the cross-entropy over its test nodes.
+    The model sees one graph at a time. The gradients of the graphs add up, and the loss of each graph is the cross-entropy over its test nodes.
     Return the metrics of each graph, the gradient norms before clipping, the gradient norm
     of each graph, and the seconds spent to generate the graphs.
     """
@@ -64,9 +63,11 @@ def train_step(
     generation_seconds = 0.0
     for _ in range(batch_size):
         start = time.perf_counter()
-        x, y, _, num_train, settings = generate_graph(table_generator, graph_config)
+        x, y, edge_index, num_train, settings = generate_graph(
+            table_generator, graph_config
+        )
         generation_seconds += time.perf_counter() - start
-        logits = model(x.to(device), y[:num_train].to(device))
+        logits = model(x.to(device), y[:num_train].to(device), edge_index.to(device))
         loss = F.cross_entropy(logits, y[num_train:].to(device))
         if not loss.isfinite():
             raise RuntimeError(
@@ -128,7 +129,7 @@ if __name__ == "__main__":
             logger.info(f"baseline {model_name}")
             log_evaluation(name, model_name, 0, records, records_path)
 
-    model = TabularFM(
+    model = GraphFM(
         max_classes=data_config["table"]["max_classes"], **config["model"]
     ).to(device)
     optimizer = torch.optim.AdamW(
@@ -173,9 +174,9 @@ if __name__ == "__main__":
             )
             for name, graphs in validation_sets.items():
                 records = evaluate(model, graphs, device)
-                log_evaluation(name, "tabular_fm", step, records, records_path)
+                log_evaluation(name, "graph_fm", step, records, records_path)
             interval_metrics, interval_grad_norms = [], []
             interval_graph_grad_norms = []
         if step == train_config["num_steps"] // 2:
-            torch.save(model.state_dict(), run_dir / f"tabular_fm_step{step}.pt")
-    torch.save(model.state_dict(), run_dir / "tabular_fm.pt")
+            torch.save(model.state_dict(), run_dir / f"graph_fm_step{step}.pt")
+    torch.save(model.state_dict(), run_dir / "graph_fm.pt")
