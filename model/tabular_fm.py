@@ -1,5 +1,21 @@
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
+
+
+ROW_CHUNK = 4096
+
+
+def map_row_chunks(
+    function: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, dim: int = 0
+) -> torch.Tensor:
+    """Apply `function` to chunks of at most ROW_CHUNK rows of `x` along `dim`, and concatenate the results along `dim`.
+
+    The rows must be independent in `function`. The results are the same as with one chunk,
+    but only one chunk of activations is in memory at a time.
+    """
+    return torch.cat([function(chunk) for chunk in x.split(ROW_CHUNK, dim)], dim)
 
 
 class CellEmbedding(nn.Module):
@@ -65,7 +81,7 @@ class InducedSelfAttentionBlock(nn.Module):
     """ISAB in Set Transformer.
 
     Learnable inducing vectors first attend to the train items of each set, which gives a
-    summary of the set. Then all items attend to this summary. O(num_items) time.
+    summary of the set. Then all items attend to this summary, in chunks of items. O(num_items) time.
     """
 
     def __init__(self, embed_dim: int, num_heads: int, num_inducing: int):
@@ -83,7 +99,7 @@ class InducedSelfAttentionBlock(nn.Module):
         """
         inducing_vectors = self.inducing_vectors.expand(len(x), -1, -1)
         summary = self.summarize(inducing_vectors, x[:, :num_train])
-        return self.broadcast(x, summary)
+        return map_row_chunks(lambda chunk: self.broadcast(chunk, summary), x, dim=1)
 
 
 class ColumnEncoder(nn.Module):
@@ -114,6 +130,7 @@ class RowEncoder(nn.Module):
 
     Each column gets a random ID to avoid feature collapse.
     The outputs of the [CLS] tokens are normalized and concatenated into one embedding per row.
+    The rows are encoded in chunks.
     """
 
     def __init__(
@@ -150,7 +167,10 @@ class RowEncoder(nn.Module):
 
         Return the row embeddings, of shape (num_rows, num_cls_tokens * embed_dim).
         """
-        embeddings = self.add_column_ids(embeddings)
+        return map_row_chunks(self.encode_rows, self.add_column_ids(embeddings))
+
+    def encode_rows(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Turn the cell embeddings with column IDs (num_rows, num_columns, embed_dim) into row embeddings (num_rows, num_cls_tokens * embed_dim)."""
         cls_tokens = self.cls_tokens.expand(len(embeddings), -1, -1)
         tokens = torch.cat([cls_tokens, embeddings], dim=1)
         for block in self.blocks:
