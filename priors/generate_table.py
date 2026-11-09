@@ -63,7 +63,9 @@ class TableGenerator:
 
     def sample_num_rows(self) -> int:
         """A number of rows, log-uniform in [min_rows, max_rows]."""
-        return round(math.exp(random.uniform(math.log(self.min_rows), math.log(self.max_rows))))
+        return round(
+            math.exp(random.uniform(math.log(self.min_rows), math.log(self.max_rows)))
+        )
 
     @torch.no_grad()
     def generate(
@@ -71,7 +73,7 @@ class TableGenerator:
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
         num_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
-        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,), 
+        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,),
         hidden values (num_rows, num_hidden), num_train and the settings of the SCM.
 
         The first `num_train` rows are the train rows, and the others are the test rows. Without
@@ -79,7 +81,8 @@ class TableGenerator:
         uniform in [min_features, max_features], and the train share is uniform in
         `train_share_range`. A new SCM is sampled until the table is valid.
 
-        A table is not valid if it has values that are not finite, only constant features, or,
+        A table is not valid if it has values that are not finite, before or after the features
+        and hidden values are clipped and standardized, only constant features, or,
         for classification, no row order where the train and test rows have the same classes.
         Some features become categorical. Then all features have their outliers clipped, are
         standardized and are shuffled, and constant features are dropped. The target becomes
@@ -110,28 +113,39 @@ class TableGenerator:
                 self.max_mixed_skip_prob,
             )
             nodes = scm(causes, aggregate)
-            feature_nodes, target_node = sample_feature_and_target_nodes(nodes.shape[1], num_features)
+            feature_nodes, target_node = sample_feature_and_target_nodes(
+                nodes.shape[1], num_features
+            )
             if not nodes.isfinite().all():
                 continue
             is_hidden = torch.ones(nodes.shape[1], dtype=torch.bool)
             is_hidden[feature_nodes] = False
             is_hidden[target_node] = False
-            x, y, z = nodes[:, feature_nodes], nodes[:, target_node], nodes[:, is_hidden]
+            x, y, z = (
+                nodes[:, feature_nodes],
+                nodes[:, target_node],
+                nodes[:, is_hidden],
+            )
             z = _standardize(_clip_outliers(z))
             _categorize_features(
-                x, self.categorical_table_prob, self.num_categories_gamma, self.category_ordered_prob
+                x,
+                self.categorical_table_prob,
+                self.num_categories_gamma,
+                self.category_ordered_prob,
             )
             x = _standardize(_clip_outliers(x))
             x = x[:, torch.randperm(num_features)]
             # drop constant features
             x = x[:, (x != x[0]).any(dim=0)]
-            if x.shape[1] == 0:
+            if x.shape[1] == 0 or not (x.isfinite().all() and z.isfinite().all()):
                 continue
             if self.regression:
                 return x, _standardize(y), z, num_train, settings
             y = _targets_to_classes(y, self.max_classes, self.class_ordered_prob)
             # for graphs, if the row order is invalid (i.e some class missing in test), simple drop everything and try again from scratch
-            order = _valid_row_order(y, num_train, num_attempts=0 if aggregate is not None else 10)
+            order = _valid_row_order(
+                y, num_train, num_attempts=0 if aggregate is not None else 10
+            )
             if order is not None:
                 return x[order], y[order], z[order], num_train, settings
 
@@ -153,8 +167,7 @@ def _zipf_column(num_rows: int) -> torch.Tensor:
 def _mixed_column(
     num_rows: int, mean: float, std: float, skip_probs: tuple[float, float, float]
 ) -> torch.Tensor:
-    """A normal, categorical, Zipf or uniform column.
-    """
+    """A normal, categorical, Zipf or uniform column."""
     if random.random() > skip_probs[0]:
         return torch.randn(num_rows) * std + mean
     if random.random() > skip_probs[1]:
@@ -165,7 +178,11 @@ def _mixed_column(
 
 
 def sample_causes(
-    num_rows: int, num_causes: int, mode: str, cause_stats: bool, max_mixed_skip_prob: float
+    num_rows: int,
+    num_causes: int,
+    mode: str,
+    cause_stats: bool,
+    max_mixed_skip_prob: float,
 ) -> torch.Tensor:
     """Sample the input causes of the SCM, of shape (num_rows, num_causes).
 
@@ -183,12 +200,20 @@ def sample_causes(
         mean, std = torch.zeros(num_causes), torch.ones(num_causes)
     mixed_skip_probs = tuple(random.uniform(0, max_mixed_skip_prob) for _ in range(3))
     # all columns Normal, all columns Uniform, or mixed
-    skip_probs = {"normal": (0.0, 0.0, 0.0), "uniform": (1.0, 1.0, 1.0), "mixed": mixed_skip_probs}[mode]
-    columns = [_mixed_column(num_rows, mean[i], std[i], skip_probs) for i in range(num_causes)]
+    skip_probs = {
+        "normal": (0.0, 0.0, 0.0),
+        "uniform": (1.0, 1.0, 1.0),
+        "mixed": mixed_skip_probs,
+    }[mode]
+    columns = [
+        _mixed_column(num_rows, mean[i], std[i], skip_probs) for i in range(num_causes)
+    ]
     return torch.stack(columns, dim=1)
 
 
-def _to_classes(values: torch.Tensor, num_classes: int, by_rank: bool, ordered_prob: float) -> torch.Tensor:
+def _to_classes(
+    values: torch.Tensor, num_classes: int, by_rank: bool, ordered_prob: float
+) -> torch.Tensor:
     """Cut a column of values into at most `num_classes` classes, labelled 0, 1, ...
 
     The cut points are the values of random rows (`by_rank`), or N(0, 1) draws on the
@@ -221,14 +246,25 @@ def _categorize_features(
         column_prob = random.random()
         for j in range(x.shape[1]):
             if random.random() < column_prob:
-                num_categories = max(2, round(random.gammavariate(*num_categories_gamma)))
-                x[:, j] = _to_classes(x[:, j], num_categories, by_rank=True, ordered_prob=category_ordered_prob)
+                num_categories = max(
+                    2, round(random.gammavariate(*num_categories_gamma))
+                )
+                x[:, j] = _to_classes(
+                    x[:, j],
+                    num_categories,
+                    by_rank=True,
+                    ordered_prob=category_ordered_prob,
+                )
 
 
-def _targets_to_classes(y: torch.Tensor, max_classes: int, class_ordered_prob: float) -> torch.Tensor:
+def _targets_to_classes(
+    y: torch.Tensor, max_classes: int, class_ordered_prob: float
+) -> torch.Tensor:
     """Turn the target into class labels: 2 classes, or 2 to `max_classes` classes, each with probability 0.5."""
     num_classes = 2 if random.random() < 0.5 else random.randint(2, max_classes)
-    return _to_classes(y, num_classes, by_rank=random.random() < 0.5, ordered_prob=class_ordered_prob)
+    return _to_classes(
+        y, num_classes, by_rank=random.random() < 0.5, ordered_prob=class_ordered_prob
+    )
 
 
 def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:
@@ -252,11 +288,16 @@ def _standardize(x: torch.Tensor) -> torch.Tensor:
     return ((x - x.mean(dim=0)) / x.std(dim=0).clamp(min=1e-6)).clamp(-100, 100)
 
 
-def _valid_row_order(y: torch.Tensor, num_train: int, num_attempts: int = 10) -> torch.Tensor | None:
+def _valid_row_order(
+    y: torch.Tensor, num_train: int, num_attempts: int = 10
+) -> torch.Tensor | None:
     """A row order where the first `num_train` rows and the remaining test rows have the same classes."""
     order = torch.arange(len(y))
     for _ in range(num_attempts + 1):
-        train_classes, test_classes = y[order[:num_train]].unique(), y[order[num_train:]].unique()
+        train_classes, test_classes = (
+            y[order[:num_train]].unique(),
+            y[order[num_train:]].unique(),
+        )
         if len(train_classes) >= 2 and torch.equal(train_classes, test_classes):
             return order
         order = torch.randperm(len(y))
@@ -264,6 +305,7 @@ def _valid_row_order(y: torch.Tensor, num_train: int, num_attempts: int = 10) ->
 
 
 if __name__ == "__main__":
-
-    x, y, z, num_train, settings = TableGenerator.from_config(load_data_config()).generate()
+    x, y, z, num_train, settings = TableGenerator.from_config(
+        load_data_config()
+    ).generate()
     print(x.shape, y.shape, z.shape, num_train, settings)

@@ -8,6 +8,7 @@ from scipy.stats import truncnorm
 
 class GaussianNoise(torch.nn.Module):
     """Add zero-mean Gaussian noise with one std per node."""
+
     # Possibly remove - redundant?
 
     def __init__(self, std: torch.Tensor):
@@ -21,7 +22,9 @@ class GaussianNoise(torch.nn.Module):
 NODE_TYPES = ("mlp", "tree", "product")
 
 
-def random_trees(x: torch.Tensor, weight: torch.Tensor, num_trees: int, depth: int) -> torch.Tensor:
+def random_trees(
+    x: torch.Tensor, weight: torch.Tensor, num_trees: int, depth: int
+) -> torch.Tensor:
     """The values of random tree ensembles on the inputs `x`, one ensemble per row of `weight`, of shape (num_rows, len(weight)).
 
     Each tree is oblivious: all splits at one depth use the same input and threshold. Node j splits
@@ -30,12 +33,16 @@ def random_trees(x: torch.Tensor, weight: torch.Tensor, num_trees: int, depth: i
     N(0, 1), and the sum over the trees is divided by sqrt(num_trees), so the values have unit variance.
     """
     num_nodes = len(weight)
-    split_inputs = torch.multinomial(weight.abs() + 1e-12, num_trees * depth, replacement=True)
+    split_inputs = torch.multinomial(
+        weight.abs() + 1e-12, num_trees * depth, replacement=True
+    )
     split_inputs = split_inputs.view(num_nodes, num_trees, depth)
     thresholds = x[torch.randint(len(x), split_inputs.shape), split_inputs]
     leaves = ((x[:, split_inputs] > thresholds) * 2 ** torch.arange(depth)).sum(dim=-1)
     leaf_values = torch.randn(num_nodes, num_trees, 2**depth)
-    values = leaf_values[torch.arange(num_nodes)[:, None], torch.arange(num_trees), leaves]
+    values = leaf_values[
+        torch.arange(num_nodes)[:, None], torch.arange(num_trees), leaves
+    ]
     return values.sum(dim=-1) / math.sqrt(num_trees)
 
 
@@ -73,12 +80,20 @@ class Layer(torch.nn.Module):
         self.tree_depth = tree_depth
         self.register_buffer("is_tree", node_types == NODE_TYPES.index("tree"))
         self.register_buffer("is_product", node_types == NODE_TYPES.index("product"))
-        self.register_buffer("partners", torch.randint(out_dim, (int(self.is_product.sum()),)))
+        self.register_buffer(
+            "partners", torch.randint(out_dim, (int(self.is_product.sum()),))
+        )
 
-    def forward(self, x: torch.Tensor, aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """The values of the nodes, of shape (num_rows, out_dim). See SCM.forward for `aggregate`."""
         hidden = self.linear(x)
-        hidden[:, self.is_tree] = random_trees(x, self.linear.weight[self.is_tree], self.num_trees, self.tree_depth)
+        hidden[:, self.is_tree] = random_trees(
+            x, self.linear.weight[self.is_tree], self.num_trees, self.tree_depth
+        )
         if aggregate is not None:
             hidden = hidden + self.neighbor_linear(aggregate(x))
         hidden = self.noise(hidden)
@@ -151,7 +166,9 @@ def _block_mask(shape: torch.Size) -> torch.Tensor:
     rows, columns = shape[0] // n_blocks, shape[1] // n_blocks
     mask = torch.zeros(shape)
     for block in range(n_blocks):
-        mask[block * rows : (block + 1) * rows, block * columns : (block + 1) * columns] = 1
+        mask[
+            block * rows : (block + 1) * rows, block * columns : (block + 1) * columns
+        ] = 1
     return mask
 
 
@@ -173,7 +190,9 @@ def _sparsify(scm: SCM, block_wise: bool, dropout_prob: float) -> None:
         . . . . x x              x . . x . .
         . . . . x x              . x . x x x
     """
-    linears = [module for module in scm.modules() if isinstance(module, torch.nn.Linear)]
+    linears = [
+        module for module in scm.modules() if isinstance(module, torch.nn.Linear)
+    ]
     for i, linear in enumerate(linears):
         if block_wise:
             mask = _block_mask(linear.weight.shape)
@@ -211,7 +230,9 @@ def sample_scm_settings(
     """
     num_hidden_layers = round(sample_tnlu(*num_hidden_layers_tnlu))
     hidden_dim = round(sample_tnlu(*hidden_dim_tnlu))
-    node_types = ["mlp"] + [name for name, prob in node_type_table_probs.items() if random.random() < prob]
+    node_types = ["mlp"] + [
+        name for name, prob in node_type_table_probs.items() if random.random() < prob
+    ]
     shares = torch.distributions.Dirichlet(torch.ones(len(node_types))).sample()
     return {
         "num_causes": round(sample_tnlu(*num_causes_tnlu)),
@@ -226,9 +247,12 @@ def sample_scm_settings(
         "init_std": sample_tnlu(*init_std_tnlu),
         "block_wise": random.random() < block_wise_prob,
         "dropout_prob": max_dropout_prob
-        * random.betavariate(random.uniform(*dropout_beta_range), random.uniform(*dropout_beta_range)),
+        * random.betavariate(
+            random.uniform(*dropout_beta_range), random.uniform(*dropout_beta_range)
+        ),
         "skip_edges": random.random() < skip_edges_prob,
-        "node_type_shares": dict.fromkeys(NODE_TYPES, 0.0) | dict(zip(node_types, shares.tolist(), strict=True)),
+        "node_type_shares": dict.fromkeys(NODE_TYPES, 0.0)
+        | dict(zip(node_types, shares.tolist(), strict=True)),
         "num_trees": round(math.exp(random.uniform(*map(math.log, num_trees_range)))),
         "tree_depth": random.randint(*tree_depth_range),
     }
@@ -243,7 +267,9 @@ def sample_scm(settings: dict[str, object]) -> SCM:
     else:
         noise_std = torch.randn(shape).abs() * settings["noise_std"]
     node_types = torch.multinomial(
-        torch.tensor(list(settings["node_type_shares"].values())), shape[0] * shape[1], replacement=True
+        torch.tensor(list(settings["node_type_shares"].values())),
+        shape[0] * shape[1],
+        replacement=True,
     ).view(shape)
     layers, in_dim = [], settings["num_causes"]
     for i in range(shape[0]):
@@ -261,11 +287,15 @@ def sample_scm(settings: dict[str, object]) -> SCM:
         in_dim = in_dim + hidden_dim if settings["skip_edges"] else hidden_dim
     scm = SCM(layers, settings["skip_edges"])
     _sample_weights(scm, std=settings["init_std"])
-    _sparsify(scm, block_wise=settings["block_wise"], dropout_prob=settings["dropout_prob"])
+    _sparsify(
+        scm, block_wise=settings["block_wise"], dropout_prob=settings["dropout_prob"]
+    )
     return scm
 
 
-def sample_feature_and_target_nodes(num_nodes: int, num_features: int) -> tuple[torch.Tensor, int]:
+def sample_feature_and_target_nodes(
+    num_nodes: int, num_features: int
+) -> tuple[torch.Tensor, int]:
     """Pick distinct nodes of the SCM for the features x_1, ..., x_k and the target y.
 
     The last node is never a feature. Each of these is true with probability 0.5: the features
@@ -283,4 +313,3 @@ def sample_feature_and_target_nodes(num_nodes: int, num_features: int) -> tuple[
     if random.random() < 0.5:
         feature_nodes = feature_nodes.sort().values
     return feature_nodes, target_node
-

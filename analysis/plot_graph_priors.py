@@ -105,7 +105,9 @@ def plot_graphs(
         2, 1, height_ratios=[0.9, 2.6 * num_grid_rows], facecolor=SURFACE
     )
     for subfigure in body.subfigures(num_grid_rows, num_grid_columns).flat:
-        x, y, edge_index, settings = sample_2d_graph(table_generator, data_config["graph"])
+        x, y, edge_index, settings = sample_2d_graph(
+            table_generator, data_config["graph"]
+        )
         colors = [CLASS_COLORS[label] for label in y.tolist()]
         feature_ax, graph_ax = subfigure.subplots(1, 2)
         feature_ax.scatter(x[:, 0], x[:, 1], c=colors, s=4, linewidths=0, alpha=0.8)
