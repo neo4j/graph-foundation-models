@@ -30,7 +30,7 @@ def settings_title(settings: dict[str, object], num_classes: int) -> str:
         else f"dropout {settings['dropout_prob']:.2f}"
     )
     return (
-        f"{settings['activation'].__name__}, {settings['num_hidden_layers']}x{settings['hidden_dim']}, {settings['cause_modes']} causes\n"
+        f"{settings['activation'].__name__}, {settings['dag']['dag_type']} DAG, {len(settings['parents'])} variables, {settings['cause_modes']} causes\n"
         f"w std {settings['init_std']:.2g}, {sparsity}, {num_classes} classes"
     )
 

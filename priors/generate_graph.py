@@ -6,17 +6,13 @@ import torch
 from torch_geometric.utils import remove_self_loops, to_undirected
 
 from priors.generate_table import BASE_CONFIG_PATH, TableGenerator, load_data_config
+from priors.utils import log_uniform
 
 
 GRAPH_BASE_CONFIG_PATH = BASE_CONFIG_PATH.with_name("graph_base.toml")
 COVARIATE_GRAPH_TYPES = ("dc_sbm", "spatial")
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
-
-
-def _log_uniform(low: float, high: float) -> float:
-    """Sample a value from a log-uniform distribution on [low, high]."""
-    return math.exp(random.uniform(math.log(low), math.log(high)))
 
 
 def sample_graph_settings(
@@ -51,7 +47,7 @@ def sample_graph_settings(
     graph_type = random.choice(graph_types)
     settings = {
         "graph_type": graph_type,
-        "avg_degree": _log_uniform(*avg_degree_range),
+        "avg_degree": log_uniform(*avg_degree_range),
         "covariate": graph_type in COVARIATE_GRAPH_TYPES
         and random.random() < covariate_prob,
     }
@@ -62,7 +58,7 @@ def sample_graph_settings(
         shares = torch.distributions.Dirichlet(torch.ones(len(sources))).sample()
         settings["covariate_shares"] = dict(zip(sources, shares.tolist(), strict=True))
     elif random.random() < neighbor_prob:
-        settings["neighbor_strength"] = _log_uniform(*neighbor_strength_range)
+        settings["neighbor_strength"] = log_uniform(*neighbor_strength_range)
         shares = torch.distributions.Dirichlet(torch.ones(len(aggregators))).sample()
         settings["aggregator_shares"] = dict(
             zip(aggregators, shares.tolist(), strict=True)
@@ -71,17 +67,17 @@ def sample_graph_settings(
         settings["neighbor_strength"] = 0.0
     if settings["graph_type"] == "dc_sbm":
         settings["num_blocks"] = random.randint(*num_blocks_range)
-        settings["block_size_concentration"] = _log_uniform(
+        settings["block_size_concentration"] = log_uniform(
             *block_size_concentration_range
         )
-        settings["in_out_ratio"] = _log_uniform(*in_out_ratio_range)
+        settings["in_out_ratio"] = log_uniform(*in_out_ratio_range)
         settings["degree_shape"] = (
-            _log_uniform(*degree_shape_range)
+            log_uniform(*degree_shape_range)
             if random.random() < degree_corrected_prob
             else None
         )
     if settings["graph_type"] == "small_world":
-        settings["rewire_prob"] = _log_uniform(*rewire_prob_range)
+        settings["rewire_prob"] = log_uniform(*rewire_prob_range)
     if settings["graph_type"] == "spatial":
         if not settings["covariate"]:
             settings["num_dims"] = random.randint(*spatial_dims_range)

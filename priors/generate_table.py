@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from priors.scm import sample_feature_and_target_nodes, sample_scm, sample_scm_settings
+from priors.scm import (
+    sample_feature_and_target_units,
+    sample_scm,
+    sample_scm_settings,
+)
 
 
 BASE_CONFIG_PATH = Path(__file__).parents[1] / "configs" / "base.toml"
@@ -90,11 +94,11 @@ class TableGenerator:
 
         With `aggregate`, the rows are the nodes of a graph, and `aggregate` gives the
         aggregated values of the neighbors of each row.
-        Each row depends on its neighbors in the SCM (see MLP).
+        Each row depends on its neighbors in the SCM (see Variable).
         The row order must then stay the same, so the table is valid only if the first `num_train`
         rows and the test rows have the same classes.
 
-        The hidden values are the SCM nodes that are neither features nor the target. They are
+        The hidden values are the SCM units that are neither features nor the target. They are
         not part of the table. They are supposed to be used to generate
         a graph topology that is "intertwined" with the node features (through the SCM).
         """
@@ -112,19 +116,19 @@ class TableGenerator:
                 settings["cause_stats"],
                 self.max_mixed_skip_prob,
             )
-            nodes = scm(causes, aggregate)
-            feature_nodes, target_node = sample_feature_and_target_nodes(
-                nodes.shape[1], num_features
+            units = scm(causes, aggregate)
+            feature_units, target_unit = sample_feature_and_target_units(
+                units.shape[1], num_features
             )
-            if not nodes.isfinite().all():
+            if not units.isfinite().all():
                 continue
-            is_hidden = torch.ones(nodes.shape[1], dtype=torch.bool)
-            is_hidden[feature_nodes] = False
-            is_hidden[target_node] = False
+            is_hidden = torch.ones(units.shape[1], dtype=torch.bool)
+            is_hidden[feature_units] = False
+            is_hidden[target_unit] = False
             x, y, z = (
-                nodes[:, feature_nodes],
-                nodes[:, target_node],
-                nodes[:, is_hidden],
+                units[:, feature_units],
+                units[:, target_unit],
+                units[:, is_hidden],
             )
             z = _standardize(_clip_outliers(z))
             _categorize_features(
