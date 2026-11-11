@@ -8,7 +8,6 @@ import numpy as np
 import torch
 
 from priors.scm import (
-    sample_feature_and_target_units,
     sample_feature_units,
     sample_scm,
     sample_scm_settings,
@@ -42,6 +41,9 @@ class TableGenerator:
         regression: bool,
         train_share_range: list[float],
         root_features_prob: float,
+        contiguous_features_prob: float,
+        sorted_features_prob: float,
+        two_classes_prob: float,
         categorical_table_prob: float,
         num_categories_gamma: list[float],
         category_ordered_prob: float,
@@ -57,6 +59,9 @@ class TableGenerator:
         self.regression = regression
         self.train_share_range = train_share_range
         self.root_features_prob = root_features_prob
+        self.contiguous_features_prob = contiguous_features_prob
+        self.sorted_features_prob = sorted_features_prob
+        self.two_classes_prob = two_classes_prob
         self.categorical_table_prob = categorical_table_prob
         self.num_categories_gamma = num_categories_gamma
         self.category_ordered_prob = category_ordered_prob
@@ -90,15 +95,18 @@ class TableGenerator:
         `train_share_range`. A new SCM is sampled until the table is valid.
 
         A table is not valid if it has values that are not finite, before or after the features
-        and hidden values are clipped and standardized, only constant features, or,
-        for classification, no row order where the train and test rows have the same classes.
+        and hidden values are clipped and standardized, only constant features, a constant
+        regression target, or, for classification, no row order where the train and test rows
+        have the same classes.
         Each try samples new classes, categorical features and groups, and a new SCM.
-        The features are units of the SCM, with `root_features_prob` from the roots/causes.
-        All features have their outliers clipped, are standardized and are shuffled, and
-        constant features are dropped. The target is standardized for regression.
-        For classification, the number of classes and the groups that form them are sampled
-        first, and the target comes from a converter inside the SCM (see convert_to_groups):
-        thresholds on one unit, the nearest of random centers, or a softmax of several units.
+        The features are units of the SCM, with `root_features_prob` from the roots/causes
+        (see sample_feature_units). All features have their outliers clipped, are standardized
+        and are shuffled, and constant features are dropped. The target comes from a converter
+        inside the SCM (see SCM). For regression, it is the value of one unit, standardized.
+        For classification, the number of classes (2 with `two_classes_prob`) and the groups
+        that form them are sampled first, and the converter gives the classes (see
+        convert_to_groups): thresholds on one unit, the nearest of random centers, or a softmax
+        of several units.
         The categorical features and their groups are also sampled first, and each comes from a
         converter in the same way. The categories of a feature are its codes 0, 1, ...
         The features and the target are never inputs of a converter to avoid leakage in terms of trivial correlation.
@@ -123,7 +131,8 @@ class TableGenerator:
                 None
                 if self.regression
                 else sample_class_groups(
-                    _sample_num_classes(self.max_classes), *group_args
+                    _sample_num_classes(self.max_classes, self.two_classes_prob),
+                    *group_args,
                 )
             )
             feature_groups = [
@@ -147,7 +156,7 @@ class TableGenerator:
                 settings["num_anchor_rows"],
                 settings["anchor_noise"],
             )
-            values, classes = scm(causes, aggregate)
+            values, outputs = scm(causes, aggregate)
             is_root = torch.arange(values.shape[1]) < settings["num_causes"]
             is_hidden = ~is_root & ~scm.converter_units()
             candidates = is_hidden.clone()
@@ -157,22 +166,19 @@ class TableGenerator:
             feature_converters = [
                 k for k, c in enumerate(settings["converters"]) if not c["target"]
             ]
-            num_unit_features = num_features - len(feature_converters)
-            if self.regression:
-                feature_units, target_unit = sample_feature_and_target_units(
-                    candidates, num_unit_features
-                )
-                y = values[:, target_unit]
-                is_hidden[target_unit] = False
-            else:
-                feature_units = sample_feature_units(candidates, num_unit_features)
-                y = classes[0]
-            if not values.isfinite().all():
+            feature_units = sample_feature_units(
+                candidates,
+                num_features - len(feature_converters),
+                self.contiguous_features_prob,
+                self.sorted_features_prob,
+            )
+            y = outputs[0]
+            if not values.isfinite().all() or (self.regression and y.std() < 1e-6):
                 continue
             is_hidden[feature_units] = False
             x = torch.cat(
                 [values[:, feature_units]]
-                + [classes[k][:, None].float() for k in feature_converters],
+                + [outputs[k][:, None].float() for k in feature_converters],
                 dim=1,
             )
             z = standardize(_clip_outliers(values[:, is_hidden]))
@@ -291,9 +297,9 @@ def _sample_feature_categories(
     ]
 
 
-def _sample_num_classes(max_classes: int) -> int:
-    """A number of classes: 2, or uniform in [2, `max_classes`], each with probability 0.5."""
-    return 2 if random.random() < 0.5 else random.randint(2, max_classes)
+def _sample_num_classes(max_classes: int, two_classes_prob: float) -> int:
+    """A number of classes: 2 with `two_classes_prob`, and otherwise uniform in [2, `max_classes`]."""
+    return 2 if random.random() < two_classes_prob else random.randint(2, max_classes)
 
 
 def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:

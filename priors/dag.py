@@ -12,6 +12,7 @@ def sample_dag_settings(
     num_variables_range: list[int],
     cauchy_offset: float,
     redirection_gamma: list[float],
+    reverse_prob: float,
     union_prob: float,
     union_num_dags_range: list[int],
 ) -> list[dict[str, object]]:
@@ -33,6 +34,7 @@ def sample_dag_settings(
             num_variables_range,
             cauchy_offset,
             redirection_gamma,
+            reverse_prob,
         )
         for _ in range(num_dags)
     ]
@@ -45,13 +47,13 @@ def _sample_one_dag_settings(
     num_variables_range: list[int],
     cauchy_offset: float,
     redirection_gamma: list[float],
+    reverse_prob: float,
 ) -> dict[str, object]:
     """Sample the settings of one DAG. The DAG type is uniform over `dag_types`:
 
     - layered: a root and a chain of layers, as a MLP SCM. The number of layers is TNLU, and the layers have skip edges with `skip_edges_prob`.
     - cauchy.
-    - growing_network: Growing network with redirection. The redirection probability is Gamma(shape, rate) with `redirection_gamma` = [shape, rate], at most 1. The edges are reversed with probability 0.5.
-    # TODO 0.5 is too high.
+    - growing_network: Growing network with redirection. The redirection probability is Gamma(shape, rate) with `redirection_gamma` = [shape, rate], at most 1. The edges are reversed with `reverse_prob`.
 
     The number of variables of a cauchy or growing_network DAG is log-uniform in
     `num_variables_range`.
@@ -71,7 +73,7 @@ def _sample_one_dag_settings(
     if dag_type == "growing_network":
         shape, rate = redirection_gamma
         settings["redirection_prob"] = min(1.0, random.gammavariate(shape, 1 / rate))
-        settings["reverse"] = random.random() < 0.5
+        settings["reverse"] = random.random() < reverse_prob
     return settings
 
 
