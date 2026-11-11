@@ -9,6 +9,7 @@ import torch
 
 from priors.scm import (
     sample_feature_and_target_units,
+    sample_feature_units,
     sample_scm,
     sample_scm_settings,
 )
@@ -91,6 +92,11 @@ class TableGenerator:
         Some features become categorical. Then all features have their outliers clipped, are
         standardized and are shuffled, and constant features are dropped. The target becomes
         class labels, or is standardized for regression.
+        For classification, the number of classes is sampled first, and the target comes from a
+        cut of one unit after the SCM, or from a converter inside the SCM. The categorical
+        features and their numbers of categories are also sampled first. Each comes from a
+        converter inside the SCM, or from a cut of one feature unit after the SCM.
+        The features and the target are never inputs of a converter to avoid leakage in terms of trivial correlation.
 
         With `aggregate`, the rows are the nodes of a graph, and `aggregate` gives the
         aggregated values of the neighbors of each row.
@@ -106,8 +112,14 @@ class TableGenerator:
             num_rows = self.sample_num_rows()
         num_features = random.randint(self.min_features, self.max_features)
         num_train = round(num_rows * random.uniform(*self.train_share_range))
+        num_classes = None if self.regression else _sample_num_classes(self.max_classes)
+        feature_categories = _sample_feature_categories(
+            num_features, self.categorical_table_prob, self.num_categories_gamma
+        )
         while True:
-            settings = sample_scm_settings(num_features, **self.scm_config)
+            settings = sample_scm_settings(
+                num_features, num_classes, feature_categories, **self.scm_config
+            )
             scm = sample_scm(settings)
             causes = sample_causes(
                 num_rows,
@@ -116,27 +128,43 @@ class TableGenerator:
                 settings["cause_stats"],
                 self.max_mixed_skip_prob,
             )
-            units = scm(causes, aggregate)
-            feature_units, target_unit = sample_feature_and_target_units(
-                units.shape[1], num_features
-            )
+            units, classes = scm(causes, aggregate)
+            converters = settings["converters"]
+            is_hidden = torch.ones(units.shape[1], dtype=torch.bool)
+            for converter in converters:
+                start = converter["first_unit"]
+                is_hidden[start : start + converter["width"]] = False
+            candidates = is_hidden.nonzero().flatten()
+            feature_converters = [
+                k for k, c in enumerate(converters) if not c["target"]
+            ]
+            num_unit_features = num_features - len(feature_converters)
+            has_target_converter = bool(converters) and converters[0]["target"]
+            if has_target_converter:
+                feature_units = sample_feature_units(candidates, num_unit_features)
+                y = classes[0]
+            else:
+                feature_units, target_unit = sample_feature_and_target_units(
+                    candidates, num_unit_features
+                )
+                y = units[:, target_unit]
+                is_hidden[target_unit] = False
             if not units.isfinite().all():
                 continue
-            is_hidden = torch.ones(units.shape[1], dtype=torch.bool)
             is_hidden[feature_units] = False
-            is_hidden[target_unit] = False
-            x, y, z = (
-                units[:, feature_units],
-                units[:, target_unit],
-                units[:, is_hidden],
+            x = torch.cat(
+                [units[:, feature_units]]
+                + [classes[k][:, None].float() for k in feature_converters],
+                dim=1,
             )
-            z = _standardize(_clip_outliers(z))
-            _categorize_features(
-                x,
-                self.categorical_table_prob,
-                self.num_categories_gamma,
-                self.category_ordered_prob,
+            z = _standardize(_clip_outliers(units[:, is_hidden]))
+            column_categories = _column_categories(
+                feature_categories,
+                {converters[k]["feature"] for k in feature_converters},
+                num_unit_features,
+                num_features,
             )
+            _categorize_features(x, column_categories, self.category_ordered_prob)
             x = _standardize(_clip_outliers(x))
             x = x[:, torch.randperm(num_features)]
             # drop constant features
@@ -145,7 +173,8 @@ class TableGenerator:
                 continue
             if self.regression:
                 return x, _standardize(y), z, num_train, settings
-            y = _targets_to_classes(y, self.max_classes, self.class_ordered_prob)
+            if not has_target_converter:
+                y = _targets_to_classes(y, num_classes, self.class_ordered_prob)
             # for graphs, if the row order is invalid (i.e some class missing in test), simple drop everything and try again from scratch
             order = _valid_row_order(
                 y, num_train, num_attempts=0 if aggregate is not None else 10
@@ -236,36 +265,66 @@ def _to_classes(
     return torch.randperm(num_labels)[labels]
 
 
-def _categorize_features(
-    x: torch.Tensor,
-    categorical_table_prob: float,
-    num_categories_gamma: list[float],
-    category_ordered_prob: float,
-) -> None:
-    """With probability `categorical_table_prob`, turn a random share of the feature columns into category labels, in place.
+def _sample_feature_categories(
+    num_features: int, categorical_table_prob: float, num_categories_gamma: list[float]
+) -> list[int]:
+    """The number of categories of each categorical feature.
 
-    Each chosen column gets max(2, round(Gamma(*num_categories_gamma))) categories, cut by rank.
+    With probability `categorical_table_prob`, each of the `num_features` features is
+    categorical with a probability that is uniform in [0, 1], and has
+    max(2, round(Gamma(*num_categories_gamma))) categories. Otherwise, no feature is categorical.
     """
-    if random.random() < categorical_table_prob:
-        column_prob = random.random()
-        for j in range(x.shape[1]):
-            if random.random() < column_prob:
-                num_categories = max(
-                    2, round(random.gammavariate(*num_categories_gamma))
-                )
-                x[:, j] = _to_classes(
-                    x[:, j],
-                    num_categories,
-                    by_rank=True,
-                    ordered_prob=category_ordered_prob,
-                )
+    if random.random() >= categorical_table_prob:
+        return []
+    column_prob = random.random()
+    return [
+        max(2, round(random.gammavariate(*num_categories_gamma)))
+        for _ in range(num_features)
+        if random.random() < column_prob
+    ]
+
+
+def _column_categories(
+    feature_categories: list[int],
+    converted: set[int],
+    num_unit_features: int,
+    num_features: int,
+) -> list[int]:
+    """The number of categories of each feature column for the cuts after the SCM, 0 if no cut.
+
+    The categorical features that are not `converted` get random columns among the first
+    `num_unit_features`, which are units. The other columns come from converters, so they are
+    already categories.
+    """
+    cut_categories = [n for j, n in enumerate(feature_categories) if j not in converted]
+    column_categories = [0] * num_features
+    for j, n in zip(
+        torch.randperm(num_unit_features).tolist(), cut_categories, strict=False
+    ):
+        column_categories[j] = n
+    return column_categories
+
+
+def _categorize_features(
+    x: torch.Tensor, num_categories: list[int], category_ordered_prob: float
+) -> None:
+    """Cut each feature column j with num_categories[j] > 0 into that many categories, by rank, in place."""
+    for j, n in enumerate(num_categories):
+        if n > 0:
+            x[:, j] = _to_classes(
+                x[:, j], n, by_rank=True, ordered_prob=category_ordered_prob
+            )
+
+
+def _sample_num_classes(max_classes: int) -> int:
+    """A number of classes: 2, or uniform in [2, `max_classes`], each with probability 0.5."""
+    return 2 if random.random() < 0.5 else random.randint(2, max_classes)
 
 
 def _targets_to_classes(
-    y: torch.Tensor, max_classes: int, class_ordered_prob: float
+    y: torch.Tensor, num_classes: int, class_ordered_prob: float
 ) -> torch.Tensor:
-    """Turn the target into class labels: 2 classes, or 2 to `max_classes` classes, each with probability 0.5."""
-    num_classes = 2 if random.random() < 0.5 else random.randint(2, max_classes)
+    """Cut the target into at most `num_classes` class labels, by rank or by N(0, 1) cuts with probability 0.5 each."""
     return _to_classes(
         y, num_classes, by_rank=random.random() < 0.5, ordered_prob=class_ordered_prob
     )
