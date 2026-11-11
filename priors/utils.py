@@ -38,6 +38,34 @@ def sample_tnlu(
     return lower_bound + trunc_norm_log_uniform(min_mean, max_mean).rvs(size)
 
 
+def sample_class_groups(
+    num_classes: int,
+    concentration_range: list[float],
+    merge_groups_prob: float,
+    ordered: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The shares of the groups that form `num_classes` classes, and the class of each group.
+
+    A converter first makes groups, and a class is the union of its groups. With
+    `merge_groups_prob`, there are num_classes + uniform in [1, num_classes] groups, assigned to
+    the classes at random so that no class is empty. Otherwise, group k is class k if
+    `ordered`, and a random class if not, so that the codes of a categorical feature do or do
+    not follow the order of its groups. The group shares are from a symmetric Dirichlet with a
+    log-uniform concentration in `concentration_range`: a small concentration gives skewed
+    shares, a large one balanced shares.
+    """
+    num_groups = num_classes
+    classes = torch.arange(num_classes) if ordered else torch.randperm(num_classes)
+    if random.random() < merge_groups_prob:
+        num_groups += random.randint(1, num_classes)
+        extra = torch.randint(num_classes, (num_groups - num_classes,))
+        classes = torch.cat([torch.randperm(num_classes), extra])[
+            torch.randperm(num_groups)
+        ]
+    concentration = torch.full((num_groups,), log_uniform(*concentration_range))
+    return torch.distributions.Dirichlet(concentration).sample(), classes
+
+
 def standardize(x: torch.Tensor) -> torch.Tensor:
     """Scale each column to mean 0 and std 1, and clip the result to [-100, 100]."""
     return ((x - x.mean(dim=0)) / x.std(dim=0).clamp(min=1e-6)).clamp(-100, 100)

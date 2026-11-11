@@ -243,26 +243,34 @@ class Variable(torch.nn.Module):
         return values
 
 
-def convert_to_classes(
-    values: torch.Tensor, num_classes: int, mode: str, softmax_scale: float
+def convert_to_groups(
+    values: torch.Tensor, shares: torch.Tensor, mode: str, softmax_scale: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The class of each row from the units `values` (num_rows, width), and the center of its class.
+    """The group of each row from the units `values` (num_rows, width), and the center of its group.
 
-    The class centers are vectors of the same width: the values of `num_classes` random rows. In
-    mode "nearest", the class of a row is the index of its nearest class center, so the classes
-    are cells around the centers. In mode "softmax", the standardized values times
-    `softmax_scale` are the logits of the classes (width = num_classes), and the class is drawn
-    from their softmax, with the Gumbel-max trick. A larger scale gives less random classes.
-    The classes are labelled 0, 1, ..., without empty classes.
+    In mode "threshold" (width 1), the groups are the bands between thresholds at the quantiles
+    of the cumulative `shares`, so group k has about shares[k] of the rows and the groups are
+    ordered. The center of a band is its median. In the other modes, the group centers are the
+    values of len(`shares`) random rows. In mode "nearest", the group of a row is the index of
+    its nearest group center, so the groups are cells around the centers. In mode "softmax",
+    the standardized values times `softmax_scale` plus the log `shares` are the logits of the
+    groups (width = number of groups), and the group is drawn from their softmax, with the
+    Gumbel-max trick. A larger scale gives less random groups.
     """
-    class_centers = values[torch.randperm(len(values))[:num_classes]]
+    if mode == "threshold":
+        cumulative = shares.cumsum(dim=0)
+        thresholds = values.flatten().quantile(cumulative[:-1])
+        groups = (values > thresholds).sum(dim=1)
+        centers = values.flatten().quantile(cumulative - shares / 2)[:, None]
+        return groups, centers[groups]
+    centers = values[torch.randperm(len(values))[: len(shares)]]
     if mode == "nearest":
-        classes = torch.cdist(values, class_centers).argmin(dim=1)
+        groups = torch.cdist(values, centers).argmin(dim=1)
     else:
         logits = (values - values.mean(dim=0)) / values.std(dim=0).clamp(min=1e-6)
         gumbel = torch.distributions.Gumbel(0.0, 1.0).sample(logits.shape)
-        classes = (softmax_scale * logits + gumbel).argmax(dim=1)
-    return classes.unique(return_inverse=True)[1], class_centers[classes]
+        groups = (softmax_scale * logits + shares.log() + gumbel).argmax(dim=1)
+    return groups, centers[groups]
 
 
 class SCM(torch.nn.Module):
@@ -271,10 +279,11 @@ class SCM(torch.nn.Module):
     Each root holds its own columns of the causes. Each other variable is a Variable that reads the
     values of its parents. With a layered DAG without skip edges, the SCM is an MLP.
 
-    Each of the `converters` turns units at ['start', 'start' + 'width') of one variable into the
-    classes of the target or the categories of a categorical feature, inside the SCM.
-    With `write_back`, these units are then replaced by the center of the class of each row, so that the children of the variable,
-    and the features and the target that come from them, depend on the class.
+    Each of the `converters` turns units at ['start', 'start' + 'width') of one variable into
+    groups (see convert_to_groups), and the groups into the classes of the target or the
+    categories of a categorical feature, inside the SCM. With `write_back`, these units are then
+    replaced by the center of the group of each row, so that the children of the variable, and
+    the features and the target that come from them, depend on the group.
     """
 
     def __init__(
@@ -317,14 +326,15 @@ class SCM(torch.nn.Module):
                     units = slice(
                         converter["start"], converter["start"] + converter["width"]
                     )
-                    classes[k], class_centers = convert_to_classes(
+                    groups, centers = convert_to_groups(
                         value[:, units],
-                        converter["num_classes"],
+                        converter["shares"],
                         converter["mode"],
                         converter["softmax_scale"],
                     )
+                    classes[k] = converter["classes"][groups]
                     if converter["write_back"]:
-                        value[:, units] = class_centers
+                        value[:, units] = centers
             values.append(value)
         return torch.cat(values[len(self.root_dims) :], dim=1), classes
 
@@ -406,23 +416,29 @@ def _sample_variable_dims(
 
 def _sample_converter(
     num_non_roots: int,
-    num_classes: int,
-    converter_modes: list[str],
+    groups: tuple[torch.Tensor, torch.Tensor],
+    mode: str,
     write_back_prob: float,
     softmax_scale_range: list[float],
 ) -> dict[str, object]:
     """Sample the settings of a converter on a uniform random variable that is not a root.
 
-    The mode is uniform over `converter_modes`. A softmax converter reads num_classes units, and
-    a nearest converter a uniform number of units in [1, num_classes]. The softmax scale is
-    log-uniform in `softmax_scale_range`. The converter writes back with `write_back_prob`.
-    `variable` counts only the variables that are not roots.
+    `groups` has the shares of the groups and the class of each group (see
+    sample_class_groups). A threshold converter reads one unit, a softmax converter one unit per
+    group, and a nearest converter a uniform number of units in [1, number of groups]. The
+    softmax scale is log-uniform in
+    `softmax_scale_range`. The converter writes back with `write_back_prob`. `variable` counts
+    only the variables that are not roots.
     """
-    mode = random.choice(converter_modes)
+    shares, classes = groups
+    num_groups = len(shares)
     return {
         "variable": random.randrange(num_non_roots),
-        "width": num_classes if mode == "softmax" else random.randint(1, num_classes),
-        "num_classes": num_classes,
+        "width": {"threshold": 1, "softmax": num_groups}.get(
+            mode, random.randint(1, num_groups)
+        ),
+        "shares": shares,
+        "classes": classes,
         "mode": mode,
         "softmax_scale": log_uniform(*softmax_scale_range),
         "write_back": random.random() < write_back_prob,
@@ -431,8 +447,8 @@ def _sample_converter(
 
 def sample_scm_settings(
     num_features: int,
-    num_classes: int | None,
-    feature_categories: list[int],
+    target_groups: tuple[torch.Tensor, torch.Tensor] | None,
+    feature_groups: list[tuple[torch.Tensor, torch.Tensor]],
     dag: dict[str, object],
     num_causes_tnlu: list[float],
     variable_dim_tnlu: list[float],
@@ -452,9 +468,8 @@ def sample_scm_settings(
     gp_lengthscale_range: list[float],
     combine_parents_prob: float,
     parent_combines: list[str],
-    target_converter_prob: float,
-    feature_converter_prob: float,
-    converter_modes: list[str],
+    target_modes: list[str],
+    category_modes: list[str],
     write_back_prob: float,
     softmax_scale_range: list[float],
 ) -> dict[str, object]:
@@ -472,11 +487,10 @@ def sample_scm_settings(
     Each variable combines its parents with a uniform choice of `parent_combines` with
     `combine_parents_prob`, and otherwise concatenates them (see Variable).
 
-    For classification (`num_classes` is not None), the target comes from a converter with
-    `target_converter_prob`, and otherwise from a cut of one unit after the SCM.
-    Categorical feature j, with feature_categories[j] categories, comes from a converter with
-    `feature_converter_prob`, and otherwise from a cut of one feature unit after the SCM.
-    The variable of each converter gets `width` more units for it.
+    For classification (`target_groups` is not None), the target comes from a uniform choice of
+    `target_modes` (see convert_to_groups). Categorical feature j, with the groups
+    feature_groups[j], comes from a converter with a uniform choice of `category_modes` in the
+    same way. The variable of each converter gets `width` more units for it.
     """
     dag_settings = sample_dag_settings(**dag)
     parents = sample_dag(dag_settings)
@@ -490,20 +504,21 @@ def sample_scm_settings(
         random.random() < shared_dim_prob,
     )
     num_non_roots = len(variable_dims) - num_roots(parents)
-    converter_args = (converter_modes, write_back_prob, softmax_scale_range)
+    converter_args = (write_back_prob, softmax_scale_range)
     converters = []
     # target converter first, if any, and then the feature converters.
-    if num_classes is not None and random.random() < target_converter_prob:
+    if target_groups is not None:
+        mode = random.choice(target_modes)
         converters.append(
-            _sample_converter(num_non_roots, num_classes, *converter_args)
+            _sample_converter(num_non_roots, target_groups, mode, *converter_args)
             | {"target": True}
         )
-    for j, num_categories in enumerate(feature_categories):
-        if random.random() < feature_converter_prob:
-            converters.append(
-                _sample_converter(num_non_roots, num_categories, *converter_args)
-                | {"target": False, "feature": j}
-            )
+    for j, groups in enumerate(feature_groups):
+        mode = random.choice(category_modes)
+        converters.append(
+            _sample_converter(num_non_roots, groups, mode, *converter_args)
+            | {"target": False, "feature": j}
+        )
     converter_dims = [0] * num_non_roots
     for converter in converters:
         # `start` is the first unit of the converter in its variable, and `first_unit` among the units of all variables that are not roots.

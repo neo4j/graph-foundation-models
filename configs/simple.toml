@@ -10,7 +10,8 @@ max_mixed_skip_prob = 0.66
 categorical_table_prob = 0.2
 num_categories_gamma = [1.0, 10.0]
 category_ordered_prob = 0.3
-class_ordered_prob = 0.0
+class_concentration_range = [0.3, 30.0]
+merge_groups_prob = 0.5
 
 
 
@@ -33,9 +34,8 @@ num_centers_range = [2, 64]
 gp_lengthscale_range = [0.2, 3.0]
 combine_parents_prob = 0.5
 parent_combines = ["sum", "product", "max", "logsumexp"]
-target_converter_prob = 0.0
-feature_converter_prob = 0.0
-converter_modes = ["nearest", "softmax"]
+target_modes = ["threshold", "nearest", "softmax"]
+category_modes = ["threshold", "nearest", "softmax"]
 write_back_prob = 0.7
 softmax_scale_range = [1.0, 10.0]
 
