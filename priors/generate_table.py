@@ -13,7 +13,7 @@ from priors.scm import (
     sample_scm,
     sample_scm_settings,
 )
-from priors.utils import sample_class_groups, standardize
+from priors.utils import log_uniform, sample_class_groups, standardize
 
 
 BASE_CONFIG_PATH = Path(__file__).parents[1] / "configs" / "base.toml"
@@ -41,7 +41,7 @@ class TableGenerator:
         max_classes: int,
         regression: bool,
         train_share_range: list[float],
-        max_mixed_skip_prob: float,
+        root_features_prob: float,
         categorical_table_prob: float,
         num_categories_gamma: list[float],
         category_ordered_prob: float,
@@ -56,7 +56,7 @@ class TableGenerator:
         self.max_classes = max_classes
         self.regression = regression
         self.train_share_range = train_share_range
-        self.max_mixed_skip_prob = max_mixed_skip_prob
+        self.root_features_prob = root_features_prob
         self.categorical_table_prob = categorical_table_prob
         self.num_categories_gamma = num_categories_gamma
         self.category_ordered_prob = category_ordered_prob
@@ -93,6 +93,7 @@ class TableGenerator:
         and hidden values are clipped and standardized, only constant features, or,
         for classification, no row order where the train and test rows have the same classes.
         Each try samples new classes, categorical features and groups, and a new SCM.
+        The features are units of the SCM, with `root_features_prob` from the roots/causes.
         All features have their outliers clipped, are standardized and are shuffled, and
         constant features are dropped. The target is standardized for regression.
         For classification, the number of classes and the groups that form them are sampled
@@ -141,40 +142,40 @@ class TableGenerator:
             scm = sample_scm(settings)
             causes = sample_causes(
                 num_rows,
-                settings["num_causes"],
-                settings["cause_modes"],
+                settings["cause_types"],
                 settings["cause_stats"],
-                self.max_mixed_skip_prob,
+                settings["num_anchor_rows"],
+                settings["anchor_noise"],
             )
-            units, classes = scm(causes, aggregate)
-            converters = settings["converters"]
-            is_hidden = torch.ones(units.shape[1], dtype=torch.bool)
-            for converter in converters:
-                start = converter["first_unit"]
-                is_hidden[start : start + converter["width"]] = False
-            candidates = is_hidden.nonzero().flatten()
+            values, classes = scm(causes, aggregate)
+            is_root = torch.arange(values.shape[1]) < settings["num_causes"]
+            is_hidden = ~is_root & ~scm.converter_units()
+            candidates = is_hidden.clone()
+            if random.random() < self.root_features_prob:
+                candidates |= is_root
+            candidates = candidates.nonzero().flatten()
             feature_converters = [
-                k for k, c in enumerate(converters) if not c["target"]
+                k for k, c in enumerate(settings["converters"]) if not c["target"]
             ]
             num_unit_features = num_features - len(feature_converters)
             if self.regression:
                 feature_units, target_unit = sample_feature_and_target_units(
                     candidates, num_unit_features
                 )
-                y = units[:, target_unit]
+                y = values[:, target_unit]
                 is_hidden[target_unit] = False
             else:
                 feature_units = sample_feature_units(candidates, num_unit_features)
                 y = classes[0]
-            if not units.isfinite().all():
+            if not values.isfinite().all():
                 continue
             is_hidden[feature_units] = False
             x = torch.cat(
-                [units[:, feature_units]]
+                [values[:, feature_units]]
                 + [classes[k][:, None].float() for k in feature_converters],
                 dim=1,
             )
-            z = standardize(_clip_outliers(units[:, is_hidden]))
+            z = standardize(_clip_outliers(values[:, is_hidden]))
             x = standardize(_clip_outliers(x))
             x = x[:, torch.randperm(num_features)]
             # drop constant features
@@ -206,51 +207,69 @@ def _zipf_column(num_rows: int) -> torch.Tensor:
     return column - column.mean()
 
 
-def _mixed_column(
-    num_rows: int, mean: float, std: float, skip_probs: tuple[float, float, float]
+def _beta_column(num_rows: int) -> torch.Tensor:
+    """A column of Beta(a, b) values in [0, 1], with a and b log-uniform in [0.3, 5]."""
+    distribution = torch.distributions.Beta(log_uniform(0.3, 5), log_uniform(0.3, 5))
+    return distribution.sample((num_rows,))
+
+
+def _lognormal_column(num_rows: int) -> torch.Tensor:
+    """A zero-mean column of log-normal values exp(N(0, s^2)), with s log-uniform in [0.2, 1]."""
+    column = torch.exp(torch.randn(num_rows) * log_uniform(0.2, 1.0))
+    return column - column.mean()
+
+
+CAUSE_COLUMNS = {
+    "uniform": torch.rand,
+    "categorical": _categorical_column,
+    "zipf": _zipf_column,
+    "beta": _beta_column,
+    "lognormal": _lognormal_column,
+}
+
+
+def _cause_columns(
+    num_rows: int, cause_types: list[str], mean: torch.Tensor, std: torch.Tensor
 ) -> torch.Tensor:
-    """A normal, categorical, Zipf or uniform column."""
-    if random.random() > skip_probs[0]:
-        return torch.randn(num_rows) * std + mean
-    if random.random() > skip_probs[1]:
-        return _categorical_column(num_rows)
-    if random.random() > skip_probs[2]:
-        return _zipf_column(num_rows)
-    return torch.rand(num_rows)
+    """Independent rows of causes, of shape (num_rows, len(cause_types)). See sample_causes."""
+    columns = [
+        torch.randn(num_rows) * std[i] + mean[i]
+        if cause_type == "normal"
+        else CAUSE_COLUMNS[cause_type](num_rows)
+        for i, cause_type in enumerate(cause_types)
+    ]
+    return torch.stack(columns, dim=1)
 
 
 def sample_causes(
     num_rows: int,
-    num_causes: int,
-    mode: str,
+    cause_types: list[str],
     cause_stats: bool,
-    max_mixed_skip_prob: float,
+    num_anchor_rows: int,
+    anchor_noise: float,
 ) -> torch.Tensor:
-    """Sample the input causes of the SCM, of shape (num_rows, num_causes).
+    """Sample the input causes of the SCM, of shape (num_rows, len(cause_types)).
 
-    In mode "normal", all columns are normal (skip_probs (0, 0, 0)). In mode "uniform", all are
-    uniform in [0, 1) (skip_probs (1, 1, 1)). In mode "mixed", each column is of a mixed type,
-    with skip probabilities uniform in [0, `max_mixed_skip_prob`].
-    Normal columns are standard, or with `cause_stats` have their own mean and std that are
-    sampled first.
+    Column i is of the type cause_types[i]: "normal", "uniform" in [0, 1), or one of
+    CAUSE_COLUMNS. Normal columns are standard, or with `cause_stats` have their own mean and
+    std that are sampled first.
+
+    With `num_anchor_rows` > 0, the rows are not independent: each row is a uniform random
+    anchor row plus Gaussian noise with std `anchor_noise` times the std of the column. So the
+    rows form clusters around the anchor rows, as with repeated entities or near duplicates.
     """
+    num_causes = len(cause_types)
     if cause_stats:
         mean = torch.randn(num_causes)
         # large mean has large std - could remove
         std = (torch.randn(num_causes) * mean).abs()
     else:
         mean, std = torch.zeros(num_causes), torch.ones(num_causes)
-    mixed_skip_probs = tuple(random.uniform(0, max_mixed_skip_prob) for _ in range(3))
-    # all columns Normal, all columns Uniform, or mixed
-    skip_probs = {
-        "normal": (0.0, 0.0, 0.0),
-        "uniform": (1.0, 1.0, 1.0),
-        "mixed": mixed_skip_probs,
-    }[mode]
-    columns = [
-        _mixed_column(num_rows, mean[i], std[i], skip_probs) for i in range(num_causes)
-    ]
-    return torch.stack(columns, dim=1)
+    if num_anchor_rows == 0:
+        return _cause_columns(num_rows, cause_types, mean, std)
+    anchors = _cause_columns(min(num_anchor_rows, num_rows), cause_types, mean, std)
+    causes = anchors[torch.randint(len(anchors), (num_rows,))]
+    return causes + torch.randn_like(causes) * anchor_noise * anchors.std(dim=0)
 
 
 def _sample_feature_categories(

@@ -1,3 +1,4 @@
+import itertools
 import math
 import random
 from collections.abc import Callable
@@ -9,19 +10,6 @@ from priors.dag import num_roots, sample_dag, sample_dag_settings
 from priors.utils import log_uniform, log_uniform_int, sample_tnlu, standardize
 
 
-class GaussianNoise(torch.nn.Module):
-    """Add zero-mean Gaussian noise with one std per unit."""
-
-    # Possibly remove - redundant?
-
-    def __init__(self, std: torch.Tensor):
-        super().__init__()
-        self.register_buffer("std", std)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + torch.randn_like(x) * self.std
-
-
 UNIT_TYPES = ("mlp", "tree", "product", "linear", "quadratic", "gp", "discretize", "em")
 PARENT_COMBINES = {
     "sum": torch.sum,
@@ -31,6 +19,18 @@ PARENT_COMBINES = {
 }
 MAX_QUADRATIC_INPUTS = 20
 NUM_GP_FREQUENCIES = 256
+ACTIVATIONS = {
+    "sin": torch.sin,
+    "abs": torch.abs,
+    "square": torch.square,
+    "step": lambda x: (x > 0).float(),
+    "rbf": lambda x: torch.exp(-x.square()),
+}
+
+
+def make_activation(name: str) -> Callable[[torch.Tensor], torch.Tensor]:
+    """The activation `name`: one of ACTIVATIONS, or a torch.nn module such as LeakyReLU."""
+    return ACTIVATIONS[name] if name in ACTIVATIONS else getattr(torch.nn, name)()
 
 
 def random_trees(
@@ -127,7 +127,7 @@ class Variable(torch.nn.Module):
     The units share one weight matrix: row j has the weights of the inputs of unit j, and
     h_j = w_j x + b_j is its linear value. Unit j is one of the UNIT_TYPES:
 
-    - mlp: activation(h_j + noise).
+    - mlp: activation(h_j + noise), with Gaussian noise of std `noise_std[j]`.
     - linear: h_j + noise.
     - tree: trees(x) + noise, with `random_trees` on its inputs.
     - product: its mlp value times the value of another random unit of the variable, its partner.
@@ -151,7 +151,7 @@ class Variable(torch.nn.Module):
         self,
         parent_dims: list[int],
         out_dim: int,
-        activation: torch.nn.Module,
+        activation: Callable[[torch.Tensor], torch.Tensor],
         noise_std: torch.Tensor,
         unit_types: torch.Tensor,
         combine: str,
@@ -163,7 +163,7 @@ class Variable(torch.nn.Module):
         super().__init__()
         self.linear = torch.nn.Linear(sum(parent_dims), out_dim)
         self.neighbor_linear = torch.nn.Linear(sum(parent_dims), out_dim, bias=False)
-        self.noise = GaussianNoise(noise_std)
+        self.register_buffer("noise_std", noise_std)
         self.activation = activation
         self.parent_dims = parent_dims
         self.combine = combine
@@ -236,7 +236,7 @@ class Variable(torch.nn.Module):
                 hidden[:, is_type] = function(hidden[:, is_type])
         if neighbor_x is not None:
             hidden = hidden + torch.nn.functional.linear(neighbor_x, neighbor_weight)
-        hidden = self.noise(hidden)
+        hidden = hidden + torch.randn_like(hidden) * self.noise_std
         is_activated = self.is_type("mlp") | self.is_type("product")
         values = torch.where(is_activated, self.activation(hidden), hidden)
         values[:, self.is_type("product")] *= values[:, self.partners]
@@ -299,13 +299,29 @@ class SCM(torch.nn.Module):
         self.parents = parents
         self.converters = converters
 
+    def variable_dims(self) -> list[int]:
+        """The number of units of each variable, roots first."""
+        return self.root_dims + [v.linear.out_features for v in self.variables]
+
+    def converter_units(self) -> torch.Tensor:
+        """Whether each unit of all variables, roots first, is a unit of a converter."""
+        offsets = [0, *itertools.accumulate(self.variable_dims())]
+        is_converter = torch.zeros(offsets[-1], dtype=torch.bool)
+        for converter in self.converters:
+            start = (
+                offsets[len(self.root_dims) + converter["variable"]]
+                + converter["start"]
+            )
+            is_converter[start : start + converter["width"]] = True
+        return is_converter
+
     def forward(
         self,
         causes: torch.Tensor,
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """The values of the units of all variables that are not roots, side by side, and the
-        classes of each converter.
+        """The values of the units of all variables, roots first, side by side, and the classes
+        of each converter.
 
         `causes` has shape (num_rows, sum(root_dims)). `self.parents` has the parents of each
         variable in `self.variables`, as indices over all variables, roots included.
@@ -336,7 +352,7 @@ class SCM(torch.nn.Module):
                     if converter["write_back"]:
                         value[:, units] = centers
             values.append(value)
-        return torch.cat(values[len(self.root_dims) :], dim=1), classes
+        return torch.cat(values, dim=1), classes
 
 
 def _sample_weights(scm: SCM, std: float) -> None:
@@ -456,6 +472,10 @@ def sample_scm_settings(
     noise_std_tnlu: list[float],
     init_std_tnlu: list[float],
     cause_modes: list[str],
+    cause_types: list[str],
+    anchor_rows_prob: float,
+    num_anchor_rows_range: list[int],
+    anchor_noise_range: list[float],
     activations: list[str],
     block_wise_prob: float,
     max_dropout_prob: float,
@@ -475,7 +495,7 @@ def sample_scm_settings(
 ) -> dict[str, object]:
     """Sample the settings of one SCM, from the [data.scm] settings of the config.
 
-    The DAG is sampled from the `dag` settings in [data.scm.dag]. The settings have
+    The DAG is sampled from the `dag` settings in [data.scm.dag] (see sample_dag). The settings have
     the parents and the number of units of each variable (see _sample_variable_dims), and the number
     of causes over all roots.
     Each unit type other than mlp is in the SCM with its probability in `unit_type_table_probs`.
@@ -486,16 +506,23 @@ def sample_scm_settings(
     `num_centers_range`, and the gp lengthscale is log-uniform in `gp_lengthscale_range`.
     Each variable combines its parents with a uniform choice of `parent_combines` with
     `combine_parents_prob`, and otherwise concatenates them (see Variable).
+    The activation is a uniform choice of `activations` (see make_activation).
+
+    The cause mode is a uniform choice of `cause_modes`: all causes are normal, all are uniform,
+    or, in mode "mixed", each cause has a type from `cause_types` with shares from a Dirichlet
+    (see sample_causes). With `anchor_rows_prob`, the rows of the causes are noisy copies of a
+    log-uniform number of anchor rows in `num_anchor_rows_range`, with a log-uniform noise in
+    `anchor_noise_range`.
 
     For classification (`target_groups` is not None), the target comes from a uniform choice of
     `target_modes` (see convert_to_groups). Categorical feature j, with the groups
     feature_groups[j], comes from a converter with a uniform choice of `category_modes` in the
     same way. The variable of each converter gets `width` more units for it.
     """
-    dag_settings = sample_dag_settings(**dag)
-    parents = sample_dag(dag_settings)
+    dags = sample_dag_settings(**dag)
+    parents = sample_dag(dags)
     while num_roots(parents) == len(parents):
-        parents = sample_dag(dag_settings)
+        parents = sample_dag(dags)
     variable_dims = _sample_variable_dims(
         parents,
         num_features,
@@ -521,16 +548,11 @@ def sample_scm_settings(
         )
     converter_dims = [0] * num_non_roots
     for converter in converters:
-        # `start` is the first unit of the converter in its variable, and `first_unit` among the units of all variables that are not roots.
         converter["start"] = converter_dims[converter["variable"]]
         converter_dims[converter["variable"]] += converter["width"]
     for i, width in enumerate(converter_dims):
         variable_dims[num_roots(parents) + i] += width
     non_root_dims = variable_dims[num_roots(parents) :]
-    for converter in converters:
-        converter["first_unit"] = (
-            sum(non_root_dims[: converter["variable"]]) + converter["start"]
-        )
     unit_types = ["mlp"] + [
         name for name, prob in unit_type_table_probs.items() if random.random() < prob
     ]
@@ -538,15 +560,32 @@ def sample_scm_settings(
     shares[[UNIT_TYPES.index(name) for name in unit_types]] = (
         torch.distributions.Dirichlet(torch.ones(len(unit_types))).sample()
     )
+    num_causes = sum(variable_dims[: num_roots(parents)])
+    cause_mode = random.choice(cause_modes)
+    if cause_mode == "mixed":
+        cause_shares = torch.distributions.Dirichlet(
+            torch.ones(len(cause_types))
+        ).sample()
+        cause_types = [
+            cause_types[i]
+            for i in torch.multinomial(cause_shares, num_causes, replacement=True)
+        ]
+    else:
+        cause_types = [cause_mode] * num_causes
     return {
-        "dag": dag_settings,
+        "dags": dags,
         "parents": parents,
         "variable_dims": variable_dims,
-        "num_causes": sum(variable_dims[: num_roots(parents)]),
+        "num_causes": num_causes,
         "converters": converters,
-        "cause_modes": random.choice(cause_modes),
+        "cause_modes": cause_mode,
+        "cause_types": cause_types,
         "cause_stats": random.random() < 0.5,
-        "activation": getattr(torch.nn, random.choice(activations)),
+        "num_anchor_rows": log_uniform_int(*num_anchor_rows_range)
+        if random.random() < anchor_rows_prob
+        else 0,
+        "anchor_noise": log_uniform(*anchor_noise_range),
+        "activation": random.choice(activations),
         "noise_std": sample_tnlu(*noise_std_tnlu),
         # Share Noise mean for nodes, True/False
         "shared_noise": random.random() < 0.5,
@@ -600,7 +639,7 @@ def sample_scm(settings: dict[str, object]) -> SCM:
         Variable(
             parent_dims=[variable_dims[parent] for parent in variable_parents],
             out_dim=out_dim,
-            activation=settings["activation"](),
+            activation=make_activation(settings["activation"]),
             noise_std=variable_noise_std,
             unit_types=variable_unit_types,
             combine=combine,
