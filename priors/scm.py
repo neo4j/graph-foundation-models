@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from priors.dag import num_roots, sample_dag, sample_dag_settings
-from priors.utils import log_uniform, sample_tnlu
+from priors.utils import log_uniform, log_uniform_int, sample_tnlu, standardize
 
 
 class GaussianNoise(torch.nn.Module):
@@ -22,7 +22,15 @@ class GaussianNoise(torch.nn.Module):
         return x + torch.randn_like(x) * self.std
 
 
-UNIT_TYPES = ("mlp", "tree", "product")
+UNIT_TYPES = ("mlp", "tree", "product", "linear", "quadratic", "gp", "discretize", "em")
+PARENT_COMBINES = {
+    "sum": torch.sum,
+    "product": torch.prod,
+    "max": torch.amax,
+    "logsumexp": torch.logsumexp,
+}
+MAX_QUADRATIC_INPUTS = 20
+NUM_GP_FREQUENCIES = 256
 
 
 def random_trees(
@@ -50,16 +58,90 @@ def random_trees(
     return values.sum(dim=-1) / math.sqrt(num_trees)
 
 
+def random_quadratic(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """The linear `values` (num_rows, num_units) of the units plus a random quadratic term of the
+    inputs `x`, of the same shape. For unit j and row r::
+
+        values[r, j] + sum over i, k of A[j, i, k] * x[r, i] * x[r, k]
+
+    The term reads at most MAX_QUADRATIC_INPUTS random inputs. The coefficients A are
+    N(0, 1 / m^2) with m inputs, so the term has about unit variance for standardized inputs.
+    """
+    x = x[:, torch.randperm(x.shape[1])[:MAX_QUADRATIC_INPUTS]]
+    m = x.shape[1]
+    coefficients = torch.randn(values.shape[1], m, m) / m
+    return values + ((x @ coefficients) * x).sum(dim=-1).T
+
+
+def random_gp(x: torch.Tensor, num_units: int, lengthscale: float) -> torch.Tensor:
+    """`num_units` random functions of the inputs `x` from a Gaussian process with a RBF kernel, of shape (num_rows, num_units).
+
+    The functions are sums of NUM_GP_FREQUENCIES random Fourier features. The kernel lengthscale
+    is `lengthscale` times sqrt(num_inputs), so it is relative to the distance between rows with
+    standardized inputs. A small lengthscale gives rough functions, a large one almost linear
+    functions. The values have unit variance.
+    """
+    frequencies = torch.randn(x.shape[1], NUM_GP_FREQUENCIES)
+    frequencies /= lengthscale * math.sqrt(x.shape[1])
+    phases = 2 * math.pi * torch.rand(NUM_GP_FREQUENCIES)
+    weights = torch.randn(NUM_GP_FREQUENCIES, num_units) * math.sqrt(
+        2 / NUM_GP_FREQUENCIES
+    )
+    return torch.cos(x @ frequencies + phases) @ weights
+
+
+def nearest_center_values(
+    x: torch.Tensor, values: torch.Tensor, num_centers: int
+) -> torch.Tensor:
+    """The `values` (num_rows, num_units) of each row's nearest center, of the same shape.
+
+    The centers are `num_centers` random rows. So the units are piecewise constant over the cells
+    around the centers in the input space `x`.
+    """
+    centers = torch.randperm(len(x))[:num_centers]
+    return values[centers][torch.cdist(x, x[centers]).argmin(dim=1)]
+
+
+def soft_center_values(
+    x: torch.Tensor, num_units: int, num_centers: int
+) -> torch.Tensor:
+    """The mean of random N(0, 1) values at `num_centers` random centers, weighted by the soft
+    assignment of each row to the centers, of shape (num_rows, num_units).
+
+    The assignment is the posterior of a Gaussian mixture, as in the E step of the EM
+    algorithm. Each center has its own width, relative to the mean squared distance of the rows
+    to their nearest center in the input space `x`. So the units are smooth bumps around the
+    centers, as in a radial basis function network.
+    """
+    centers = torch.randperm(len(x))[:num_centers]
+    widths = torch.exp(torch.randn(len(centers)) * random.random())
+    squared_distances = torch.cdist(x, x[centers]).square()
+    cell_size = squared_distances.amin(dim=1).mean().clamp(min=1e-6)
+    logits = -squared_distances / (2 * widths**2 * cell_size)
+    return torch.softmax(logits, dim=1) @ torch.randn(len(centers), num_units)
+
+
 class Variable(torch.nn.Module):
-    """A variable of the SCM: a vector of units, computed from the concatenated values of its
-    parents.
+    """A variable of the SCM: a vector of units, computed from the values of its parents.
 
-    The units share one weight matrix: row j has the weights of the inputs of unit j.
-    Unit j is one of the UNIT_TYPES:
+    The units share one weight matrix: row j has the weights of the inputs of unit j, and
+    h_j = w_j x + b_j is its linear value. Unit j is one of the UNIT_TYPES:
 
-    - mlp: activation(w_j x + b_j + noise).
-    - tree: trees(x) + noise, with `random_trees` on its inputs and no activation.
+    - mlp: activation(h_j + noise).
+    - linear: h_j + noise.
+    - tree: trees(x) + noise, with `random_trees` on its inputs.
     - product: its mlp value times the value of another random unit of the variable, its partner.
+    - quadratic: h_j plus a random quadratic term of the inputs (see `random_quadratic`) + noise.
+    - gp: a random function from a Gaussian process (see `random_gp`) + noise.
+    - discretize: h_j at the nearest of random centers (see `nearest_center_values`) + noise.
+    - em: random values at random centers, weighted by a soft assignment (see
+      `soft_center_values`) + noise.
+
+    The quadratic, gp, discretize and em units read standardized inputs.
+
+    With `combine` "concat", x is the concatenation of the values of all parents. Otherwise,
+    the units are computed from each parent alone, with the weights of its inputs, and then
+    combined over the parents with one of PARENT_COMBINES.
 
     The variable also has a neighbor linear map without bias. It is used only when the rows are the
     nodes of a graph, so that a row also depends on the rows of its neighbors.
@@ -67,27 +149,36 @@ class Variable(torch.nn.Module):
 
     def __init__(
         self,
-        in_dim: int,
+        parent_dims: list[int],
         out_dim: int,
         activation: torch.nn.Module,
         noise_std: torch.Tensor,
         unit_types: torch.Tensor,
+        combine: str,
         num_trees: int,
         tree_depth: int,
+        num_centers: int,
+        gp_lengthscale: float,
     ):
         super().__init__()
-        # bias is torch default, not sampled
-        self.linear = torch.nn.Linear(in_dim, out_dim)
-        self.neighbor_linear = torch.nn.Linear(in_dim, out_dim, bias=False)
+        self.linear = torch.nn.Linear(sum(parent_dims), out_dim)
+        self.neighbor_linear = torch.nn.Linear(sum(parent_dims), out_dim, bias=False)
         self.noise = GaussianNoise(noise_std)
         self.activation = activation
+        self.parent_dims = parent_dims
+        self.combine = combine
         self.num_trees = num_trees
         self.tree_depth = tree_depth
-        self.register_buffer("is_tree", unit_types == UNIT_TYPES.index("tree"))
-        self.register_buffer("is_product", unit_types == UNIT_TYPES.index("product"))
+        self.num_centers = num_centers
+        self.gp_lengthscale = gp_lengthscale
+        self.register_buffer("unit_types", unit_types)
         self.register_buffer(
-            "partners", torch.randint(out_dim, (int(self.is_product.sum()),))
+            "partners", torch.randint(out_dim, (int(self.is_type("product").sum()),))
         )
+
+    def is_type(self, name: str) -> torch.Tensor:
+        """Whether each unit is of the unit type `name`."""
+        return self.unit_types == UNIT_TYPES.index(name)
 
     def forward(
         self,
@@ -95,15 +186,60 @@ class Variable(torch.nn.Module):
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The values of the units, of shape (num_rows, out_dim). See SCM.forward for `aggregate`."""
-        hidden = self.linear(x)
-        hidden[:, self.is_tree] = random_trees(
-            x, self.linear.weight[self.is_tree], self.num_trees, self.tree_depth
+        neighbor_x = None if aggregate is None else aggregate(x)
+        weight, neighbor_weight = self.linear.weight, self.neighbor_linear.weight
+        if self.combine == "concat":
+            return self._unit_values(x, neighbor_x, weight, neighbor_weight)
+        dims = self.parent_dims
+        neighbor_xs = (
+            [None] * len(dims) if neighbor_x is None else neighbor_x.split(dims, dim=1)
         )
-        if aggregate is not None:
-            hidden = hidden + self.neighbor_linear(aggregate(x))
+        values = [
+            self._unit_values(*parent)
+            for parent in zip(
+                x.split(dims, dim=1),
+                neighbor_xs,
+                weight.split(dims, dim=1),
+                neighbor_weight.split(dims, dim=1),
+                strict=True,
+            )
+        ]
+        return PARENT_COMBINES[self.combine](torch.stack(values), dim=0)
+
+    def _unit_values(
+        self,
+        x: torch.Tensor,
+        neighbor_x: torch.Tensor | None,
+        weight: torch.Tensor,
+        neighbor_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """The values of the units computed from the inputs `x` with their `weight` columns."""
+        hidden = torch.nn.functional.linear(x, weight, self.linear.bias)
+        is_tree = self.is_type("tree")
+        hidden[:, is_tree] = random_trees(
+            x, weight[is_tree], self.num_trees, self.tree_depth
+        )
+        standardized = standardize(x)
+        functions = {
+            "quadratic": lambda h: random_quadratic(standardized, h),
+            "gp": lambda h: random_gp(standardized, h.shape[1], self.gp_lengthscale),
+            "discretize": lambda h: nearest_center_values(
+                standardized, h, self.num_centers
+            ),
+            "em": lambda h: soft_center_values(
+                standardized, h.shape[1], self.num_centers
+            ),
+        }
+        for name, function in functions.items():
+            is_type = self.is_type(name)
+            if is_type.any():
+                hidden[:, is_type] = function(hidden[:, is_type])
+        if neighbor_x is not None:
+            hidden = hidden + torch.nn.functional.linear(neighbor_x, neighbor_weight)
         hidden = self.noise(hidden)
-        values = torch.where(self.is_tree, hidden, self.activation(hidden))
-        values[:, self.is_product] *= values[:, self.partners]
+        is_activated = self.is_type("mlp") | self.is_type("product")
+        values = torch.where(is_activated, self.activation(hidden), hidden)
+        values[:, self.is_type("product")] *= values[:, self.partners]
         return values
 
 
@@ -311,6 +447,11 @@ def sample_scm_settings(
     unit_type_table_probs: dict[str, float],
     num_trees_range: list[int],
     tree_depth_range: list[int],
+    one_type_variable_prob: float,
+    num_centers_range: list[int],
+    gp_lengthscale_range: list[float],
+    combine_parents_prob: float,
+    parent_combines: list[str],
     target_converter_prob: float,
     feature_converter_prob: float,
     converter_modes: list[str],
@@ -323,8 +464,13 @@ def sample_scm_settings(
     the parents and the number of units of each variable (see _sample_variable_dims), and the number
     of causes over all roots.
     Each unit type other than mlp is in the SCM with its probability in `unit_type_table_probs`.
-    The shares of the unit types in the SCM are from a flat Dirichlet. The number of trees is
-    log-uniform in `num_trees_range`, and the tree depth is uniform in `tree_depth_range`.
+    The shares of the unit types in the SCM are from a Dirichlet. Each variable that is not
+    a root has units of one type only with `one_type_variable_prob`, and otherwise a mix of types.
+    The number of trees is log-uniform in `num_trees_range`, the tree depth is uniform in
+    `tree_depth_range`, the number of centers of the discretize and em units is log-uniform in
+    `num_centers_range`, and the gp lengthscale is log-uniform in `gp_lengthscale_range`.
+    Each variable combines its parents with a uniform choice of `parent_combines` with
+    `combine_parents_prob`, and otherwise concatenates them (see Variable).
 
     For classification (`num_classes` is not None), the target comes from a converter with
     `target_converter_prob`, and otherwise from a cut of one unit after the SCM.
@@ -398,11 +544,23 @@ def sample_scm_settings(
         "unit_type_shares": shares,
         "num_trees": round(log_uniform(*num_trees_range)),
         "tree_depth": random.randint(*tree_depth_range),
+        "one_type": [random.random() < one_type_variable_prob for _ in non_root_dims],
+        "combines": [
+            random.choice(parent_combines)
+            if random.random() < combine_parents_prob
+            else "concat"
+            for _ in non_root_dims
+        ],
+        "num_centers": log_uniform_int(*num_centers_range),
+        "gp_lengthscale": log_uniform(*gp_lengthscale_range),
     }
 
 
 def sample_scm(settings: dict[str, object]) -> SCM:
-    """Sample an SCM with the given settings: its noise std and type per unit, its weights and which edges it drops."""
+    """Sample an SCM with the given settings: its noise std and type per unit, its weights and which edges it drops.
+
+    A variable with units of one type only takes the type of its first unit.
+    """
     parents, variable_dims = settings["parents"], settings["variable_dims"]
     root_dims, non_root_dims = (
         variable_dims[: num_roots(parents)],
@@ -418,21 +576,30 @@ def sample_scm(settings: dict[str, object]) -> SCM:
         num_units,
         replacement=True,
     )
+    for variable_unit_types, one_type in zip(
+        unit_types.split(non_root_dims), settings["one_type"], strict=True
+    ):
+        if one_type:
+            variable_unit_types.fill_(variable_unit_types[0])
     variables = [
         Variable(
-            in_dim=sum(variable_dims[parent] for parent in variable_parents),
+            parent_dims=[variable_dims[parent] for parent in variable_parents],
             out_dim=out_dim,
             activation=settings["activation"](),
             noise_std=variable_noise_std,
             unit_types=variable_unit_types,
+            combine=combine,
             num_trees=settings["num_trees"],
             tree_depth=settings["tree_depth"],
+            num_centers=settings["num_centers"],
+            gp_lengthscale=settings["gp_lengthscale"],
         )
-        for variable_parents, out_dim, variable_noise_std, variable_unit_types in zip(
+        for variable_parents, out_dim, variable_noise_std, variable_unit_types, combine in zip(
             parents[len(root_dims) :],
             non_root_dims,
             noise_std.split(non_root_dims),
             unit_types.split(non_root_dims),
+            settings["combines"],
             strict=True,
         )
     ]

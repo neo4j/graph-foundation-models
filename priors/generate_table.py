@@ -13,6 +13,7 @@ from priors.scm import (
     sample_scm,
     sample_scm_settings,
 )
+from priors.utils import standardize
 
 
 BASE_CONFIG_PATH = Path(__file__).parents[1] / "configs" / "base.toml"
@@ -157,7 +158,7 @@ class TableGenerator:
                 + [classes[k][:, None].float() for k in feature_converters],
                 dim=1,
             )
-            z = _standardize(_clip_outliers(units[:, is_hidden]))
+            z = standardize(_clip_outliers(units[:, is_hidden]))
             column_categories = _column_categories(
                 feature_categories,
                 {converters[k]["feature"] for k in feature_converters},
@@ -165,14 +166,14 @@ class TableGenerator:
                 num_features,
             )
             _categorize_features(x, column_categories, self.category_ordered_prob)
-            x = _standardize(_clip_outliers(x))
+            x = standardize(_clip_outliers(x))
             x = x[:, torch.randperm(num_features)]
             # drop constant features
             x = x[:, (x != x[0]).any(dim=0)]
             if x.shape[1] == 0 or not (x.isfinite().all() and z.isfinite().all()):
                 continue
             if self.regression:
-                return x, _standardize(y), z, num_train, settings
+                return x, standardize(y), z, num_train, settings
             if not has_target_converter:
                 y = _targets_to_classes(y, num_classes, self.class_ordered_prob)
             # for graphs, if the row order is invalid (i.e some class missing in test), simple drop everything and try again from scratch
@@ -344,11 +345,6 @@ def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:
     mean = kept.nanmean(dim=0)
     std = (kept - mean).square().nanmean(dim=0).sqrt()
     return x.clamp(mean - threshold * std, mean + threshold * std)
-
-
-def _standardize(x: torch.Tensor) -> torch.Tensor:
-    """Scale each column to mean 0 and std 1, and clip the result to [-100, 100]."""
-    return ((x - x.mean(dim=0)) / x.std(dim=0).clamp(min=1e-6)).clamp(-100, 100)
 
 
 def _valid_row_order(

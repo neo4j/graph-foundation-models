@@ -2,6 +2,7 @@ import math
 import random
 
 import numpy as np
+import torch
 from scipy.stats import truncnorm
 
 
@@ -35,3 +36,8 @@ def sample_tnlu(
 ) -> float | np.ndarray:
     """Sample a value, or `size` values, from one TNLU(min_mean, max_mean), shifted by `lower_bound`."""
     return lower_bound + trunc_norm_log_uniform(min_mean, max_mean).rvs(size)
+
+
+def standardize(x: torch.Tensor) -> torch.Tensor:
+    """Scale each column to mean 0 and std 1, and clip the result to [-100, 100]."""
+    return ((x - x.mean(dim=0)) / x.std(dim=0).clamp(min=1e-6)).clamp(-100, 100)

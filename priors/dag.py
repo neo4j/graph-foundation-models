@@ -19,7 +19,8 @@ def sample_dag_settings(
 
     - layered: a root and a chain of layers, as a MLP SCM. The number of layers is TNLU, and the layers have skip edges with `skip_edges_prob`.
     - cauchy.
-    - growing_network: Growing network with redirection. The redirection probability is Gamma(shape, rate) with `redirection_gamma` = [shape, rate], at most 1.
+    - growing_network: Growing network with redirection. The redirection probability is Gamma(shape, rate) with `redirection_gamma` = [shape, rate], at most 1. The edges are reversed with probability 0.5.
+    # TODO 0.5 is too high.
 
     The number of variables of a cauchy or growing_network DAG is log-uniform in
     `num_variables_range`.
@@ -42,6 +43,7 @@ def sample_dag_settings(
     if dag_type == "growing_network":
         shape, rate = redirection_gamma
         settings["redirection_prob"] = min(1.0, random.gammavariate(shape, 1 / rate))
+        settings["reverse"] = random.random() < 0.5
     return settings
 
 
@@ -75,7 +77,9 @@ def cauchy_dag(num_variables: int, offset: float) -> list[list[int]]:
     return [edges[:, j].nonzero().flatten().tolist() for j in range(num_variables)]
 
 
-def growing_network_dag(num_variables: int, redirection_prob: float) -> list[list[int]]:
+def growing_network_dag(
+    num_variables: int, redirection_prob: float, reverse: bool
+) -> list[list[int]]:
     """DAG created by growing network with redirection.
 
     Variable s >= 1 links to a uniform earlier variable t, or, with `redirection_prob`, to the
@@ -83,6 +87,9 @@ def growing_network_dag(num_variables: int, redirection_prob: float) -> list[lis
     variable has at most one child, variable 0 is the only sink, and the variables that no
     variable links to are the roots. The variables are numbered in reverse, so that the parents
     of a variable come before it.
+
+    With `reverse`, the edge points from t to s. So each variable has one parent, and variable 0
+    is the only root.
 
     Returns: the parents of variable i is a list of variable ids at index i.
     """
@@ -92,6 +99,8 @@ def growing_network_dag(num_variables: int, redirection_prob: float) -> list[lis
         if target > 0 and random.random() < redirection_prob:
             target = targets[target]
         targets.append(target)
+    if reverse:
+        return [[]] + [[target] for target in targets[1:]]
     parents = [[] for _ in range(num_variables)]
     for source in reversed(range(1, num_variables)):
         parents[num_variables - 1 - targets[source]].append(num_variables - 1 - source)
@@ -122,6 +131,6 @@ def sample_dag(settings: dict[str, object]) -> list[list[int]]:
         parents = cauchy_dag(settings["num_variables"], settings["offset"])
     if settings["dag_type"] == "growing_network":
         parents = growing_network_dag(
-            settings["num_variables"], settings["redirection_prob"]
+            settings["num_variables"], settings["redirection_prob"], settings["reverse"]
         )
     return _roots_first(parents)
