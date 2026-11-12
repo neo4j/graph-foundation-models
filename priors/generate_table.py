@@ -39,7 +39,7 @@ class TableGenerator:
         min_features: int,
         max_features: int,
         max_classes: int,
-        regression: bool,
+        regression_prob: float,
         train_share_range: list[float],
         root_features_prob: float,
         parent_features_prob: float,
@@ -65,7 +65,7 @@ class TableGenerator:
         self.min_features = min_features
         self.max_features = max_features
         self.max_classes = max_classes
-        self.regression = regression
+        self.regression_prob = regression_prob
         self.train_share_range = train_share_range
         self.root_features_prob = root_features_prob
         self.parent_features_prob = parent_features_prob
@@ -109,7 +109,8 @@ class TableGenerator:
         The first `num_train` rows are the train rows, and the others are the test rows. Without
         `num_rows`, the number of rows is sampled with `sample_num_rows`. The number of features is
         uniform in [min_features, max_features], and the train share is uniform in
-        `train_share_range`. A new SCM is sampled until the table is valid.
+        `train_share_range`. The target is a regression target (float) with `regression_prob`,
+        and classes (int) otherwise. A new SCM is sampled until the table is valid.
 
         A table is not valid if it has values that are not finite, before or after the features
         and hidden values are clipped and standardized, only constant features, a regression
@@ -151,13 +152,16 @@ class TableGenerator:
             num_rows = self.sample_num_rows()
         num_features = random.randint(self.min_features, self.max_features)
         num_train = round(num_rows * random.uniform(*self.train_share_range))
+        regression = random.random() < self.regression_prob
         group_args = (self.class_concentration_range, self.merge_groups_prob)
         while True:
             target_groups = (
                 None
-                if self.regression
+                if regression
                 else sample_class_groups(
-                    _sample_num_classes(self.max_classes, self.two_classes_prob),
+                    _sample_num_classes(
+                        self.max_classes, num_rows, self.two_classes_prob
+                    ),
                     *group_args,
                 )
             )
@@ -168,7 +172,10 @@ class TableGenerator:
                     ordered=random.random() < self.category_ordered_prob,
                 )
                 for num_categories in _sample_feature_categories(
-                    num_features, self.categorical_table_prob, self.num_categories_gamma
+                    num_features,
+                    num_rows,
+                    self.categorical_table_prob,
+                    self.num_categories_gamma,
                 )
             ]
             settings = sample_scm_settings(
@@ -224,7 +231,7 @@ class TableGenerator:
                 continue
             if random.random() < self.missing_table_prob:
                 x = _add_missing(x, random.uniform(0, self.max_missing_rate))
-            if self.regression:
+            if regression:
                 y = standardize(y)
                 if random.random() < self.transform_table_prob:
                     y = _transform_column(y, random.choice(self.column_transforms))
@@ -386,26 +393,38 @@ def _add_label_noise(y: torch.Tensor, rate: float) -> torch.Tensor:
 
 
 def _sample_feature_categories(
-    num_features: int, categorical_table_prob: float, num_categories_gamma: list[float]
+    num_features: int,
+    num_rows: int,
+    categorical_table_prob: float,
+    num_categories_gamma: list[float],
 ) -> list[int]:
     """The number of categories of each categorical feature.
 
     With probability `categorical_table_prob`, each of the `num_features` features is
     categorical with a probability that is uniform in [0, 1], and has
-    max(2, round(Gamma(*num_categories_gamma))) categories. Otherwise, no feature is categorical.
+    max(2, round(Gamma(*num_categories_gamma))) categories, at most half of `num_rows`, so
+    that a converter has at most `num_rows` groups (see sample_class_groups), as a real table
+    has at most one category per row. Otherwise, no feature is categorical.
     """
     if random.random() >= categorical_table_prob:
         return []
     column_prob = random.random()
     return [
-        max(2, round(random.gammavariate(*num_categories_gamma)))
+        min(num_rows // 2, max(2, round(random.gammavariate(*num_categories_gamma))))
         for _ in range(num_features)
         if random.random() < column_prob
     ]
 
 
-def _sample_num_classes(max_classes: int, two_classes_prob: float) -> int:
-    """A number of classes: 2 with `two_classes_prob`, and otherwise uniform in [2, `max_classes`]."""
+def _sample_num_classes(
+    max_classes: int, num_rows: int, two_classes_prob: float
+) -> int:
+    """A number of classes: 2 with `two_classes_prob`, and otherwise uniform in [2, `max_classes`].
+
+    At most half of `num_rows`, so that the target converter has at most `num_rows` groups
+    (see sample_class_groups).
+    """
+    max_classes = min(max_classes, num_rows // 2)
     return 2 if random.random() < two_classes_prob else random.randint(2, max_classes)
 
 

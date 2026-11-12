@@ -9,16 +9,15 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from model.graph_fm import GraphFM
 from priors.generate_graph import generate_graph
 from priors.generate_table import TableGenerator
 from training.evaluation import (
-    class_probabilities,
     format_metrics,
     mean_metrics,
-    table_metrics,
+    model_metrics,
+    standardize_targets,
 )
 from training.graph_evaluation import (
     baseline_records,
@@ -33,6 +32,7 @@ from training.train import (
     flat_gradient,
     gradient_noise,
     log_evaluation,
+    prediction_loss,
     submodule_gradient_norms,
     summarize_gradients,
 )
@@ -52,7 +52,9 @@ def train_step(
 ) -> tuple[list[dict[str, float]], dict[str, float], list[float], float]:
     """Do one optimizer step on `batch_size` new graphs from the prior.
 
-    The model sees one graph at a time. The gradients of the graphs add up, and the loss of each graph is the cross-entropy over its test nodes.
+    The model sees one graph at a time. The gradients of the graphs add up, and the loss of
+    each graph is the cross-entropy over its test nodes (see prediction_loss). Regression
+    targets are standardized with the train nodes, as at inference.
     Return the metrics of each graph, the gradient norms before clipping, the gradient norm
     of each graph, and the seconds spent to generate the graphs.
     """
@@ -67,15 +69,15 @@ def train_step(
             table_generator, graph_config
         )
         generation_seconds += time.perf_counter() - start
-        logits = model(x.to(device), y[:num_train].to(device), edge_index.to(device))
-        loss = F.cross_entropy(logits, y[num_train:].to(device))
+        y = standardize_targets(y, num_train).to(device)
+        logits = model(x.to(device), y[:num_train], edge_index.to(device))
+        loss = prediction_loss(logits, y[num_train:], model.bins)
         if not loss.isfinite():
             raise RuntimeError(
                 f"Loss is {loss.item()} on a graph with settings {settings}"
             )
         (loss / batch_size).backward()
-        probs = class_probabilities(logits.detach(), y[:num_train]).cpu()
-        metrics.append(table_metrics(probs, y[:num_train], y[num_train:]))
+        metrics.append(model_metrics(logits.detach(), y, num_train, model.bins))
         gradient = flat_gradient(model)
         graph_grad_norms.append(
             (batch_size * (gradient - previous_gradient)).norm().item()

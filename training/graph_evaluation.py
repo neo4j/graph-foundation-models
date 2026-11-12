@@ -7,7 +7,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.base import BaseEstimator, clone
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.model_selection import train_test_split
 from torch_geometric.datasets import (
@@ -22,13 +21,19 @@ from torch_geometric.utils import scatter
 from priors.generate_graph import generate_graph
 from priors.generate_table import TableGenerator
 from training.evaluation import (
-    BASELINES,
     PRIOR_FEATURE_RANGES,
     PRIOR_NUM_ROWS,
     PRIOR_TABLES_PER_NUM_ROWS,
-    class_probabilities,
+    PRIOR_TASKS,
+    baseline_metrics,
+    classification_metrics,
+    is_task,
+    model_metrics,
+    num_classes,
     standardize,
-    table_metrics,
+    standardize_targets,
+    task_baselines,
+    task_table_generator,
 )
 
 
@@ -56,17 +61,17 @@ NUM_NEIGHBOR_HOPS = 2
 Graph = tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, int]
 
 
-def graph_record(graph: Graph, probs: torch.Tensor) -> dict[str, object]:
-    """The group, the size and the metrics of the class probabilities of the test nodes of one graph."""
+def graph_record(graph: Graph, metrics: dict[str, float]) -> dict[str, object]:
+    """The group, the size and the metrics of one graph."""
     group, x, y, edge_index, num_train = graph
     return {
         "group": group,
         "num_nodes": len(x),
         "num_edges": edge_index.shape[1],
         "num_features": x.shape[1],
-        "num_classes": probs.shape[1],
+        "num_classes": num_classes(y),
         "num_train": num_train,
-        "metrics": table_metrics(probs, y[:num_train], y[num_train:]),
+        "metrics": metrics,
     }
 
 
@@ -74,23 +79,21 @@ def _generate_graph(
     table_generator: TableGenerator,
     graph_config: dict[str, object],
     num_nodes: int,
-    binary: bool,
+    task: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """A graph with `num_nodes` nodes and a binary or multiclass target: features, targets, edge index and num_train."""
-    x, y, edge_index, num_train, _ = generate_graph(
-        table_generator, graph_config, num_nodes
-    )
-    while (y.max().item() == 1) != binary:
+    """A graph with `num_nodes` nodes and targets of the `task`: features, standardized targets, edge index and num_train."""
+    while True:
         x, y, edge_index, num_train, _ = generate_graph(
             table_generator, graph_config, num_nodes
         )
-    return x, y, edge_index, num_train
+        if is_task(y, task):
+            return x, standardize_targets(y, num_train), edge_index, num_train
 
 
 def make_prior_graphs(
     data_config: dict[str, dict[str, object]], seed: int = 0
 ) -> list[Graph]:
-    """Graphs from the prior for each group of few or many features, and binary or multiclass targets.
+    """Graphs from the prior for each group of few or many features, and binary, multiclass or regression targets.
 
     The groups and the numbers of nodes are the same as for the prior tables (see
     make_prior_tables), with half of the nodes as train nodes. Graphs with more nodes than the
@@ -101,20 +104,21 @@ def make_prior_graphs(
     torch.manual_seed(seed)
     graphs = []
     for features, (min_features, max_features) in PRIOR_FEATURE_RANGES.items():
-        table_config = data_config["table"] | {
-            "min_features": min_features,
-            "max_features": max_features,
-            "train_share_range": [0.5, 0.5],
-        }
-        table_generator = TableGenerator(**table_config, scm_config=data_config["scm"])
-        for binary in (True, False):
+        for task in PRIOR_TASKS:
+            table_generator = task_table_generator(
+                data_config,
+                task,
+                min_features=min_features,
+                max_features=max_features,
+                train_share_range=[0.5, 0.5],
+            )
             for num_nodes in PRIOR_NUM_ROWS:
-                group = f"{features}, {'binary' if binary else 'multiclass'}"
+                group = f"{features}, {task}"
                 if num_nodes > data_config["table"]["max_rows"]:
                     group += f", >{data_config['table']['max_rows']} nodes"
                 for _ in range(PRIOR_TABLES_PER_NUM_ROWS):
                     graph = _generate_graph(
-                        table_generator, data_config["graph"], num_nodes, binary
+                        table_generator, data_config["graph"], num_nodes, task
                     )
                     graphs.append((group, *graph))
     return graphs
@@ -185,40 +189,35 @@ def label_propagation_probs(
     return torch.where(totals > 0, scores / totals.clamp(min=1e-12), class_shares)
 
 
-def _fit_probabilities(
-    baseline: BaseEstimator, x: torch.Tensor, y: torch.Tensor, num_train: int
-) -> torch.Tensor:
-    """Class probabilities of the test rows from a scikit-learn model fitted on the train rows."""
-    fitted = clone(baseline).fit(x[:num_train].numpy(), y[:num_train].numpy())
-    return torch.from_numpy(fitted.predict_proba(x[num_train:].numpy())).float()
-
-
 def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
-    """The records of each baseline on each graph.
+    """The records of the baselines of the task of each graph (see baseline_metrics).
 
     The table baselines see only the node features. "gradient boosting, neighbor means" also
-    sees the neighbor means of the features (see neighbor_means), and "label propagation" sees
-    only the train labels and the edges.
+    sees the neighbor means of the features (see neighbor_means), and "label propagation",
+    for classification only, sees only the train labels and the edges.
     """
     records = defaultdict(list)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         for graph in graphs:
             _, x, y, edge_index, num_train = graph
-            for name, baseline in BASELINES.items():
-                probs = _fit_probabilities(baseline, x, y, num_train)
-                records[name].append(graph_record(graph, probs))
-            probs = _fit_probabilities(
-                BASELINES["gradient boosting"],
+            baselines = task_baselines(y)
+            for name, baseline in baselines.items():
+                metrics = baseline_metrics(baseline, x, y, num_train)
+                records[name].append(graph_record(graph, metrics))
+            metrics = baseline_metrics(
+                baselines["gradient boosting"],
                 neighbor_means(x, edge_index, NUM_NEIGHBOR_HOPS),
                 y,
                 num_train,
             )
             records["gradient boosting, neighbor means"].append(
-                graph_record(graph, probs)
+                graph_record(graph, metrics)
             )
-            probs = label_propagation_probs(y[:num_train], edge_index, len(y))
-            records["label propagation"].append(graph_record(graph, probs))
+            if not y.is_floating_point():
+                probs = label_propagation_probs(y[:num_train], edge_index, len(y))
+                metrics = classification_metrics(probs, y[:num_train], y[num_train:])
+                records["label propagation"].append(graph_record(graph, metrics))
     return records
 
 
@@ -240,6 +239,6 @@ def evaluate(
             logits = model(
                 x.to(device), y[:num_train].to(device), edge_index.to(device)
             )
-            probs = class_probabilities(logits, y[:num_train]).cpu()
-            records.append(graph_record(graph, probs))
+            metrics = model_metrics(logits, y, num_train, model.bins)
+            records.append(graph_record(graph, metrics))
     return records

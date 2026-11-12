@@ -1,3 +1,4 @@
+import math
 import random
 import warnings
 from collections import defaultdict
@@ -7,28 +8,37 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, clone
 from sklearn.datasets import (
+    fetch_california_housing,
     fetch_openml,
     load_breast_cancer,
+    load_diabetes,
     load_digits,
     load_iris,
     load_wine,
 )
-from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.ensemble import (
+    HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
 from sklearn.exceptions import ConvergenceWarning
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import train_test_split
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.neural_network import MLPClassifier
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.neural_network import MLPClassifier, MLPRegressor
 
+from model.tabular_fm import RegressionBins
 from priors.generate_table import TableGenerator
 
 
 PRIOR_TABLES_DIR = Path(__file__).parents[1] / "data" / "validation" / "prior"
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
+PRIOR_TASKS = ("binary", "multiclass", "regression")
 PRIOR_NUM_ROWS = (128, 215, 362, 609, 1024, 2048, 4096)
 PRIOR_TABLES_PER_NUM_ROWS = 5
 REAL_DATASETS = {
@@ -41,6 +51,12 @@ REAL_DATASETS = {
     "vehicle": partial(fetch_openml, data_id=54, return_X_y=True, as_frame=False),
     "segment": partial(fetch_openml, data_id=40984, return_X_y=True, as_frame=False),
 }
+REAL_REGRESSION_DATASETS = {
+    "diabetes progression": partial(load_diabetes, return_X_y=True),
+    "california housing": partial(fetch_california_housing, return_X_y=True),
+    "cpu small": partial(fetch_openml, data_id=562, return_X_y=True, as_frame=False),
+}
+MAX_REAL_ROWS = 4000
 BASELINES = {
     "class shares": DummyClassifier(strategy="prior"),
     "logistic regression": LogisticRegression(max_iter=1000),
@@ -49,16 +65,37 @@ BASELINES = {
     "MLP": MLPClassifier(random_state=0),
     "kNN": KNeighborsClassifier(),
 }
+REGRESSION_BASELINES = {
+    "train mean": DummyRegressor(),
+    "ridge": Ridge(),
+    "gradient boosting": HistGradientBoostingRegressor(random_state=0),
+    "random forest": RandomForestRegressor(random_state=0),
+    "MLP": MLPRegressor(random_state=0),
+    "kNN": KNeighborsRegressor(),
+}
 
 Table = tuple[str, torch.Tensor, torch.Tensor, int]
 
 
+def standardize_targets(y: torch.Tensor, num_train: int) -> torch.Tensor:
+    """Scale a regression target with the mean and std of the train rows. Classes stay as they are."""
+    if not y.is_floating_point():
+        return y
+    y_train = y[:num_train]
+    return (y - y_train.mean()) / y_train.std()
+
+
+def num_classes(y: torch.Tensor) -> int:
+    """The number of classes of the targets `y`, 0 for a regression target."""
+    return 0 if y.is_floating_point() else int(y.max()) + 1
+
+
 def class_probabilities(logits: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
     """Softmax of the logits (num_test, max_classes) over the classes of the table only."""
-    return logits[:, : int(y_train.max()) + 1].softmax(dim=1)
+    return logits[:, : num_classes(y_train)].softmax(dim=1)
 
 
-def table_metrics(
+def classification_metrics(
     probs: torch.Tensor, y_train: torch.Tensor, y_test: torch.Tensor
 ) -> dict[str, float]:
     """Loss, accuracy, ROC-AUC and loss reduction of the class probabilities (num_test, num_classes) of one table.
@@ -75,28 +112,90 @@ def table_metrics(
         "loss": loss.item(),
         "accuracy": (probs.argmax(dim=1) == y_test).float().mean().item(),
         "roc_auc": roc_auc_score(
-            y_test.numpy(), scores.double().numpy(), multi_class="ovo"
+            y_test.cpu().numpy(), scores.double().cpu().numpy(), multi_class="ovo"
         ),
         "loss_reduction": (baseline_loss - loss).item(),
     }
 
 
-def table_record(table: Table, probs: torch.Tensor) -> dict[str, object]:
-    """The group, the size and the metrics of the class probabilities of one table."""
+def regression_metrics(
+    y_pred: torch.Tensor, y_train: torch.Tensor, y_test: torch.Tensor
+) -> dict[str, float]:
+    """R² of the point predictions (num_test,) of one table, relative to the mean of the train rows."""
+    squared_errors = ((y_pred - y_test) ** 2).mean()
+    baseline_squared_errors = ((y_train.mean() - y_test) ** 2).mean()
+    return {"r2": (1 - squared_errors / baseline_squared_errors).item()}
+
+
+def bin_metrics(
+    probs: torch.Tensor, y_test: torch.Tensor, bins: RegressionBins
+) -> dict[str, float]:
+    """Loss and loss reduction of the bin probabilities (num_test, num_bins) of a regression target.
+
+    The loss is the cross-entropy of the bin of the target, clipped at 1e-6. The loss
+    reduction is the loss of the standard normal, log(num_bins), minus the loss of the model.
+    """
+    targets = bins.index(y_test)
+    loss = -probs[torch.arange(len(y_test)), targets].clamp(min=1e-6).log().mean()
+    return {
+        "loss": loss.item(),
+        "loss_reduction": (math.log(probs.shape[1]) - loss).item(),
+    }
+
+
+def model_metrics(
+    logits: torch.Tensor, y: torch.Tensor, num_train: int, bins: RegressionBins
+) -> dict[str, float]:
+    """Metrics of the logits of the model on the test rows of one table with targets `y`.
+
+    Classification uses the class probabilities, regression the bin probabilities and their mean.
+    """
+    y = y.to(logits.device)
+    y_train, y_test = y[:num_train], y[num_train:]
+    if y.is_floating_point():
+        probs = logits.softmax(dim=1)
+        return regression_metrics(bins.mean(probs), y_train, y_test) | bin_metrics(
+            probs, y_test, bins
+        )
+    return classification_metrics(class_probabilities(logits, y_train), y_train, y_test)
+
+
+def task_baselines(y: torch.Tensor) -> dict[str, BaseEstimator]:
+    """The scikit-learn baselines of the task of the targets `y`."""
+    return REGRESSION_BASELINES if y.is_floating_point() else BASELINES
+
+
+def baseline_metrics(
+    baseline: BaseEstimator, x: torch.Tensor, y: torch.Tensor, num_train: int
+) -> dict[str, float]:
+    """Metrics of a scikit-learn baseline fitted on the train rows with the default settings. Missing cells are 0, the mean."""
+    x = x.nan_to_num().numpy()
+    y_train, y_test = y[:num_train], y[num_train:]
+    fitted = clone(baseline).fit(x[:num_train], y_train.numpy())
+    if y.is_floating_point():
+        y_pred = torch.from_numpy(fitted.predict(x[num_train:])).float()
+        return regression_metrics(y_pred, y_train, y_test)
+    probs = torch.from_numpy(fitted.predict_proba(x[num_train:])).float()
+    return classification_metrics(probs, y_train, y_test)
+
+
+def table_record(table: Table, metrics: dict[str, float]) -> dict[str, object]:
+    """The group, the size and the metrics of one table."""
     group, x, y, num_train = table
     return {
         "group": group,
         "num_rows": len(x),
         "num_features": x.shape[1],
-        "num_classes": probs.shape[1],
+        "num_classes": num_classes(y),
         "num_train": num_train,
-        "metrics": table_metrics(probs, y[:num_train], y[num_train:]),
+        "metrics": metrics,
     }
 
 
 def mean_metrics(metrics: list[dict[str, float]]) -> dict[str, float]:
-    """Mean of each metric over a list of metric dicts with the same keys."""
-    return {key: sum(m[key] for m in metrics) / len(metrics) for key in metrics[0]}
+    """Mean of each metric that all the metric dicts have."""
+    keys = [key for key in metrics[0] if all(key in m for m in metrics)]
+    return {key: sum(m[key] for m in metrics) / len(metrics) for key in keys}
 
 
 def group_means(records: list[dict[str, object]]) -> dict[str, dict[str, float]]:
@@ -114,20 +213,37 @@ def format_metrics(metrics: dict[str, float]) -> str:
     return "  ".join(f"{key} {value:.4f}" for key, value in metrics.items())
 
 
+def task_table_generator(
+    data_config: dict[str, dict[str, object]], task: str, **table_config: object
+) -> TableGenerator:
+    """A table generator of the config whose targets are of the `task` in PRIOR_TASKS, with `table_config` overrides."""
+    table_config = (
+        data_config["table"]
+        | {"regression_prob": float(task == "regression")}
+        | table_config
+    )
+    return TableGenerator(**table_config, scm_config=data_config["scm"])
+
+
+def is_task(y: torch.Tensor, task: str) -> bool:
+    """Whether the targets `y` are of the `task` in PRIOR_TASKS."""
+    return {0: "regression", 2: "binary"}.get(num_classes(y), "multiclass") == task
+
+
 def _generate_table(
-    table_generator: TableGenerator, num_rows: int, binary: bool
+    table_generator: TableGenerator, num_rows: int, task: str
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """A table with `num_rows` rows and a binary or multiclass target: features, targets and num_train."""
-    x, y, _, num_train, _ = table_generator.generate(num_rows=num_rows)
-    while (y.max().item() == 1) != binary:
+    """A table with `num_rows` rows and targets of the `task`: features, standardized targets and num_train."""
+    while True:
         x, y, _, num_train, _ = table_generator.generate(num_rows=num_rows)
-    return x, y, num_train
+        if is_task(y, task):
+            return x, standardize_targets(y, num_train), num_train
 
 
 def make_prior_tables(
     data_config: dict[str, dict[str, object]], seed: int = 0
 ) -> list[Table]:
-    """Tables from the prior for each group of few or many features, and binary or multiclass targets.
+    """Tables from the prior for each group of few or many features, and binary, multiclass or regression targets.
 
     Each group has PRIOR_TABLES_PER_NUM_ROWS tables for each number of rows in PRIOR_NUM_ROWS,
     with half of the rows as train rows. Tables with more rows than the training tables
@@ -138,20 +254,21 @@ def make_prior_tables(
     torch.manual_seed(seed)
     tables = []
     for features, (min_features, max_features) in PRIOR_FEATURE_RANGES.items():
-        table_config = data_config["table"] | {
-            "min_features": min_features,
-            "max_features": max_features,
-            "train_share_range": [0.5, 0.5],
-        }
-        table_generator = TableGenerator(**table_config, scm_config=data_config["scm"])
-        for binary in (True, False):
+        for task in PRIOR_TASKS:
+            table_generator = task_table_generator(
+                data_config,
+                task,
+                min_features=min_features,
+                max_features=max_features,
+                train_share_range=[0.5, 0.5],
+            )
             for num_rows in PRIOR_NUM_ROWS:
-                group = f"{features}, {'binary' if binary else 'multiclass'}"
+                group = f"{features}, {task}"
                 if num_rows > data_config["table"]["max_rows"]:
                     group += f", >{data_config['table']['max_rows']} rows"
                 for _ in range(PRIOR_TABLES_PER_NUM_ROWS):
                     tables.append(
-                        (group, *_generate_table(table_generator, num_rows, binary))
+                        (group, *_generate_table(table_generator, num_rows, task))
                     )
     return tables
 
@@ -176,34 +293,48 @@ def standardize(x: torch.Tensor, num_train: int) -> torch.Tensor:
 
 
 def load_real_tables(seed: int = 0) -> list[Table]:
-    """Real tables from scikit-learn and OpenML, with half of the rows as train rows and all classes in both halves."""
+    """Real tables from scikit-learn and OpenML, with half of the rows as train rows.
+
+    Classification tables have all classes in both halves. Tables with more than
+    MAX_REAL_ROWS rows get a random subset of the rows.
+    """
     tables = []
-    for name, load in REAL_DATASETS.items():
+    for name, load in (REAL_DATASETS | REAL_REGRESSION_DATASETS).items():
         x, y = load()
-        y = np.unique(y, return_inverse=True)[1]
+        regression = name in REAL_REGRESSION_DATASETS
+        y = y.astype(np.float32) if regression else np.unique(y, return_inverse=True)[1]
+        if len(y) > MAX_REAL_ROWS:
+            rows = np.random.default_rng(seed).choice(
+                len(y), MAX_REAL_ROWS, replace=False
+            )
+            x, y = x[rows], y[rows]
         x_train, x_test, y_train, y_test = train_test_split(
-            x, y, test_size=0.5, stratify=y, random_state=seed
+            x, y, test_size=0.5, stratify=None if regression else y, random_state=seed
         )
         x = torch.tensor(np.concatenate([x_train, x_test]), dtype=torch.float32)
         y = torch.tensor(np.concatenate([y_train, y_test]))
-        tables.append((name, standardize(x, len(y_train)), y, len(y_train)))
+        num_train = len(y_train)
+        tables.append(
+            (
+                name,
+                standardize(x, num_train),
+                standardize_targets(y, num_train),
+                num_train,
+            )
+        )
     return tables
 
 
 def baseline_records(tables: list[Table]) -> dict[str, list[dict[str, object]]]:
-    """The records of each baseline on each table, fitted on the train rows with the default scikit-learn settings. Missing cells are 0, the mean."""
+    """The records of the baselines of the task of each table (see baseline_metrics)."""
     records = defaultdict(list)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         for table in tables:
             _, x, y, num_train = table
-            x = x.nan_to_num()
-            for name, baseline in BASELINES.items():
-                fitted = clone(baseline).fit(
-                    x[:num_train].numpy(), y[:num_train].numpy()
-                )
-                probs = torch.from_numpy(fitted.predict_proba(x[num_train:].numpy()))
-                records[name].append(table_record(table, probs.float()))
+            for name, baseline in task_baselines(y).items():
+                metrics = baseline_metrics(baseline, x, y, num_train)
+                records[name].append(table_record(table, metrics))
     return records
 
 
@@ -223,6 +354,6 @@ def evaluate(
         for table in tables:
             _, x, y, num_train = table
             logits = model(x.to(device), y[:num_train].to(device))
-            probs = class_probabilities(logits, y[:num_train]).cpu()
-            records.append(table_record(table, probs))
+            metrics = model_metrics(logits, y, num_train, model.bins)
+            records.append(table_record(table, metrics))
     return records

@@ -4,7 +4,7 @@ max_rows = 1024
 min_features = 2
 max_features = 100
 max_classes = 10
-regression = false
+regression_prob = 0.3
 train_share_range = [0.3, 0.8]
 contiguous_features_prob = 0.5
 sorted_features_prob = 0.5
@@ -95,6 +95,7 @@ num_cls_tokens = 4
 num_row_blocks = 3
 num_neighbor_blocks = 2
 num_icl_blocks = 12
+num_bins = 1000
 
 [optimizer]
 learning_rate = 2e-4

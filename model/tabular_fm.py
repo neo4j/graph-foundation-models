@@ -18,6 +18,47 @@ def map_row_chunks(
     return torch.cat([function(chunk) for chunk in x.split(ROW_CHUNK, dim)], dim)
 
 
+class TargetEmbedding(nn.Module):
+    """Embed the targets of the train rows: a lookup table for classes (int targets), a linear layer for regression values (float targets)."""
+
+    def __init__(self, embed_dim: int, max_classes: int):
+        super().__init__()
+        self.class_embedding = nn.Embedding(max_classes, embed_dim)
+        self.value_embedding = nn.Linear(1, embed_dim)
+
+    def forward(self, y_train: torch.Tensor) -> torch.Tensor:
+        """Embed the targets `y_train` (num_train,) into (num_train, embed_dim)."""
+        if y_train.is_floating_point():
+            return self.value_embedding(y_train[:, None])
+        return self.class_embedding(y_train)
+
+
+class RegressionBins(nn.Module):
+    """Bins of a standardized regression target, with equal mass under the standard normal.
+
+    The borders are the quantiles. The center of a bin is the mean of the standard normal inside it. 
+    The model predicts a regression target as a distribution over the bins.
+    """
+
+    def __init__(self, num_bins: int):
+        super().__init__()
+        normal = torch.distributions.Normal(0.0, 1.0)
+        borders = normal.icdf(torch.arange(1, num_bins) / num_bins)
+        densities = torch.cat(
+            [torch.zeros(1), normal.log_prob(borders).exp(), torch.zeros(1)]
+        )
+        self.register_buffer("borders", borders)
+        self.register_buffer("centers", num_bins * (densities[:-1] - densities[1:]))
+
+    def index(self, y: torch.Tensor) -> torch.Tensor:
+        """The bin of each target value."""
+        return torch.bucketize(y, self.borders)
+
+    def mean(self, probs: torch.Tensor) -> torch.Tensor:
+        """The mean of the bin probabilities (num_rows, num_bins), as a point prediction."""
+        return probs @ self.centers
+
+
 class CellEmbedding(nn.Module):
     """Embed each cell of a table into a vector.
 
@@ -30,10 +71,10 @@ class CellEmbedding(nn.Module):
         super().__init__()
         self.value_embedding = nn.Linear(1, embed_dim)
         self.missing_embedding = nn.Parameter(torch.zeros(embed_dim))
-        self.target_embedding = nn.Embedding(max_classes, embed_dim)
+        self.target_embedding = TargetEmbedding(embed_dim, max_classes)
 
     def forward(self, x: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
-        """Embed the cells of the table `x` (num_rows, num_columns), where the first rows are the train rows with classes `y_train` (num_train,).
+        """Embed the cells of the table `x` (num_rows, num_columns), where the first rows are the train rows with targets `y_train` (num_train,).
 
         Return the cell embeddings, of shape (num_rows, num_columns, embed_dim).
         """
@@ -184,17 +225,24 @@ class RowEncoder(nn.Module):
 
 
 class InContextLearner(nn.Module):
-    """TF_icl. Train rows get the embedding of their class, then transformer blocks run over the rows of the table.
+    """TF_icl. Train rows get the embedding of their target, then transformer blocks run over the rows of the table.
 
     All rows attend only to the train rows, so test rows do not affect each other.
-    An MLP maps the normalized test rows to class logits.
+    An MLP maps the normalized test rows to logits over the classes and over the
+    regression bins, and the task of the table selects one of the two.
     """
 
     def __init__(
-        self, embed_dim: int, num_heads: int, max_classes: int, num_blocks: int
+        self,
+        embed_dim: int,
+        num_heads: int,
+        max_classes: int,
+        num_bins: int,
+        num_blocks: int,
     ):
         super().__init__()
-        self.target_embedding = nn.Embedding(max_classes, embed_dim)
+        self.max_classes = max_classes
+        self.target_embedding = TargetEmbedding(embed_dim, max_classes)
         self.blocks = nn.ModuleList(
             AttentionBlock(embed_dim, num_heads) for _ in range(num_blocks)
         )
@@ -202,29 +250,37 @@ class InContextLearner(nn.Module):
         self.head = nn.Sequential(
             nn.Linear(embed_dim, 2 * embed_dim),
             nn.GELU(),
-            nn.Linear(2 * embed_dim, max_classes),
+            nn.Linear(2 * embed_dim, max_classes + num_bins),
         )
 
     def forward(self, rows: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
-        """Predict the test rows from the row embeddings (num_rows, embed_dim), where the first rows are the train rows with classes `y_train` (num_train,).
+        """Predict the test rows from the row embeddings (num_rows, embed_dim), where the first rows are the train rows with targets `y_train` (num_train,).
 
-        Return the logits of the test rows, of shape (num_test, max_classes).
+        Return the logits of the test rows over the classes (num_test, max_classes), or
+        over the bins (num_test, num_bins) for a regression target.
         """
         num_train = len(y_train)
         rows[:num_train] += self.target_embedding(y_train)
         rows = rows[None]
         for block in self.blocks:
             rows = block(rows, rows[:, :num_train])
-        return self.head(self.norm(rows[0, num_train:]))
+        logits = self.head(self.norm(rows[0, num_train:]))
+        if y_train.is_floating_point():
+            return logits[:, self.max_classes :]
+        return logits[:, : self.max_classes]
 
 
 class TabularFM(nn.Module):
-    """Tabular foundation model that predicts the classes of test rows from the train rows of a table, following TabICLv2."""
+    """Tabular foundation model that predicts the targets of test rows from the train rows of a table.
+
+    The targets are classes, or a standardized regression target predicted over `bins`.
+    """
 
     def __init__(
         self,
         embed_dim: int = 128,
         max_classes: int = 10,
+        num_bins: int = 1000,
         num_heads: int = 8,
         num_inducing: int = 128,
         num_column_blocks: int = 3,
@@ -233,6 +289,7 @@ class TabularFM(nn.Module):
         num_icl_blocks: int = 12,
     ):
         super().__init__()
+        self.bins = RegressionBins(num_bins)
         self.cell_embedding = CellEmbedding(embed_dim, max_classes)
         self.column_encoder = ColumnEncoder(
             embed_dim, num_heads, num_inducing, num_column_blocks
@@ -241,13 +298,18 @@ class TabularFM(nn.Module):
             embed_dim, num_heads, num_cls_tokens, num_row_blocks
         )
         self.in_context_learner = InContextLearner(
-            num_cls_tokens * embed_dim, num_heads, max_classes, num_icl_blocks
+            num_cls_tokens * embed_dim,
+            num_heads,
+            max_classes,
+            num_bins,
+            num_icl_blocks,
         )
 
     def forward(self, x: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
-        """Run the model on the table `x` (num_rows, num_columns) whose first rows are the train rows with classes `y_train` (num_train,).
+        """Run the model on the table `x` (num_rows, num_columns) whose first rows are the train rows with targets `y_train` (num_train,).
 
-        Return the logits of the test rows, of shape (num_test, max_classes).
+        Return the logits of the test rows over the classes or over the regression bins
+        (see InContextLearner).
         """
         embeddings = self.cell_embedding(x, y_train)
         embeddings = self.column_encoder(embeddings, len(y_train))

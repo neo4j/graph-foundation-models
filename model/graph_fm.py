@@ -4,7 +4,13 @@ import torch
 import torch.nn as nn
 from torch_geometric.utils import scatter, softmax
 
-from model.tabular_fm import CellEmbedding, ColumnEncoder, InContextLearner, RowEncoder
+from model.tabular_fm import (
+    CellEmbedding,
+    ColumnEncoder,
+    InContextLearner,
+    RegressionBins,
+    RowEncoder,
+)
 
 
 class NeighborAttentionBlock(nn.Module):
@@ -77,6 +83,7 @@ class GraphFM(nn.Module):
         self,
         embed_dim: int = 128,
         max_classes: int = 10,
+        num_bins: int = 1000,
         num_heads: int = 8,
         num_inducing: int = 128,
         num_column_blocks: int = 3,
@@ -86,6 +93,7 @@ class GraphFM(nn.Module):
         num_icl_blocks: int = 12,
     ):
         super().__init__()
+        self.bins = RegressionBins(num_bins)
         self.cell_embedding = CellEmbedding(embed_dim, max_classes)
         self.column_encoder = ColumnEncoder(
             embed_dim, num_heads, num_inducing, num_column_blocks
@@ -97,7 +105,11 @@ class GraphFM(nn.Module):
             num_cls_tokens * embed_dim, num_heads, num_neighbor_blocks
         )
         self.in_context_learner = InContextLearner(
-            num_cls_tokens * embed_dim, num_heads, max_classes, num_icl_blocks
+            num_cls_tokens * embed_dim,
+            num_heads,
+            max_classes,
+            num_bins,
+            num_icl_blocks,
         )
 
     def forward(
@@ -105,8 +117,9 @@ class GraphFM(nn.Module):
     ) -> torch.Tensor:
         """Run the model on a graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges).
 
-        The first nodes are the train nodes, with classes `y_train` (num_train,).
-        Return the logits of the test nodes, of shape (num_test, max_classes).
+        The first nodes are the train nodes, with targets `y_train` (num_train,).
+        Return the logits of the test nodes over the classes or over the regression bins
+        (see InContextLearner).
         """
         embeddings = self.cell_embedding(x, y_train)
         embeddings = self.column_encoder(embeddings, len(y_train))

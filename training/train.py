@@ -12,18 +12,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.tabular_fm import TabularFM
+from model.tabular_fm import RegressionBins, TabularFM
 from priors.generate_table import TableGenerator
 from training.evaluation import (
     baseline_records,
-    class_probabilities,
     evaluate,
     format_metrics,
     group_means,
     load_prior_tables,
     load_real_tables,
     mean_metrics,
-    table_metrics,
+    model_metrics,
+    standardize_targets,
 )
 
 
@@ -49,19 +49,32 @@ def build_scheduler(
     )
 
 
+def gradients(module: nn.Module) -> list[torch.Tensor]:
+    """The gradient of each parameter of the module, zeros for a parameter that the batch did not use, such as the target embedding of the other task."""
+    return [
+        torch.zeros_like(p) if p.grad is None else p.grad for p in module.parameters()
+    ]
+
+
 def submodule_gradient_norms(model: nn.Module) -> dict[str, float]:
     """Gradient norm of each submodule of the model."""
     return {
-        f"grad_norm_{name}": nn.utils.get_total_norm(
-            [p.grad for p in submodule.parameters()]
-        ).item()
+        f"grad_norm_{name}": nn.utils.get_total_norm(gradients(submodule)).item()
         for name, submodule in model.named_children()
     }
 
 
 def flat_gradient(model: nn.Module) -> torch.Tensor:
     """All gradients of the model in one vector."""
-    return torch.cat([p.grad.flatten() for p in model.parameters()])
+    return torch.cat([gradient.flatten() for gradient in gradients(model)])
+
+
+def prediction_loss(
+    logits: torch.Tensor, y_test: torch.Tensor, bins: RegressionBins
+) -> torch.Tensor:
+    """Cross-entropy of the logits of the test rows over their classes, or over the bins of their regression targets."""
+    targets = bins.index(y_test) if y_test.is_floating_point() else y_test
+    return F.cross_entropy(logits, targets)
 
 
 def train_step(
@@ -75,7 +88,8 @@ def train_step(
     """Do one optimizer step on `batch_size` new tables from the prior.
 
     The model sees one table at a time. The gradients of the tables add up, and the loss of each
-    table is the cross-entropy over its test rows.
+    table is the cross-entropy over its test rows (see prediction_loss). Regression targets are
+    standardized with the train rows, as at inference.
     Return the metrics of each table, the gradient norms before clipping, the gradient norm
     of each table, and the seconds spent to generate the tables.
     """
@@ -89,15 +103,15 @@ def train_step(
         start = time.perf_counter()
         x, y, _, num_train, settings = table_generator.generate()
         generation_seconds += time.perf_counter() - start
-        logits = model(x.to(device), y[:num_train].to(device))
-        loss = F.cross_entropy(logits, y[num_train:].to(device))
+        y = standardize_targets(y, num_train).to(device)
+        logits = model(x.to(device), y[:num_train])
+        loss = prediction_loss(logits, y[num_train:], model.bins)
         if not loss.isfinite():
             raise RuntimeError(
                 f"Loss is {loss.item()} on a table with settings {settings}"
             )
         (loss / batch_size).backward()
-        probs = class_probabilities(logits.detach(), y[:num_train]).cpu()
-        metrics.append(table_metrics(probs, y[:num_train], y[num_train:]))
+        metrics.append(model_metrics(logits.detach(), y, num_train, model.bins))
         gradient = flat_gradient(model)
         table_grad_norms.append(
             (batch_size * (gradient - previous_gradient)).norm().item()
