@@ -191,12 +191,13 @@ def load_real_tables(seed: int = 0) -> list[Table]:
 
 
 def baseline_records(tables: list[Table]) -> dict[str, list[dict[str, object]]]:
-    """The records of each baseline on each table, fitted on the train rows with the default scikit-learn settings."""
+    """The records of each baseline on each table, fitted on the train rows with the default scikit-learn settings. Missing cells are 0, the mean."""
     records = defaultdict(list)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         for table in tables:
             _, x, y, num_train = table
+            x = x.nan_to_num()
             for name, baseline in BASELINES.items():
                 fitted = clone(baseline).fit(
                     x[:num_train].numpy(), y[:num_train].numpy()

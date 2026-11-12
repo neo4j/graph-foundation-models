@@ -279,8 +279,9 @@ class SCM(torch.nn.Module):
     Each root holds its own columns of the causes. Each other variable is a Variable that reads the
     values of its parents. With a layered DAG without skip edges, the SCM is an MLP.
 
-    Each of the `converters` reads the units at ['start', 'start' + 'width') of one variable. In
-    mode "regression", it outputs the value of its one unit as the target. In the other modes,
+    Each of the `converters` reads the units at ['start', 'start' + 'width') of one variable,
+    `variable` over all variables, roots first. On a root, the units are causes. In mode
+    "regression", it outputs the value of its one unit as the target. In the other modes,
     it turns the units into groups (see convert_to_groups), and the groups into the classes of
     the target or the categories of a categorical feature, inside the SCM. With `write_back`,
     these units are then replaced by the center of the group of each row, so that the children
@@ -309,12 +310,29 @@ class SCM(torch.nn.Module):
         offsets = [0, *itertools.accumulate(self.variable_dims())]
         is_converter = torch.zeros(offsets[-1], dtype=torch.bool)
         for converter in self.converters:
-            start = (
-                offsets[len(self.root_dims) + converter["variable"]]
-                + converter["start"]
-            )
+            start = offsets[converter["variable"]] + converter["start"]
             is_converter[start : start + converter["width"]] = True
         return is_converter
+
+    def _convert(
+        self, converter: dict[str, object], value: torch.Tensor
+    ) -> torch.Tensor:
+        """The output of `converter` on the units `value` (num_rows, units of its variable): the
+        target values, or the classes of the groups. With write-back, the group centers replace
+        the units of the converter in `value`, in place.
+        """
+        units = slice(converter["start"], converter["start"] + converter["width"])
+        if converter["mode"] == "regression":
+            return value[:, converter["start"]]
+        groups, centers = convert_to_groups(
+            value[:, units],
+            converter["shares"],
+            converter["mode"],
+            converter["softmax_scale"],
+        )
+        if converter["write_back"]:
+            value[:, units] = centers
+        return converter["classes"][groups]
 
     def forward(
         self,
@@ -332,30 +350,19 @@ class SCM(torch.nn.Module):
         same shape. Each variable then adds its neighbor linear map of the aggregated input,
         before the noise and the activation.
         """
-        values = list(causes.split(self.root_dims, dim=1))
+        num_roots = len(self.root_dims)
+        values = list(causes.clone().split(self.root_dims, dim=1))
         outputs = [None] * len(self.converters)
+        for k, converter in enumerate(self.converters):
+            if converter["variable"] < num_roots:
+                outputs[k] = self._convert(converter, values[converter["variable"]])
         for i, (variable, parents) in enumerate(
             zip(self.variables, self.parents, strict=True)
         ):
             value = variable(torch.cat([values[j] for j in parents], dim=1), aggregate)
             for k, converter in enumerate(self.converters):
-                if converter["variable"] != i:
-                    continue
-                units = slice(
-                    converter["start"], converter["start"] + converter["width"]
-                )
-                if converter["mode"] == "regression":
-                    outputs[k] = value[:, converter["start"]]
-                    continue
-                groups, centers = convert_to_groups(
-                    value[:, units],
-                    converter["shares"],
-                    converter["mode"],
-                    converter["softmax_scale"],
-                )
-                outputs[k] = converter["classes"][groups]
-                if converter["write_back"]:
-                    value[:, units] = centers
+                if converter["variable"] == num_roots + i:
+                    outputs[k] = self._convert(converter, value)
             values.append(value)
         return torch.cat(values, dim=1), outputs
 
@@ -436,22 +443,28 @@ def _sample_variable_dims(
 
 
 def _sample_converter(
+    num_roots: int,
     num_non_roots: int,
+    root_prob: float,
     groups: tuple[torch.Tensor, torch.Tensor] | None,
     mode: str,
     write_back_prob: float,
     softmax_scale_range: list[float],
 ) -> dict[str, object]:
-    """Sample the settings of a converter on a uniform random variable that is not a root.
+    """Sample the settings of a converter on a uniform random variable: with `root_prob` a
+    root, and otherwise a variable that is not a root.
 
     A regression converter (`groups` is None) reads one unit. Otherwise, `groups` has the shares
     of the groups and the class of each group (see sample_class_groups). A threshold converter
     reads one unit, a softmax converter one unit per group, and a nearest converter a uniform
     number of units in [1, number of groups]. The softmax scale is log-uniform in
     `softmax_scale_range`. The converter writes back with `write_back_prob`. `variable` counts
-    only the variables that are not roots.
+    all variables, roots first.
     """
-    variable = random.randrange(num_non_roots)
+    if random.random() < root_prob:
+        variable = random.randrange(num_roots)
+    else:
+        variable = num_roots + random.randrange(num_non_roots)
     if mode == "regression":
         return {"variable": variable, "width": 1, "mode": mode}
     shares, classes = groups
@@ -500,6 +513,7 @@ def sample_scm_settings(
     parent_combines: list[str],
     target_modes: list[str],
     category_modes: list[str],
+    root_converter_prob: float,
     write_back_prob: float,
     softmax_scale_range: list[float],
 ) -> dict[str, object]:
@@ -524,12 +538,13 @@ def sample_scm_settings(
     log-uniform number of anchor rows in `num_anchor_rows_range`, with a log-uniform noise in
     `anchor_noise_range`.
 
-    The target comes from a converter on a random variable (see _sample_converter): for
-    regression (`target_groups` is None) the value of one unit, and for classification the
-    classes from a uniform choice of `target_modes` (see convert_to_groups). Categorical
-    feature j, with the groups feature_groups[j], comes from a converter with a uniform choice
-    of `category_modes` in the same way. The variable of each converter gets `width` more units
-    for it. The causes have their own means and stds with `cause_stats_prob`, and all units
+    The target comes from a converter on a random variable, a root with `root_converter_prob`
+    (see _sample_converter): for regression (`target_groups` is None) the value of one unit,
+    and for classification the classes from a uniform choice of `target_modes` (see
+    convert_to_groups). Categorical feature j, with the groups feature_groups[j], comes from a
+    converter with a uniform choice of `category_modes` in the same way. The variable of each
+    converter gets `width` more units for it. A class on a root that writes back is a cause of
+    all variables after it. The causes have their own means and stds with `cause_stats_prob`, and all units
     have the same noise std with `shared_noise_prob`.
     """
     dags = sample_dag_settings(**dag)
@@ -544,26 +559,31 @@ def sample_scm_settings(
         random.random() < shared_dim_prob,
     )
     num_non_roots = len(variable_dims) - num_roots(parents)
-    converter_args = (write_back_prob, softmax_scale_range)
+    converter_args = (
+        num_roots(parents),
+        num_non_roots,
+        root_converter_prob,
+    )
+    converter_kwargs = (write_back_prob, softmax_scale_range)
     converters = []
     # target converter first, and then the feature converters.
     mode = "regression" if target_groups is None else random.choice(target_modes)
     converters.append(
-        _sample_converter(num_non_roots, target_groups, mode, *converter_args)
+        _sample_converter(*converter_args, target_groups, mode, *converter_kwargs)
         | {"target": True}
     )
     for j, groups in enumerate(feature_groups):
         mode = random.choice(category_modes)
         converters.append(
-            _sample_converter(num_non_roots, groups, mode, *converter_args)
+            _sample_converter(*converter_args, groups, mode, *converter_kwargs)
             | {"target": False, "feature": j}
         )
-    converter_dims = [0] * num_non_roots
+    converter_dims = [0] * len(variable_dims)
     for converter in converters:
         converter["start"] = converter_dims[converter["variable"]]
         converter_dims[converter["variable"]] += converter["width"]
     for i, width in enumerate(converter_dims):
-        variable_dims[num_roots(parents) + i] += width
+        variable_dims[i] += width
     non_root_dims = variable_dims[num_roots(parents) :]
     unit_types = ["mlp"] + [
         name for name, prob in unit_type_table_probs.items() if random.random() < prob
@@ -674,6 +694,37 @@ def sample_scm(settings: dict[str, object]) -> SCM:
         scm, block_wise=settings["block_wise"], dropout_prob=settings["dropout_prob"]
     )
     return scm
+
+
+def pick_parent_units(
+    feature_units: torch.Tensor, scm: SCM, allowed: torch.Tensor, share: float
+) -> torch.Tensor:
+    """Replace a `share` of the `feature_units` by units of the parent variables of other
+    features, so that features have observed inputs.
+
+    Each replaced feature takes a uniform random unit, among the `allowed` units (a mask over
+    all units), of a uniform random parent variable of the variable of a uniform random kept
+    feature. The feature stays if that variable is a root, or if the parent has no allowed unit.
+    """
+    dims = scm.variable_dims()
+    offsets = [0, *itertools.accumulate(dims)]
+    variable_of = torch.repeat_interleave(torch.arange(len(dims)), torch.tensor(dims))
+    num_roots = len(scm.root_dims)
+    replaced = torch.rand(len(feature_units)) < share
+    kept = feature_units[~replaced]
+    if len(kept) == 0:
+        return feature_units
+    feature_units = feature_units.clone()
+    for i in replaced.nonzero().flatten().tolist():
+        variable = variable_of[kept[random.randrange(len(kept))]].item()
+        if variable < num_roots:
+            continue
+        parent = random.choice(scm.parents[variable - num_roots])
+        units = torch.arange(offsets[parent], offsets[parent + 1])
+        units = units[allowed[units]]
+        if len(units) > 0:
+            feature_units[i] = units[random.randrange(len(units))]
+    return feature_units
 
 
 def sample_feature_units(

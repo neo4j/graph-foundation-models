@@ -21,13 +21,15 @@ def map_row_chunks(
 class CellEmbedding(nn.Module):
     """Embed each cell of a table into a vector.
 
-    Each value gets a linear encoder, shared by all columns.
-    The cells of a train row all get the target embedding of the row.
+    Each value gets a linear encoder, shared by all columns. A missing cell (NaN) gets a
+    learned missing embedding. The cells of a train row all get the target embedding
+    of the row.
     """
 
     def __init__(self, embed_dim: int, max_classes: int):
         super().__init__()
         self.value_embedding = nn.Linear(1, embed_dim)
+        self.missing_embedding = nn.Parameter(torch.zeros(embed_dim))
         self.target_embedding = nn.Embedding(max_classes, embed_dim)
 
     def forward(self, x: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
@@ -35,7 +37,10 @@ class CellEmbedding(nn.Module):
 
         Return the cell embeddings, of shape (num_rows, num_columns, embed_dim).
         """
-        embeddings = self.value_embedding(x[..., None])
+        embeddings = self.value_embedding(x.nan_to_num()[..., None])
+        embeddings = torch.where(
+            x.isnan()[..., None], self.missing_embedding, embeddings
+        )
         num_train = len(y_train)
         embeddings[:num_train] += self.target_embedding(y_train)[:, None]
         return embeddings

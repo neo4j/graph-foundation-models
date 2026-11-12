@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from priors.scm import (
+    pick_parent_units,
     sample_feature_units,
     sample_scm,
     sample_scm_settings,
@@ -41,9 +42,17 @@ class TableGenerator:
         regression: bool,
         train_share_range: list[float],
         root_features_prob: float,
+        parent_features_prob: float,
         contiguous_features_prob: float,
         sorted_features_prob: float,
+        duplicate_table_prob: float,
         two_classes_prob: float,
+        transform_table_prob: float,
+        column_transforms: list[str],
+        missing_table_prob: float,
+        max_missing_rate: float,
+        label_noise_table_prob: float,
+        max_label_noise: float,
         categorical_table_prob: float,
         num_categories_gamma: list[float],
         category_ordered_prob: float,
@@ -59,9 +68,17 @@ class TableGenerator:
         self.regression = regression
         self.train_share_range = train_share_range
         self.root_features_prob = root_features_prob
+        self.parent_features_prob = parent_features_prob
         self.contiguous_features_prob = contiguous_features_prob
         self.sorted_features_prob = sorted_features_prob
+        self.duplicate_table_prob = duplicate_table_prob
         self.two_classes_prob = two_classes_prob
+        self.transform_table_prob = transform_table_prob
+        self.column_transforms = column_transforms
+        self.missing_table_prob = missing_table_prob
+        self.max_missing_rate = max_missing_rate
+        self.label_noise_table_prob = label_noise_table_prob
+        self.max_label_noise = max_label_noise
         self.categorical_table_prob = categorical_table_prob
         self.num_categories_gamma = num_categories_gamma
         self.category_ordered_prob = category_ordered_prob
@@ -95,14 +112,23 @@ class TableGenerator:
         `train_share_range`. A new SCM is sampled until the table is valid.
 
         A table is not valid if it has values that are not finite, before or after the features
-        and hidden values are clipped and standardized, only constant features, a constant
-        regression target, or, for classification, no row order where the train and test rows
-        have the same classes.
+        and hidden values are clipped and standardized, only constant features, a regression
+        target that is constant up to rounding (its standardized std is far below 1), or, for
+        classification, no row order where the train and test rows have the same classes.
         Each try samples new classes, categorical features and groups, and a new SCM.
         The features are units of the SCM, with `root_features_prob` from the roots/causes
-        (see sample_feature_units). All features have their outliers clipped, are standardized
-        and are shuffled, and constant features are dropped. The target comes from a converter
-        inside the SCM (see SCM). For regression, it is the value of one unit, standardized.
+        (see sample_feature_units). With `parent_features_prob`, a uniform random share of the
+        features are units, causes included, of parents of the variables of other features
+        (see pick_parent_units). All features have their outliers clipped, are standardized
+        and are shuffled, and constant features are dropped. With `duplicate_table_prob`, a
+        random share of the columns are copies of other columns (see _duplicate_columns), with
+        `transform_table_prob` a random share of the columns get a random monotone transform
+        of `column_transforms` (see _transform_columns), and with `missing_table_prob` a
+        uniform rate in [0, `max_missing_rate`] of the cells are missing (NaN). The target comes from a
+        converter inside the SCM (see SCM). For regression, it is the value of one unit,
+        standardized, with a transform with `transform_table_prob`. For classification, with
+        `label_noise_table_prob` a uniform share in [0, `max_label_noise`] of the rows get a
+        random class.
         For classification, the number of classes (2 with `two_classes_prob`) and the groups
         that form them are sampled first, and the converter gives the classes (see
         convert_to_groups): thresholds on one unit, the nearest of random centers, or a softmax
@@ -158,22 +184,26 @@ class TableGenerator:
             )
             values, outputs = scm(causes, aggregate)
             is_root = torch.arange(values.shape[1]) < settings["num_causes"]
-            is_hidden = ~is_root & ~scm.converter_units()
-            candidates = is_hidden.clone()
+            is_converter = scm.converter_units()
+            is_hidden = ~is_root & ~is_converter
+            allowed = is_hidden.clone()
             if random.random() < self.root_features_prob:
-                candidates |= is_root
-            candidates = candidates.nonzero().flatten()
+                allowed |= is_root & ~is_converter
             feature_converters = [
                 k for k, c in enumerate(settings["converters"]) if not c["target"]
             ]
             feature_units = sample_feature_units(
-                candidates,
+                allowed.nonzero().flatten(),
                 num_features - len(feature_converters),
                 self.contiguous_features_prob,
                 self.sorted_features_prob,
             )
+            if random.random() < self.parent_features_prob:
+                feature_units = pick_parent_units(
+                    feature_units, scm, ~is_converter, random.random()
+                )
             y = outputs[0]
-            if not values.isfinite().all() or (self.regression and y.std() < 1e-6):
+            if not values.isfinite().all():
                 continue
             is_hidden[feature_units] = False
             x = torch.cat(
@@ -183,14 +213,27 @@ class TableGenerator:
             )
             z = standardize(_clip_outliers(values[:, is_hidden]))
             x = standardize(_clip_outliers(x))
+            if random.random() < self.duplicate_table_prob:
+                x = _duplicate_columns(x)
+            if random.random() < self.transform_table_prob:
+                x = _transform_columns(x, self.column_transforms)
             x = x[:, torch.randperm(num_features)]
             # drop constant features
             x = x[:, (x != x[0]).any(dim=0)]
             if x.shape[1] == 0 or not (x.isfinite().all() and z.isfinite().all()):
                 continue
+            if random.random() < self.missing_table_prob:
+                x = _add_missing(x, random.uniform(0, self.max_missing_rate))
             if self.regression:
-                return x, standardize(y), z, num_train, settings
+                y = standardize(y)
+                if random.random() < self.transform_table_prob:
+                    y = _transform_column(y, random.choice(self.column_transforms))
+                if y.std() < 0.5:
+                    continue
+                return x, y, z, num_train, settings
             y = y.unique(return_inverse=True)[1]
+            if random.random() < self.label_noise_table_prob:
+                y = _add_label_noise(y, random.uniform(0, self.max_label_noise))
             # for graphs, if the row order is invalid (i.e some class missing in test), simple drop everything and try again from scratch
             order = _valid_row_order(
                 y, num_train, num_attempts=0 if aggregate is not None else 10
@@ -276,6 +319,70 @@ def sample_causes(
     anchors = _cause_columns(min(num_anchor_rows, num_rows), cause_types, mean, std)
     causes = anchors[torch.randint(len(anchors), (num_rows,))]
     return causes + torch.randn_like(causes) * anchor_noise * anchors.std(dim=0)
+
+
+def _exp_transform(column: torch.Tensor) -> torch.Tensor:
+    """exp(scale * column), with the scale log-uniform in [0.3, 1]: a right-skewed column."""
+    return torch.exp(column * log_uniform(0.3, 1.0))
+
+
+def _log_transform(column: torch.Tensor) -> torch.Tensor:
+    """log(column - min + offset), with the offset log-uniform in [0.01, 1]: a left-skewed column."""
+    return torch.log(column - column.min() + log_uniform(0.01, 1.0))
+
+
+def _power_transform(column: torch.Tensor) -> torch.Tensor:
+    """sign(column) |column|^p, with p log-uniform in [0.5, 3]: lighter or heavier tails."""
+    return column.sign() * column.abs() ** log_uniform(0.5, 3.0)
+
+
+def _sigmoid_transform(column: torch.Tensor) -> torch.Tensor:
+    """sigmoid(scale * column), with the scale log-uniform in [0.5, 5]: a bounded, saturated column."""
+    return torch.sigmoid(column * log_uniform(0.5, 5.0))
+
+
+COLUMN_TRANSFORMS = {
+    "exp": _exp_transform,
+    "log": _log_transform,
+    "power": _power_transform,
+    "sigmoid": _sigmoid_transform,
+}
+
+
+def _transform_column(column: torch.Tensor, transform: str) -> torch.Tensor:
+    """The standardized `column`, with its outliers clipped, after the monotone `transform` of COLUMN_TRANSFORMS, clipped and standardized again."""
+    transformed = COLUMN_TRANSFORMS[transform](_clip_outliers(column[:, None]))
+    return standardize(_clip_outliers(transformed))[:, 0]
+
+
+def _transform_columns(x: torch.Tensor, transforms: list[str]) -> torch.Tensor:
+    """The standardized columns of `x`, where each column, with a uniform random share of them, gets a uniform random transform of `transforms` (see _transform_column)."""
+    column_prob = random.random()
+    columns = [
+        _transform_column(column, random.choice(transforms))
+        if random.random() < column_prob
+        else column
+        for column in x.T
+    ]
+    return torch.stack(columns, dim=1)
+
+
+def _duplicate_columns(x: torch.Tensor) -> torch.Tensor:
+    """`x` where each column, with a uniform random share of them, is replaced by a copy of a uniform random column."""
+    num_columns = x.shape[1]
+    duplicate = torch.rand(num_columns) < random.random()
+    return torch.where(duplicate, x[:, torch.randint(num_columns, (num_columns,))], x)
+
+
+def _add_missing(x: torch.Tensor, rate: float) -> torch.Tensor:
+    """`x` with each cell missing (NaN) with probability `rate`, independently."""
+    return x.masked_fill(torch.rand_like(x) < rate, torch.nan)
+
+
+def _add_label_noise(y: torch.Tensor, rate: float) -> torch.Tensor:
+    """The classes `y`, where each row gets a uniform random class with probability `rate`."""
+    noisy = torch.rand(len(y)) < rate
+    return torch.where(noisy, torch.randint_like(y, y.max() + 1), y)
 
 
 def _sample_feature_categories(

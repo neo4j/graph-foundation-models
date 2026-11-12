@@ -8,12 +8,20 @@ regression = false
 train_share_range = [0.1, 0.9]
 contiguous_features_prob = 0.5
 sorted_features_prob = 0.5
+duplicate_table_prob = 0.1
 two_classes_prob = 0.5
+parent_features_prob = 0.3
 root_features_prob = 0.1
 categorical_table_prob = 0.2
 num_categories_gamma = [1.0, 10.0]
 category_ordered_prob = 0.3
 class_concentration_range = [0.3, 30.0]
+transform_table_prob = 0.2
+column_transforms = ["exp", "log", "power", "sigmoid"]
+missing_table_prob = 0.2
+max_missing_rate = 0.3
+label_noise_table_prob = 0.1
+max_label_noise = 0.2
 merge_groups_prob = 0.5
 
 
@@ -45,6 +53,7 @@ combine_parents_prob = 0.5
 parent_combines = ["sum", "product", "max", "logsumexp"]
 target_modes = ["threshold", "nearest", "softmax"]
 category_modes = ["threshold", "nearest", "softmax"]
+root_converter_prob = 0.2
 write_back_prob = 0.7
 softmax_scale_range = [1.0, 10.0]
 
