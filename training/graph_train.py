@@ -13,6 +13,7 @@ import torch.nn as nn
 from evaluation.graphs import (
     baseline_records,
     evaluate,
+    load_graphland_graphs,
     load_prior_graphs,
     load_real_graphs,
 )
@@ -124,6 +125,7 @@ if __name__ == "__main__":
     validation_sets = {
         "prior": load_prior_graphs(data_config, config_path.stem),
         "real": load_real_graphs(),
+        "graphland": load_graphland_graphs(["tolokers-2"]),
     }
     records_path = run_dir / "eval.jsonl"
     for name, graphs in validation_sets.items():

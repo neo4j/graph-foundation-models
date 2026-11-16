@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.model_selection import train_test_split
+from torch_geometric.data import Data
 from torch_geometric.datasets import (
     Amazon,
     GraphLandDataset,
@@ -45,32 +46,34 @@ REAL_GRAPHS = {
     "amazon computers": partial(Amazon, PYG_DIR, "Computers"),
     "amazon photo": partial(Amazon, PYG_DIR, "Photo"),
     "minesweeper": partial(HeterophilousGraphDataset, PYG_DIR, "Minesweeper"),
-    "tolokers-2": partial(
-        GraphLandDataset,
-        GRAPHLAND_DIR,
-        "tolokers-2",
-        split="RH",
-        numerical_features_transform=None,
-        fraction_features_transform=None,
-        categorical_features_transform=None,
-        regression_targets_transform=None,
-    ),
 }
+GRAPHLAND_DATASETS = (
+    "tolokers-2",
+    "city-reviews",
+    "artnet-exp",
+    "hm-prices",
+    "avazu-ctr",
+    "city-roads-M",
+    "city-roads-L",
+    "twitch-views",
+    "artnet-views",
+)
 NUM_NEIGHBOR_HOPS = 2
 
-Graph = tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, int]
+Graph = tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, int, int]
 
 
 def graph_record(graph: Graph, metrics: dict[str, float]) -> dict[str, object]:
     """The group, the size and the metrics of one graph."""
-    group, x, y, edge_index, num_train = graph
+    group, x, y, edge_index, num_train, num_test = graph
     return {
         "group": group,
         "num_nodes": len(x),
         "num_edges": edge_index.shape[1],
         "num_features": x.shape[1],
-        "num_classes": num_classes(y),
+        "num_classes": num_classes(y[: num_train + num_test]),
         "num_train": num_train,
+        "num_test": num_test,
         "metrics": metrics,
     }
 
@@ -80,14 +83,15 @@ def _generate_graph(
     graph_config: dict[str, object],
     num_nodes: int,
     task: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """A graph with `num_nodes` nodes and targets of the `task`: features, standardized targets, edge index and num_train."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """A graph with `num_nodes` nodes and targets of the `task`: features, standardized targets, edge index, num_train and num_test (all other nodes)."""
     while True:
         x, y, edge_index, num_train, _ = generate_graph(
             table_generator, graph_config, num_nodes
         )
         if is_task(y, task):
-            return x, standardize_targets(y, num_train), edge_index, num_train
+            y = standardize_targets(y, num_train)
+            return x, y, edge_index, num_train, num_nodes - num_train
 
 
 def make_prior_graphs(
@@ -135,23 +139,66 @@ def load_prior_graphs(
     return torch.load(path)
 
 
-def load_real_graphs(seed: int = 0) -> list[Graph]:
-    """Real graphs, with half of the nodes as train nodes and all classes in both halves.
+def _ordered_graph(
+    name: str, data: Data, order: torch.Tensor, num_train: int, num_test: int
+) -> Graph:
+    """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
 
-    The nodes are reordered so that the train nodes come first, and the edge index follows.
+    The edge index follows the order. The features and a regression target are standardized
+    with the train nodes.
     """
+    new_ids = torch.empty_like(order)
+    new_ids[order] = torch.arange(len(order))
+    x = standardize(data.x[order], num_train)
+    y = standardize_targets(data.y[order], num_train)
+    return name, x, y, new_ids[data.edge_index], num_train, num_test
+
+
+def load_real_graphs(seed: int = 0) -> list[Graph]:
+    """Real classification graphs, with half of the nodes as train nodes and all classes in both halves."""
     graphs = []
     for name, load in REAL_GRAPHS.items():
         data = load()[0]
-        y = data.y.unique(return_inverse=True)[1]
+        data.y = data.y.unique(return_inverse=True)[1]
         train_nodes, test_nodes = train_test_split(
-            np.arange(len(y)), test_size=0.5, stratify=y.numpy(), random_state=seed
+            np.arange(len(data.y)),
+            test_size=0.5,
+            stratify=data.y.numpy(),
+            random_state=seed,
         )
         order = torch.from_numpy(np.concatenate([train_nodes, test_nodes]))
-        new_ids = torch.empty_like(order)
-        new_ids[order] = torch.arange(len(order))
-        x = standardize(data.x[order], len(train_nodes))
-        graphs.append((name, x, y[order], new_ids[data.edge_index], len(train_nodes)))
+        graphs.append(
+            _ordered_graph(name, data, order, len(train_nodes), len(test_nodes))
+        )
+    return graphs
+
+
+def load_graphland_graphs(names: tuple[str, ...] = GRAPHLAND_DATASETS) -> list[Graph]:
+    """GraphLand with RL split. Missing cells set to the most frequent value by the loader, categorical features are codes.
+    """
+    graphs = []
+    for name in names:
+        dataset = GraphLandDataset(
+            GRAPHLAND_DIR,
+            name,
+            split="RL",
+            numerical_features_transform=None,
+            fraction_features_transform=None,
+            categorical_features_transform=None,
+            regression_targets_transform=None,
+        )
+        data = dataset[0]
+        if dataset.task != "regression":
+            data.y = data.y.nan_to_num().long()
+        unscored = ~(data.train_mask | data.test_mask)
+        order = torch.cat(
+            [
+                mask.nonzero().flatten()
+                for mask in (data.train_mask, data.test_mask, unscored)
+            ]
+        )
+        num_train, num_test = int(data.train_mask.sum()), int(data.test_mask.sum())
+        graphs.append(_ordered_graph(name, data, order, num_train, num_test))
     return graphs
 
 
@@ -200,15 +247,18 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         for graph in graphs:
-            _, x, y, edge_index, num_train = graph
+            _, x, y, edge_index, num_train, num_test = graph
+            num_scored = num_train + num_test
             baselines = task_baselines(y)
             for name, baseline in baselines.items():
-                metrics = baseline_metrics(baseline, x, y, num_train)
+                metrics = baseline_metrics(
+                    baseline, x[:num_scored], y[:num_scored], num_train
+                )
                 records[name].append(graph_record(graph, metrics))
             metrics = baseline_metrics(
                 baselines["gradient boosting"],
-                neighbor_means(x, edge_index, NUM_NEIGHBOR_HOPS),
-                y,
+                neighbor_means(x, edge_index, NUM_NEIGHBOR_HOPS)[:num_scored],
+                y[:num_scored],
                 num_train,
             )
             records["gradient boosting, neighbor means"].append(
@@ -216,7 +266,9 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
             )
             if not y.is_floating_point():
                 probs = label_propagation_probs(y[:num_train], edge_index, len(y))
-                metrics = classification_metrics(probs, y[:num_train], y[num_train:])
+                metrics = classification_metrics(
+                    probs[:num_test], y[:num_train], y[num_train:num_scored]
+                )
                 records["label propagation"].append(graph_record(graph, metrics))
     return records
 
@@ -235,10 +287,12 @@ def evaluate(
     with torch.random.fork_rng():
         torch.manual_seed(seed)
         for graph in graphs:
-            _, x, y, edge_index, num_train = graph
+            _, x, y, edge_index, num_train, num_test = graph
             logits = model(
                 x.to(device), y[:num_train].to(device), edge_index.to(device)
             )
-            metrics = model_metrics(logits, y, num_train, model.bins)
+            metrics = model_metrics(
+                logits[:num_test], y[: num_train + num_test], num_train, model.bins
+            )
             records.append(graph_record(graph, metrics))
     return records

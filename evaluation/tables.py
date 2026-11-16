@@ -29,7 +29,7 @@ from sklearn.ensemble import (
 )
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
@@ -104,7 +104,7 @@ def class_probabilities(logits: torch.Tensor, y_train: torch.Tensor) -> torch.Te
 def classification_metrics(
     probs: torch.Tensor, y_train: torch.Tensor, y_test: torch.Tensor
 ) -> dict[str, float]:
-    """Loss, accuracy, ROC-AUC and loss reduction of the class probabilities (num_test, num_classes) of one table.
+    """Loss, accuracy, ROC-AUC, loss reduction, and for two classes average precision (AP), of the class probabilities (num_test, num_classes) of one table.
 
     The loss clips the probabilities at 1e-6, so that a few confident errors of a baseline do not
     make its loss infinite. The loss reduction is the loss of a class-frequency-weighted flat
@@ -113,15 +113,18 @@ def classification_metrics(
     loss = -probs[torch.arange(len(y_test)), y_test].clamp(min=1e-6).log().mean()
     class_shares = torch.bincount(y_train, minlength=probs.shape[1]) / len(y_train)
     baseline_loss = -class_shares[y_test].log().mean()
-    scores = probs[:, 1] if probs.shape[1] == 2 else probs
-    return {
+    binary = probs.shape[1] == 2
+    labels = y_test.cpu().numpy()
+    scores = (probs[:, 1] if binary else probs).double().cpu().numpy()
+    metrics = {
         "loss": loss.item(),
         "accuracy": (probs.argmax(dim=1) == y_test).float().mean().item(),
-        "roc_auc": roc_auc_score(
-            y_test.cpu().numpy(), scores.double().cpu().numpy(), multi_class="ovo"
-        ),
+        "roc_auc": roc_auc_score(labels, scores, multi_class="ovo"),
         "loss_reduction": (baseline_loss - loss).item(),
     }
+    if binary:
+        metrics["ap"] = average_precision_score(labels, scores)
+    return metrics
 
 
 def regression_metrics(
