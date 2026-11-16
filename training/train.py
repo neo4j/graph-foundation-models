@@ -1,5 +1,4 @@
 import argparse
-import json
 import logging
 import shutil
 import sys
@@ -12,19 +11,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.tabular_fm import RegressionBins, TabularFM
-from priors.generate_table import TableGenerator
-from training.evaluation import (
+from evaluation.tables import (
     baseline_records,
     evaluate,
     format_metrics,
-    group_means,
     load_prior_tables,
     load_real_tables,
+    log_evaluation,
     mean_metrics,
     model_metrics,
     standardize_targets,
 )
+from model.tabular_fm import RegressionBins, TabularFM
+from priors.generate_table import TableGenerator
 
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
@@ -158,18 +157,6 @@ def gradient_noise(
         "grad_noise": noise,
         "noise_scale": noise / signal,
     }
-
-
-def log_evaluation(
-    name: str, model_name: str, step: int, records: list[dict[str, object]], path: Path
-) -> None:
-    """Log the mean metrics of each group of the validation set `name`, and append the record of each table to the JSON lines file `path`."""
-    for group, metrics in group_means(records).items():
-        logger.info(f"  {name} {group}: {format_metrics(metrics)}")
-    with open(path, "a") as f:
-        for record in records:
-            line = {"set": name, "model": model_name, "step": step, **record}
-            f.write(json.dumps(line) + "\n")
 
 
 if __name__ == "__main__":

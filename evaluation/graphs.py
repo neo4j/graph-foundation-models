@@ -18,9 +18,7 @@ from torch_geometric.datasets import (
 from torch_geometric.nn.models import LabelPropagation
 from torch_geometric.utils import scatter
 
-from priors.generate_graph import generate_graph
-from priors.generate_table import TableGenerator
-from training.evaluation import (
+from evaluation.tables import (
     PRIOR_FEATURE_RANGES,
     PRIOR_NUM_ROWS,
     PRIOR_TABLES_PER_NUM_ROWS,
@@ -35,6 +33,8 @@ from training.evaluation import (
     task_baselines,
     task_table_generator,
 )
+from priors.generate_graph import generate_graph
+from priors.generate_table import TableGenerator
 
 
 PRIOR_GRAPHS_DIR = Path(__file__).parents[1] / "data" / "validation" / "graph_prior"

@@ -36,7 +36,7 @@ class TargetEmbedding(nn.Module):
 class RegressionBins(nn.Module):
     """Bins of a standardized regression target, with equal mass under the standard normal.
 
-    The borders are the quantiles. The center of a bin is the mean of the standard normal inside it. 
+    The borders are the quantiles. The center of a bin is the mean of the standard normal inside it.
     The model predicts a regression target as a distribution over the bins.
     """
 
@@ -260,8 +260,9 @@ class InContextLearner(nn.Module):
         over the bins (num_test, num_bins) for a regression target.
         """
         num_train = len(y_train)
-        rows[:num_train] += self.target_embedding(y_train)
-        rows = rows[None]
+        rows = torch.cat(
+            [rows[:num_train] + self.target_embedding(y_train), rows[num_train:]]
+        )[None]
         for block in self.blocks:
             rows = block(rows, rows[:, :num_train])
         logits = self.head(self.norm(rows[0, num_train:]))

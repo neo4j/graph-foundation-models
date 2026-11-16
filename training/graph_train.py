@@ -10,28 +10,28 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from model.graph_fm import GraphFM
-from priors.generate_graph import generate_graph
-from priors.generate_table import TableGenerator
-from training.evaluation import (
-    format_metrics,
-    mean_metrics,
-    model_metrics,
-    standardize_targets,
-)
-from training.graph_evaluation import (
+from evaluation.graphs import (
     baseline_records,
     evaluate,
     load_prior_graphs,
     load_real_graphs,
 )
+from evaluation.tables import (
+    format_metrics,
+    log_evaluation,
+    mean_metrics,
+    model_metrics,
+    standardize_targets,
+)
+from model.graph_fm import GraphFM
+from priors.generate_graph import generate_graph
+from priors.generate_table import TableGenerator
 from training.train import (
     CONFIGS_DIR,
     RUNS_DIR,
     build_scheduler,
     flat_gradient,
     gradient_noise,
-    log_evaluation,
     prediction_loss,
     submodule_gradient_norms,
     summarize_gradients,

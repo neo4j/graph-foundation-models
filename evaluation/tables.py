@@ -1,3 +1,5 @@
+import json
+import logging
 import math
 import random
 import warnings
@@ -32,11 +34,13 @@ from sklearn.model_selection import train_test_split
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 
+from model.graph_fm import GraphFM
 from model.tabular_fm import RegressionBins
 from priors.generate_table import TableGenerator
 
 
 PRIOR_TABLES_DIR = Path(__file__).parents[1] / "data" / "validation" / "prior"
+TALENT_DIR = Path(__file__).parents[1] / "data" / "talent"
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
 PRIOR_TASKS = ("binary", "multiclass", "regression")
 PRIOR_NUM_ROWS = (128, 215, 362, 609, 1024, 2048, 4096)
@@ -75,6 +79,8 @@ REGRESSION_BASELINES = {
 }
 
 Table = tuple[str, torch.Tensor, torch.Tensor, int]
+
+logger = logging.getLogger(__name__)
 
 
 def standardize_targets(y: torch.Tensor, num_train: int) -> torch.Tensor:
@@ -121,10 +127,13 @@ def classification_metrics(
 def regression_metrics(
     y_pred: torch.Tensor, y_train: torch.Tensor, y_test: torch.Tensor
 ) -> dict[str, float]:
-    """R² of the point predictions (num_test,) of one table, relative to the mean of the train rows."""
+    """RMSE and R² of the point predictions (num_test,) of one table, in the standardized scale of the targets. R² is relative to the mean of the train rows."""
     squared_errors = ((y_pred - y_test) ** 2).mean()
     baseline_squared_errors = ((y_train.mean() - y_test) ** 2).mean()
-    return {"r2": (1 - squared_errors / baseline_squared_errors).item()}
+    return {
+        "rmse": squared_errors.sqrt().item(),
+        "r2": (1 - squared_errors / baseline_squared_errors).item(),
+    }
 
 
 def bin_metrics(
@@ -213,6 +222,18 @@ def format_metrics(metrics: dict[str, float]) -> str:
     return "  ".join(f"{key} {value:.4f}" for key, value in metrics.items())
 
 
+def log_evaluation(
+    name: str, model_name: str, step: int, records: list[dict[str, object]], path: Path
+) -> None:
+    """Log the mean metrics of each group of the validation set `name`, and append the record of each table to the JSON lines file `path`."""
+    for group, metrics in group_means(records).items():
+        logger.info(f"  {name} {group}: {format_metrics(metrics)}")
+    with open(path, "a") as f:
+        for record in records:
+            line = {"set": name, "model": model_name, "step": step, **record}
+            f.write(json.dumps(line) + "\n")
+
+
 def task_table_generator(
     data_config: dict[str, dict[str, object]], task: str, **table_config: object
 ) -> TableGenerator:
@@ -285,11 +306,13 @@ def load_prior_tables(
 
 
 def standardize(x: torch.Tensor, num_train: int) -> torch.Tensor:
-    """Drop the columns that are constant in the train rows, and scale the other columns with the mean and std of the train rows."""
+    """Drop the columns that are constant in the train rows, and scale the other columns with the mean and std of the train cells that are not missing."""
     x_train = x[:num_train]
-    std = x_train.std(dim=0)
+    counts = x_train.isfinite().sum(dim=0)
+    mean = x_train.nan_to_num().sum(dim=0) / counts
+    std = ((x_train - mean).nan_to_num() ** 2).sum(dim=0).div(counts - 1).sqrt()
     keep = std > 0
-    return (x[:, keep] - x_train.mean(dim=0)[keep]) / std[keep]
+    return (x[:, keep] - mean[keep]) / std[keep]
 
 
 def load_real_tables(seed: int = 0) -> list[Table]:
@@ -342,18 +365,94 @@ def baseline_records(tables: list[Table]) -> dict[str, list[dict[str, object]]]:
 def evaluate(
     model: nn.Module, tables: list[Table], device: torch.device, seed: int = 0
 ) -> list[dict[str, object]]:
-    """The record of the model on each table.
+    """The record of the model on each table. A GraphFM sees a table as a graph without edges.
 
     The column IDs are drawn with a fixed seed, so the results of different steps can be compared.
     The random state of training does not change.
     """
     model.eval()
+    no_edges = torch.empty(2, 0, dtype=torch.long, device=device)
     records = []
     with torch.random.fork_rng():
         torch.manual_seed(seed)
         for table in tables:
             _, x, y, num_train = table
-            logits = model(x.to(device), y[:num_train].to(device))
+            inputs = (x.to(device), y[:num_train].to(device))
+            logits = (
+                model(*inputs, no_edges)
+                if isinstance(model, GraphFM)
+                else model(*inputs)
+            )
             metrics = model_metrics(logits, y, num_train, model.bins)
             records.append(table_record(table, metrics))
     return records
+
+
+def _ordinal_codes(train: np.ndarray, test: np.ndarray) -> list[np.ndarray]:
+    """The codes of one categorical column, in the sorted order of the train categories.
+
+    A test category that is not in train gets the code of the most frequent train
+    category, as in TALENT.
+    """
+    categories, codes, counts = np.unique(
+        train, return_inverse=True, return_counts=True
+    )
+    positions = np.searchsorted(categories, test).clip(max=len(categories) - 1)
+    test_codes = np.where(categories[positions] == test, positions, counts.argmax())
+    return [codes, test_codes]
+
+
+def load_talent_table(directory: Path) -> Table:
+    """One TALENT dataset as a table. The validation split is not used.
+    Categorical columns (missing values included) become codes (see _ordinal_codes).
+    The columns and a regression target are standardized with the train rows.
+    """
+    with open(directory / "info.json") as f:
+        info = json.load(f)
+    splits = ("train", "test")
+    parts = []
+    if info["n_num_features"]:
+        parts.append(
+            [
+                np.load(directory / f"N_{split}.npy", allow_pickle=True).astype(
+                    np.float32
+                )
+                for split in splits
+            ]
+        )
+    if info["n_cat_features"]:
+        train, test = [
+            np.load(directory / f"C_{split}.npy", allow_pickle=True).astype(str)
+            for split in splits
+        ]
+        codes = [_ordinal_codes(train[:, j], test[:, j]) for j in range(train.shape[1])]
+        parts.append(
+            [np.stack([c[i] for c in codes], axis=1).astype(np.float32) for i in (0, 1)]
+        )
+    x = np.concatenate([np.concatenate([p[i] for p in parts], axis=1) for i in (0, 1)])
+    y_train, y_test = [
+        np.load(directory / f"y_{split}.npy", allow_pickle=True) for split in splits
+    ]
+    y = np.concatenate([y_train, y_test])
+    if info["task_type"] == "regression":
+        y = y.astype(np.float32)
+    else:
+        y = np.unique(y, return_inverse=True)[1]
+    x, y, num_train = torch.from_numpy(x), torch.from_numpy(y), len(y_train)
+    return (
+        directory.name,
+        standardize(x, num_train),
+        standardize_targets(y, num_train),
+        num_train,
+    )
+
+
+def load_talent_tables(max_classes: int, max_rows: int | None = None) -> list[Table]:
+    """The TALENT datasets in TALENT_DIR with at most `max_classes` classes and `max_rows` train plus test rows, by name (see load_talent_table)."""
+    tables = [load_talent_table(d) for d in sorted(TALENT_DIR.iterdir())]
+    return [
+        t
+        for t in tables
+        if num_classes(t[2]) <= max_classes
+        and (max_rows is None or len(t[1]) <= max_rows)
+    ]
