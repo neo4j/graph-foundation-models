@@ -41,6 +41,7 @@ from priors.generate_table import TableGenerator
 
 PRIOR_TABLES_DIR = Path(__file__).parents[1] / "data" / "validation" / "prior"
 TALENT_DIR = Path(__file__).parents[1] / "data" / "talent"
+TALENT_DATASETS = tuple(d.name for d in sorted(TALENT_DIR.iterdir()))
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
 PRIOR_TASKS = ("binary", "multiclass", "regression")
 PRIOR_NUM_ROWS = (128, 215, 362, 609, 1024, 2048, 4096)
@@ -395,7 +396,7 @@ def _ordinal_codes(train: np.ndarray, test: np.ndarray) -> list[np.ndarray]:
     """The codes of one categorical column, in the sorted order of the train categories.
 
     A test category that is not in train gets the code of the most frequent train
-    category, as in TALENT.
+    category.
     """
     categories, codes, counts = np.unique(
         train, return_inverse=True, return_counts=True
@@ -450,12 +451,6 @@ def load_talent_table(directory: Path) -> Table:
     )
 
 
-def load_talent_tables(max_classes: int, max_rows: int | None = None) -> list[Table]:
-    """The TALENT datasets in TALENT_DIR with at most `max_classes` classes and `max_rows` train plus test rows, by name (see load_talent_table)."""
-    tables = [load_talent_table(d) for d in sorted(TALENT_DIR.iterdir())]
-    return [
-        t
-        for t in tables
-        if num_classes(t[2]) <= max_classes
-        and (max_rows is None or len(t[1]) <= max_rows)
-    ]
+def load_talent_tables(names: tuple[str, ...] = TALENT_DATASETS) -> list[Table]:
+    """The TALENT datasets `names` in TALENT_DIR (see load_talent_table)."""
+    return [load_talent_table(TALENT_DIR / name) for name in names]

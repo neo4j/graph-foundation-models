@@ -11,11 +11,12 @@ import torch
 import torch.nn as nn
 
 from evaluation.graphs import (
+    VALIDATION_DATASETS,
     baseline_records,
     evaluate,
     load_graphland_graphs,
     load_prior_graphs,
-    load_real_graphs,
+    load_pyg_graphs,
 )
 from evaluation.tables import (
     format_metrics,
@@ -124,7 +125,7 @@ if __name__ == "__main__":
     table_generator = TableGenerator.from_config(data_config)
     validation_sets = {
         "prior": load_prior_graphs(data_config, config_path.stem),
-        "real": load_real_graphs(),
+        "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
         "graphland": load_graphland_graphs(["tolokers-2"]),
     }
     records_path = run_dir / "eval.jsonl"

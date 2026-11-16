@@ -7,17 +7,18 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
-from sklearn.model_selection import train_test_split
 from torch_geometric.data import Data
 from torch_geometric.datasets import (
     Amazon,
     GraphLandDataset,
     HeterophilousGraphDataset,
     Planetoid,
+    WikiCS,
 )
 from torch_geometric.nn.models import LabelPropagation
-from torch_geometric.utils import scatter
+from torch_geometric.utils import scatter, to_undirected
 
 from evaluation.tables import (
     PRIOR_FEATURE_RANGES,
@@ -41,12 +42,30 @@ from priors.generate_table import TableGenerator
 PRIOR_GRAPHS_DIR = Path(__file__).parents[1] / "data" / "validation" / "graph_prior"
 GRAPHLAND_DIR = Path(__file__).parents[1] / "data" / "graphland"
 PYG_DIR = Path(__file__).parents[1] / "data" / "pyg"
-REAL_GRAPHS = {
+PYG_DATASETS = {
     "cora": partial(Planetoid, PYG_DIR, "Cora"),
+    "pubmed": partial(Planetoid, PYG_DIR, "PubMed"),
     "amazon computers": partial(Amazon, PYG_DIR, "Computers"),
     "amazon photo": partial(Amazon, PYG_DIR, "Photo"),
+    "wiki-cs": partial(WikiCS, PYG_DIR / "wiki-cs", is_undirected=True),
+    "roman-empire": partial(HeterophilousGraphDataset, PYG_DIR, "Roman-empire"),
+    "amazon-ratings": partial(HeterophilousGraphDataset, PYG_DIR, "Amazon-ratings"),
     "minesweeper": partial(HeterophilousGraphDataset, PYG_DIR, "Minesweeper"),
+    "tolokers": partial(HeterophilousGraphDataset, PYG_DIR, "Tolokers"),
+    "questions": partial(HeterophilousGraphDataset, PYG_DIR, "Questions"),
 }
+VALIDATION_DATASETS = ("cora", "amazon computers", "amazon photo", "minesweeper")
+BASIC_DATASETS = ("amazon-ratings", "pubmed", "questions", "wiki-cs")
+HETEROPHILIC_DATASETS = (
+    "roman-empire",
+    "amazon-ratings",
+    "minesweeper",
+    "tolokers",
+    "questions",
+)
+PCA_DATASETS = ("amazon-ratings", "questions")
+PCA_DIMS = 64
+NUM_RANDOM_SPLITS = 10
 GRAPHLAND_DATASETS = (
     "tolokers-2",
     "city-reviews",
@@ -139,7 +158,7 @@ def load_prior_graphs(
     return torch.load(path)
 
 
-def _ordered_graph(
+def ordered_graph(
     name: str, data: Data, order: torch.Tensor, num_train: int, num_test: int
 ) -> Graph:
     """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
@@ -154,27 +173,49 @@ def _ordered_graph(
     return name, x, y, new_ids[data.edge_index], num_train, num_test
 
 
-def load_real_graphs(seed: int = 0) -> list[Graph]:
-    """Real classification graphs, with half of the nodes as train nodes and all classes in both halves."""
-    graphs = []
-    for name, load in REAL_GRAPHS.items():
-        data = load()[0]
-        data.y = data.y.unique(return_inverse=True)[1]
-        train_nodes, test_nodes = train_test_split(
-            np.arange(len(data.y)),
-            test_size=0.5,
-            stratify=data.y.numpy(),
-            random_state=seed,
+def _stratified_split(
+    name: str, data: Data, seed: int, train_share: float, validation_share: float
+) -> Graph:
+    """The graph `data` with a random split stratified by class: `train_share` of the nodes of each class are train nodes, `validation_share` are validation nodes, and the rest are test nodes.
+
+    The train nodes come first, then the test nodes, then the validation nodes, which stay
+    in the graph but are not scored.
+    """
+    generator = np.random.default_rng(seed)
+    y = data.y.numpy()
+    parts = [[], [], []]
+    for label in np.unique(y):
+        nodes = generator.permutation(np.flatnonzero(y == label))
+        cuts = np.round(
+            len(nodes) * np.array([train_share, train_share + validation_share])
         )
-        order = torch.from_numpy(np.concatenate([train_nodes, test_nodes]))
-        graphs.append(
-            _ordered_graph(name, data, order, len(train_nodes), len(test_nodes))
-        )
-    return graphs
+        for part, chunk in zip(parts, np.split(nodes, cuts.astype(int)), strict=True):
+            part.append(chunk)
+    train, validation, test = (np.concatenate(part) for part in parts)
+    order = torch.from_numpy(np.concatenate([train, test, validation]))
+    return ordered_graph(name, data, order, len(train), len(test))
 
 
-def load_graphland_graphs(names: tuple[str, ...] = GRAPHLAND_DATASETS) -> list[Graph]:
-    """GraphLand with RL split. Missing cells set to the most frequent value by the loader, categorical features are codes.
+def _mask_split(
+    name: str, data: Data, train_mask: torch.Tensor, test_mask: torch.Tensor
+) -> Graph:
+    """The graph `data` with the train and test nodes of the given masks, and the other nodes unscored after them."""
+    unscored = ~(train_mask | test_mask)
+    order = torch.cat(
+        [mask.nonzero().flatten() for mask in (train_mask, test_mask, unscored)]
+    )
+    return ordered_graph(name, data, order, int(train_mask.sum()), int(test_mask.sum()))
+
+
+def load_graphland_graphs(
+    names: tuple[str, ...] = GRAPHLAND_DATASETS,
+) -> list[Graph]:
+    """GraphLand graphs with their RL split, a random stratified 10%/10%/80% train/validation/test split.
+
+    The validation nodes and the nodes without a label stay in the graph but are not
+    scored. Numeric features are raw, with the missing cells set to the most frequent value
+    by the loader, categorical features are codes, and the graph is undirected.
+    Classification targets are classes, regression targets raw.
     """
     graphs = []
     for name in names:
@@ -190,15 +231,38 @@ def load_graphland_graphs(names: tuple[str, ...] = GRAPHLAND_DATASETS) -> list[G
         data = dataset[0]
         if dataset.task != "regression":
             data.y = data.y.nan_to_num().long()
-        unscored = ~(data.train_mask | data.test_mask)
-        order = torch.cat(
-            [
-                mask.nonzero().flatten()
-                for mask in (data.train_mask, data.test_mask, unscored)
+        graphs.append(_mask_split(name, data, data.train_mask, data.test_mask))
+    return graphs
+
+
+def load_pyg_graphs(
+    names: tuple[str, ...],
+    train_share: float | None = None,
+    validation_share: float = 0.0,
+    num_splits: int = NUM_RANDOM_SPLITS,
+) -> list[Graph]:
+    """PyG graphs, undirected, with the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split).
+
+    The text-embedding features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA.
+    """
+    graphs = []
+    for name in names:
+        data = PYG_DATASETS[name]()[0]
+        data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.y))
+        if name in PCA_DATASETS:
+            pca = PCA(PCA_DIMS, random_state=0)
+            data.x = torch.from_numpy(pca.fit_transform(data.x.numpy())).float()
+        if train_share is None:
+            splits = [
+                _mask_split(name, data, data.train_mask[:, i], data.test_mask[:, i])
+                for i in range(data.train_mask.shape[1])
             ]
-        )
-        num_train, num_test = int(data.train_mask.sum()), int(data.test_mask.sum())
-        graphs.append(_ordered_graph(name, data, order, num_train, num_test))
+        else:
+            splits = [
+                _stratified_split(name, data, seed, train_share, validation_share)
+                for seed in range(num_splits)
+            ]
+        graphs += splits
     return graphs
 
 
