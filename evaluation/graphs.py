@@ -115,7 +115,7 @@ def _generate_graph(
         x, y, edge_index, pairs, num_train, _ = generate_graph(
             table_generator, graph_config, num_nodes
         )
-        if task == "links" or is_task(y, task):
+        if pairs is not None if task == "links" else is_task(y, task):
             y = standardize_targets(y, num_train)
             return x, y, edge_index, pairs, num_train, len(y) - num_train
 

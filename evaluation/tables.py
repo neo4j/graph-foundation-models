@@ -229,9 +229,14 @@ def format_metrics(metrics: dict[str, float]) -> str:
 def log_evaluation(
     name: str, model_name: str, step: int, records: list[dict[str, object]], path: Path
 ) -> None:
-    """Log the mean metrics of each group of the validation set `name`, and append the record of each table to the JSON lines file `path`."""
+    """Log the mean metrics of each group of the validation set `name`, and append the record of each table to the JSON lines file `path`.
+
+    A group whose tables share no metric, such as the mean over classification and
+    regression tables, is not logged.
+    """
     for group, metrics in group_means(records).items():
-        logger.info(f"  {name} {group}: {format_metrics(metrics)}")
+        if metrics:
+            logger.info(f"  {name} {group}: {format_metrics(metrics)}")
     with open(path, "a") as f:
         for record in records:
             line = {"set": name, "model": model_name, "step": step, **record}

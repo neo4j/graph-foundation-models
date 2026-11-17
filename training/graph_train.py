@@ -4,6 +4,7 @@ import shutil
 import sys
 import time
 import tomllib
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +45,13 @@ from training.train import (
 logger = logging.getLogger(__name__)
 
 
+def graph_task(y: torch.Tensor, pairs: torch.Tensor | None) -> str:
+    """The task of a graph: links, regression or classification."""
+    if pairs is not None:
+        return "links"
+    return "regression" if y.is_floating_point() else "classification"
+
+
 def train_step(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -59,12 +67,13 @@ def train_step(
     each graph is the cross-entropy over its test nodes, or over its test pairs for a link
     task (see prediction_loss). Regression targets are standardized with the train nodes, as
     at inference.
-    Return the metrics of each graph, the gradient norms before clipping, the gradient norm
-    of each graph, and the seconds spent to generate the graphs.
+    A graph whose loss is not finite is logged and skipped.
+    Return the metrics of the graphs of each task, the gradient norms before clipping, the
+    gradient norm of each graph, and the seconds spent to generate the graphs.
     """
     model.train()
     optimizer.zero_grad()
-    metrics, graph_grad_norms = [], []
+    metrics, graph_grad_norms = defaultdict(list), []
     previous_gradient = 0
     generation_seconds = 0.0
     for _ in range(batch_size):
@@ -79,11 +88,12 @@ def train_step(
         logits = model(x.to(device), y[:num_train], edge_index.to(device), pairs)
         loss = prediction_loss(logits, y[num_train:], model.bins)
         if not loss.isfinite():
-            raise RuntimeError(
-                f"Loss is {loss.item()} on a graph with settings {settings}"
-            )
+            logger.warning(f"skipped a graph with loss {loss.item()}: {settings}")
+            continue
         (loss / batch_size).backward()
-        metrics.append(model_metrics(logits.detach(), y, num_train, model.bins))
+        metrics[graph_task(y, pairs)].append(
+            model_metrics(logits.detach(), y, num_train, model.bins)
+        )
         gradient = flat_gradient(model)
         graph_grad_norms.append(
             (batch_size * (gradient - previous_gradient)).norm().item()
@@ -95,6 +105,14 @@ def train_step(
     ).item()
     optimizer.step()
     return metrics, grad_norms, graph_grad_norms, generation_seconds
+
+
+def format_task_metrics(metrics: dict[str, list[dict[str, float]]]) -> str:
+    """One line with the mean metrics of each task."""
+    return "  ".join(
+        f"{task}: {format_metrics(mean_metrics(task_metrics))}"
+        for task, task_metrics in metrics.items()
+    )
 
 
 if __name__ == "__main__":
@@ -150,8 +168,10 @@ if __name__ == "__main__":
     scheduler = build_scheduler(
         optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
     )
-    interval_metrics, interval_grad_norms = [], []
-    interval_graph_grad_norms = []
+    interval_metrics = defaultdict(list)
+    interval_grad_norms, interval_graph_grad_norms = [], []
+    interval_seconds, interval_generation_seconds = 0.0, 0.0
+    torch.cuda.reset_peak_memory_stats()
 
     for step in range(1, train_config["num_steps"] + 1):
         lr = scheduler.get_last_lr()[0]
@@ -166,27 +186,47 @@ if __name__ == "__main__":
             device,
         )
         scheduler.step()
+        seconds = time.perf_counter() - start
         logger.info(
-            f"step {step}  {format_metrics(mean_metrics(metrics))}  lr {lr:.2e}  "
-            f"seconds {time.perf_counter() - start:.2f}  prior_seconds {generation_seconds:.2f}"
+            f"step {step}  {format_task_metrics(metrics)}  lr {lr:.2e}  "
+            f"seconds {seconds:.2f}  prior_seconds {generation_seconds:.2f}"
         )
-        interval_metrics += metrics
+        for task, task_metrics in metrics.items():
+            interval_metrics[task] += task_metrics
         interval_grad_norms.append(grad_norms)
         interval_graph_grad_norms += graph_grad_norms
+        interval_seconds += seconds
+        interval_generation_seconds += generation_seconds
         if step % train_config["log_interval"] == 0:
             logger.info(f"steps {step - train_config['log_interval'] + 1}-{step}")
-            logger.info(f"  train: {format_metrics(mean_metrics(interval_metrics))}")
+            for task, task_metrics in interval_metrics.items():
+                logger.info(
+                    f"  train {task}: {format_metrics(mean_metrics(task_metrics))}"
+                )
             logger.info(
                 f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, optimizer_config['max_grad_norm']))}"
             )
             logger.info(
                 f"  gradient noise: {format_metrics(gradient_noise(interval_grad_norms, interval_graph_grad_norms, train_config['batch_size']))}"
             )
+            timing = {
+                "seconds_per_step": interval_seconds / train_config["log_interval"],
+                "prior_seconds_per_step": interval_generation_seconds
+                / train_config["log_interval"],
+                "gpu_gib_max": torch.cuda.max_memory_allocated() / 2**30,
+            }
+            logger.info(f"  timing: {format_metrics(timing)}")
+            interval_metrics = defaultdict(list)
+            interval_grad_norms, interval_graph_grad_norms = [], []
+            interval_seconds, interval_generation_seconds = 0.0, 0.0
+            torch.cuda.reset_peak_memory_stats()
+        if step % train_config["eval_interval"] == 0:
+            start = time.perf_counter()
             for name, graphs in validation_sets.items():
                 records = evaluate(model, graphs, device)
                 log_evaluation(name, "graph_fm", step, records, records_path)
-            interval_metrics, interval_grad_norms = [], []
-            interval_graph_grad_norms = []
+            logger.info(f"  eval_seconds {time.perf_counter() - start:.0f}")
+            torch.save(model.state_dict(), run_dir / "graph_fm_latest.pt")
         if step == train_config["num_steps"] // 2:
             torch.save(model.state_dict(), run_dir / f"graph_fm_step{step}.pt")
     torch.save(model.state_dict(), run_dir / "graph_fm.pt")

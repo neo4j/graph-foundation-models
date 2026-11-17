@@ -300,24 +300,26 @@ def sample_link_pairs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Hold out `holdout_share` of the undirected edges as positive pairs, and sample as many non-edges as negative pairs.
 
-    Return the remaining edges (2, num_remaining) in both directions, the pairs (2, num_pairs)
-    in random order, their labels (num_pairs,) with 1 for an edge, and the number of context
-    pairs, `context_share` of the pairs, which come first. At most `max_pairs` pairs are made.
+    Return the remaining edges (2, num_remaining) in both directions, the pairs (2, num_pairs),
+    their labels (num_pairs,) with 1 for an edge, and the number of context pairs, about
+    `context_share` of the pairs, which come first. The pairs alternate edge and non-edge, so
+    the context pairs and the test pairs both have both labels. At most `max_pairs` pairs are
+    made, and fewer when the graph has fewer edges or non-edges.
     """
     source, target = edge_index[:, edge_index[0] < edge_index[1]]
-    num_held = min(max(1, round(holdout_share * len(source))), max_pairs // 2)
+    num_held = min(max(2, round(holdout_share * len(source))), max_pairs // 2)
+    negatives = negative_sampling(edge_index, num_nodes, num_held)
+    num_held = min(num_held, negatives.shape[1])
     order = torch.randperm(len(source))
     held, kept = order[:num_held], order[num_held:]
     positives = torch.stack([source[held], target[held]])
-    negatives = negative_sampling(edge_index, num_nodes, num_held)
-    pairs = torch.cat([positives, negatives], dim=1)
-    labels = torch.cat([torch.ones(num_held), torch.zeros(num_held)]).long()
-    order = torch.randperm(len(labels))
+    pairs = torch.stack([positives, negatives[:, :num_held]], dim=2).flatten(1)
+    labels = torch.tensor([1, 0]).repeat(num_held)
     remaining = to_undirected(
         torch.stack([source[kept], target[kept]]), num_nodes=num_nodes
     )
-    num_context = round(context_share * len(labels))
-    return remaining, pairs[:, order], labels[order], num_context
+    num_context = min(max(1, round(context_share * num_held)), num_held - 1)
+    return remaining, pairs, labels, 2 * num_context
 
 
 def generate_graph(
@@ -340,10 +342,12 @@ def generate_graph(
     for an edge and 0 for a non-edge, `num_train` is the number of context pairs, which come
     first, and the edge index has the remaining edges only (see sample_link_pairs). The
     context share of the pairs is drawn from `table_generator.train_share_range`.
+    A graph with fewer than two edges stays a node task.
     The graph settings are sampled from `graph_config`, the [data.graph] settings of the config.
     Without `num_nodes`, the number of nodes is sampled with `table_generator.sample_num_rows`.
     In a covariate SBM, the covariates set the blocks and so the topology.
-    In a covariate kNN graph, the covariates are the points.
+    In a covariate kNN graph, the covariates are the points. A missing feature counts as 0,
+    the mean, in the covariates.
     The covariates mix the features, the target and the hidden SCM values, which share causes with the features and the target.
     In all other graphs, the topology is sampled first, independently. Then the table is
     generated on it, where each node also depends on its neighbors with `neighbor_strength`.
@@ -356,7 +360,7 @@ def generate_graph(
         x, y, z, num_train, table_settings = table_generator.generate(
             num_rows=num_nodes
         )
-        sources = {"x": x, "y": y[:, None].float(), "z": z}
+        sources = {"x": x.nan_to_num(), "y": y[:, None].float(), "z": z}
         covariates = sample_covariates(sources, graph_settings["covariate_shares"])
         edge_index = sample_topology(num_nodes, graph_settings, covariates)
     else:
@@ -375,7 +379,7 @@ def generate_graph(
             aggregate, num_nodes
         )
     pairs = None
-    if graph_settings["link"]:
+    if graph_settings["link"] and edge_index.shape[1] >= 4:
         edge_index, pairs, y, num_train = sample_link_pairs(
             edge_index,
             num_nodes,
