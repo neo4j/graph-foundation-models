@@ -1,6 +1,6 @@
 [data.table]
 min_rows = 128
-max_rows = 1024
+max_rows = 2048
 min_features = 2
 max_features = 100
 max_classes = 10
@@ -107,7 +107,8 @@ warmup_share = 0.02
 max_grad_norm = 1.0
 
 [train]
-num_steps = 4000
+num_steps = 5000
+num_workers = 4
 batch_size = 64
 eval_interval = 250
 log_interval = 100

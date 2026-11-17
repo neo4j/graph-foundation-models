@@ -78,6 +78,7 @@ GRAPHLAND_DATASETS = (
     "artnet-views",
 )
 NUM_NEIGHBOR_HOPS = 2
+PRIOR_NUM_NODES = PRIOR_NUM_ROWS + (8192,)
 PRIOR_GRAPH_TASKS = PRIOR_TASKS + ("links",)
 LINK_HOLDOUT_SHARE = 0.1
 LINK_CONTEXT_SHARE = 0.5
@@ -125,9 +126,10 @@ def make_prior_graphs(
 ) -> list[Graph]:
     """Graphs from the prior for each group of few or many features, and binary, multiclass, regression or link targets.
 
-    The groups and the numbers of nodes are the same as for the prior tables (see
-    make_prior_tables), with half of the nodes as train nodes, or half of the pairs as context
-    pairs. Graphs with more nodes than the training graphs (`max_rows`) are in separate groups.
+    The groups are the same as for the prior tables (see make_prior_tables), and the numbers
+    of nodes are PRIOR_NUM_NODES, up to 8192, with half of the nodes as train nodes, or half
+    of the pairs as context pairs. Graphs with more nodes than the training graphs
+    (`max_rows`) are in separate groups.
     """
     random.seed(seed)
     np.random.seed(seed)  # noqa: NPY002
@@ -142,7 +144,7 @@ def make_prior_graphs(
                 max_features=max_features,
                 train_share_range=[0.5, 0.5],
             )
-            for num_nodes in PRIOR_NUM_ROWS:
+            for num_nodes in PRIOR_NUM_NODES:
                 group = f"{features}, {task}"
                 if num_nodes > data_config["table"]["max_rows"]:
                     group += f", >{data_config['table']['max_rows']} nodes"
