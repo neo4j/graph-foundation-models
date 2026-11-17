@@ -35,7 +35,7 @@ from evaluation.tables import (
     task_baselines,
     task_table_generator,
 )
-from priors.generate_graph import generate_graph
+from priors.generate_graph import generate_graph, sample_link_pairs
 from priors.generate_table import TableGenerator
 
 
@@ -78,13 +78,19 @@ GRAPHLAND_DATASETS = (
     "artnet-views",
 )
 NUM_NEIGHBOR_HOPS = 2
+PRIOR_GRAPH_TASKS = PRIOR_TASKS + ("links",)
+LINK_HOLDOUT_SHARE = 0.1
+LINK_CONTEXT_SHARE = 0.5
+MAX_LINK_PAIRS = 4096
 
-Graph = tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, int, int]
+Graph = tuple[
+    str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int
+]
 
 
 def graph_record(graph: Graph, metrics: dict[str, float]) -> dict[str, object]:
-    """The group, the size and the metrics of one graph."""
-    group, x, y, edge_index, num_train, num_test = graph
+    """The group, the size and the metrics of one graph. For a link task, num_train and num_test count pairs."""
+    group, x, y, edge_index, _, num_train, num_test = graph
     return {
         "group": group,
         "num_nodes": len(x),
@@ -102,32 +108,33 @@ def _generate_graph(
     graph_config: dict[str, object],
     num_nodes: int,
     task: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-    """A graph with `num_nodes` nodes and targets of the `task`: features, standardized targets, edge index, num_train and num_test (all other nodes)."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int]:
+    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_GRAPH_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs)."""
+    graph_config = graph_config | {"link_prob": float(task == "links")}
     while True:
-        x, y, edge_index, num_train, _ = generate_graph(
+        x, y, edge_index, pairs, num_train, _ = generate_graph(
             table_generator, graph_config, num_nodes
         )
-        if is_task(y, task):
+        if task == "links" or is_task(y, task):
             y = standardize_targets(y, num_train)
-            return x, y, edge_index, num_train, num_nodes - num_train
+            return x, y, edge_index, pairs, num_train, len(y) - num_train
 
 
 def make_prior_graphs(
     data_config: dict[str, dict[str, object]], seed: int = 0
 ) -> list[Graph]:
-    """Graphs from the prior for each group of few or many features, and binary, multiclass or regression targets.
+    """Graphs from the prior for each group of few or many features, and binary, multiclass, regression or link targets.
 
     The groups and the numbers of nodes are the same as for the prior tables (see
-    make_prior_tables), with half of the nodes as train nodes. Graphs with more nodes than the
-    training graphs (`max_rows`) are in separate groups.
+    make_prior_tables), with half of the nodes as train nodes, or half of the pairs as context
+    pairs. Graphs with more nodes than the training graphs (`max_rows`) are in separate groups.
     """
     random.seed(seed)
     np.random.seed(seed)  # noqa: NPY002
     torch.manual_seed(seed)
     graphs = []
     for features, (min_features, max_features) in PRIOR_FEATURE_RANGES.items():
-        for task in PRIOR_TASKS:
+        for task in PRIOR_GRAPH_TASKS:
             table_generator = task_table_generator(
                 data_config,
                 task,
@@ -170,7 +177,7 @@ def ordered_graph(
     new_ids[order] = torch.arange(len(order))
     x = standardize(data.x[order], num_train)
     y = standardize_targets(data.y[order], num_train)
-    return name, x, y, new_ids[data.edge_index], num_train, num_test
+    return name, x, y, new_ids[data.edge_index], None, num_train, num_test
 
 
 def _stratified_split(
@@ -235,23 +242,26 @@ def load_graphland_graphs(
     return graphs
 
 
+def _pyg_data(name: str) -> Data:
+    """The PyG graph `name`, undirected. The text-embedding features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA."""
+    data = PYG_DATASETS[name]()[0]
+    data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.y))
+    if name in PCA_DATASETS:
+        pca = PCA(PCA_DIMS, random_state=0)
+        data.x = torch.from_numpy(pca.fit_transform(data.x.numpy())).float()
+    return data
+
+
 def load_pyg_graphs(
     names: tuple[str, ...],
     train_share: float | None = None,
     validation_share: float = 0.0,
     num_splits: int = NUM_RANDOM_SPLITS,
 ) -> list[Graph]:
-    """PyG graphs, undirected, with the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split).
-
-    The text-embedding features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA.
-    """
+    """PyG graphs, undirected, with the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split)."""
     graphs = []
     for name in names:
-        data = PYG_DATASETS[name]()[0]
-        data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.y))
-        if name in PCA_DATASETS:
-            pca = PCA(PCA_DIMS, random_state=0)
-            data.x = torch.from_numpy(pca.fit_transform(data.x.numpy())).float()
+        data = _pyg_data(name)
         if train_share is None:
             splits = [
                 _mask_split(name, data, data.train_mask[:, i], data.test_mask[:, i])
@@ -264,6 +274,58 @@ def load_pyg_graphs(
             ]
         graphs += splits
     return graphs
+
+
+def _edge_split(name: str, data: Data, seed: int) -> Graph:
+    """The graph `data` as a link task: LINK_HOLDOUT_SHARE of its edges held out as pairs with as many non-edges, LINK_CONTEXT_SHARE of them as context pairs (see sample_link_pairs)."""
+    with torch.random.fork_rng():
+        torch.manual_seed(seed)
+        edge_index, pairs, y, num_train = sample_link_pairs(
+            data.edge_index,
+            len(data.x),
+            LINK_HOLDOUT_SHARE,
+            LINK_CONTEXT_SHARE,
+            MAX_LINK_PAIRS,
+        )
+    x = standardize(data.x, len(data.x))
+    return name, x, y, edge_index, pairs, num_train, len(y) - num_train
+
+
+def load_pyg_link_graphs(
+    names: tuple[str, ...], num_splits: int = NUM_RANDOM_SPLITS
+) -> list[Graph]:
+    """PyG graphs, undirected, as link tasks with `num_splits` random edge splits (see _edge_split)."""
+    return [
+        _edge_split(name, _pyg_data(name), seed)
+        for name in names
+        for seed in range(num_splits)
+    ]
+
+
+def pair_features(
+    x: torch.Tensor, edge_index: torch.Tensor, pairs: torch.Tensor
+) -> torch.Tensor:
+    """Features of the node `pairs` (2, num_pairs) for the baselines: the absolute differences of the node features, the degrees of the two nodes (their sum and absolute difference) and the common-neighbor count, Adamic-Adar and Jaccard scores."""
+    num_nodes = len(x)
+    adjacency = torch.zeros(num_nodes, num_nodes)
+    adjacency[edge_index[0], edge_index[1]] = 1
+    degrees = adjacency.sum(dim=1)
+    u, v = pairs
+    common = adjacency[u] * adjacency[v]
+    num_common = common.sum(dim=1)
+    adamic_adar = (common / degrees.clamp(min=2).log()).sum(dim=1)
+    jaccard = num_common / (degrees[u] + degrees[v] - num_common).clamp(min=1)
+    counts = torch.stack(
+        [
+            degrees[u] + degrees[v],
+            (degrees[u] - degrees[v]).abs(),
+            num_common,
+            adamic_adar,
+            jaccard,
+        ],
+        dim=1,
+    )
+    return torch.cat([(x[u] - x[v]).abs(), counts], dim=1)
 
 
 def neighbor_means(
@@ -305,15 +367,22 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
 
     The table baselines see only the node features. "gradient boosting, neighbor means" also
     sees the neighbor means of the features (see neighbor_means), and "label propagation",
-    for classification only, sees only the train labels and the edges.
+    for classification only, sees only the train labels and the edges. On a link task, the
+    classification baselines see the pair features (see pair_features).
     """
     records = defaultdict(list)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         for graph in graphs:
-            _, x, y, edge_index, num_train, num_test = graph
+            _, x, y, edge_index, pairs, num_train, num_test = graph
             num_scored = num_train + num_test
             baselines = task_baselines(y)
+            if pairs is not None:
+                features = pair_features(x, edge_index, pairs)
+                for name, baseline in baselines.items():
+                    metrics = baseline_metrics(baseline, features, y, num_train)
+                    records[name].append(graph_record(graph, metrics))
+                continue
             for name, baseline in baselines.items():
                 metrics = baseline_metrics(
                     baseline, x[:num_scored], y[:num_scored], num_train
@@ -351,9 +420,11 @@ def evaluate(
     with torch.random.fork_rng():
         torch.manual_seed(seed)
         for graph in graphs:
-            _, x, y, edge_index, num_train, num_test = graph
+            _, x, y, edge_index, pairs, num_train, num_test = graph
+            if pairs is not None:
+                pairs = pairs.to(device)
             logits = model(
-                x.to(device), y[:num_train].to(device), edge_index.to(device)
+                x.to(device), y[:num_train].to(device), edge_index.to(device), pairs
             )
             metrics = model_metrics(
                 logits[:num_test], y[: num_train + num_test], num_train, model.bins

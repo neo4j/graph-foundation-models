@@ -76,8 +76,48 @@ class NeighborEncoder(nn.Module):
         return nodes
 
 
+class PairEncoder(nn.Module):
+    """One row per node pair, from the node embeddings and the edges, symmetric in the two nodes.
+
+    The row is a linear map of the product and the sum of the two node embeddings, the sum of
+    the embeddings of their common neighbors, the log degrees of the two nodes (their sum and
+    their absolute difference) and the log count of the common neighbors.
+    """
+
+    def __init__(self, embed_dim: int):
+        super().__init__()
+        self.projection = nn.Linear(3 * embed_dim + 3, embed_dim)
+
+    def forward(
+        self, nodes: torch.Tensor, edge_index: torch.Tensor, pairs: torch.Tensor
+    ) -> torch.Tensor:
+        """Embed the `pairs` (2, num_pairs) of nodes with embeddings `nodes` (num_nodes, embed_dim) and edges `edge_index` (2, num_edges).
+
+        Return the pair embeddings (num_pairs, embed_dim).
+        """
+        adjacency = nodes.new_zeros(len(nodes), len(nodes))
+        adjacency[edge_index[0], edge_index[1]] = 1
+        log_degrees = adjacency.sum(dim=1).log1p()
+        u, v = pairs
+        common = adjacency[u] * adjacency[v]
+        counts = torch.stack(
+            [
+                log_degrees[u] + log_degrees[v],
+                (log_degrees[u] - log_degrees[v]).abs(),
+                common.sum(dim=1).log1p(),
+            ],
+            dim=1,
+        )
+        return self.projection(
+            torch.cat(
+                [nodes[u] * nodes[v], nodes[u] + nodes[v], common @ nodes, counts],
+                dim=1,
+            )
+        )
+
+
 class GraphFM(nn.Module):
-    """TabularFM with a NeighborEncoder between TF_row and TF_icl."""
+    """TabularFM with a NeighborEncoder between TF_row and TF_icl, and a PairEncoder for link tasks."""
 
     def __init__(
         self,
@@ -104,6 +144,7 @@ class GraphFM(nn.Module):
         self.neighbor_encoder = NeighborEncoder(
             num_cls_tokens * embed_dim, num_heads, num_neighbor_blocks
         )
+        self.pair_encoder = PairEncoder(num_cls_tokens * embed_dim)
         self.in_context_learner = InContextLearner(
             num_cls_tokens * embed_dim,
             num_heads,
@@ -113,16 +154,28 @@ class GraphFM(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, y_train: torch.Tensor, edge_index: torch.Tensor
+        self,
+        x: torch.Tensor,
+        y_train: torch.Tensor,
+        edge_index: torch.Tensor,
+        pairs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the model on a graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges).
 
-        The first nodes are the train nodes, with targets `y_train` (num_train,).
-        Return the logits of the test nodes over the classes or over the regression bins
-        (see InContextLearner).
+        For a node task, the first nodes are the train nodes, with targets `y_train`
+        (num_train,), and the logits of the test nodes are returned, over the classes or over
+        the regression bins (see InContextLearner). For a link task, `pairs` (2, num_pairs)
+        are node pairs, the first of which are the context pairs with labels `y_train`
+        (num_train,), 1 for an edge. No node has a target, all nodes are observed, and the
+        logits of the other pairs over the classes are returned.
         """
-        embeddings = self.cell_embedding(x, y_train)
-        embeddings = self.column_encoder(embeddings, len(y_train))
+        if pairs is None:
+            node_targets, num_observed = y_train, len(y_train)
+        else:
+            node_targets, num_observed = y_train[:0], len(x)
+        embeddings = self.cell_embedding(x, node_targets)
+        embeddings = self.column_encoder(embeddings, num_observed)
         nodes = self.row_encoder(embeddings)
         nodes = self.neighbor_encoder(nodes, edge_index)
-        return self.in_context_learner(nodes, y_train)
+        rows = nodes if pairs is None else self.pair_encoder(nodes, edge_index, pairs)
+        return self.in_context_learner(rows, y_train)

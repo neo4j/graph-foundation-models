@@ -3,7 +3,7 @@ import random
 from functools import partial
 
 import torch
-from torch_geometric.utils import remove_self_loops, to_undirected
+from torch_geometric.utils import negative_sampling, remove_self_loops, to_undirected
 
 from priors.generate_table import BASE_CONFIG_PATH, TableGenerator, load_data_config
 from priors.utils import log_uniform
@@ -30,6 +30,9 @@ def sample_graph_settings(
     degree_shape_range: list[float],
     rewire_prob_range: list[float],
     spatial_dims_range: list[int],
+    link_prob: float,
+    link_holdout_range: list[float],
+    max_link_pairs: int,
 ) -> dict[str, object]:
     """Sample the settings of one graph, from the [data.graph] settings of the config.
 
@@ -43,6 +46,8 @@ def sample_graph_settings(
     depend on the neighbors in the SCM, with a strength in `neighbor_strength_range`
     and shares of the `aggregators` from a flat Dirichlet.
     When strength is 0, the node values are independent of the topology.
+    With `link_prob`, the graph is a link task (see sample_link_pairs): a share of its edges in
+    `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs.
     """
     graph_type = random.choice(graph_types)
     settings = {
@@ -50,7 +55,11 @@ def sample_graph_settings(
         "avg_degree": log_uniform(*avg_degree_range),
         "covariate": graph_type in COVARIATE_GRAPH_TYPES
         and random.random() < covariate_prob,
+        "link": random.random() < link_prob,
     }
+    if settings["link"]:
+        settings["link_holdout"] = log_uniform(*link_holdout_range)
+        settings["max_link_pairs"] = max_link_pairs
     if settings["covariate"]:
         sources = random.sample(
             covariate_sources, random.randint(1, len(covariate_sources))
@@ -282,13 +291,55 @@ def aggregate_neighbors(
     return strength * aggregated
 
 
+def sample_link_pairs(
+    edge_index: torch.Tensor,
+    num_nodes: int,
+    holdout_share: float,
+    context_share: float,
+    max_pairs: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Hold out `holdout_share` of the undirected edges as positive pairs, and sample as many non-edges as negative pairs.
+
+    Return the remaining edges (2, num_remaining) in both directions, the pairs (2, num_pairs)
+    in random order, their labels (num_pairs,) with 1 for an edge, and the number of context
+    pairs, `context_share` of the pairs, which come first. At most `max_pairs` pairs are made.
+    """
+    source, target = edge_index[:, edge_index[0] < edge_index[1]]
+    num_held = min(max(1, round(holdout_share * len(source))), max_pairs // 2)
+    order = torch.randperm(len(source))
+    held, kept = order[:num_held], order[num_held:]
+    positives = torch.stack([source[held], target[held]])
+    negatives = negative_sampling(edge_index, num_nodes, num_held)
+    pairs = torch.cat([positives, negatives], dim=1)
+    labels = torch.cat([torch.ones(num_held), torch.zeros(num_held)]).long()
+    order = torch.randperm(len(labels))
+    remaining = to_undirected(
+        torch.stack([source[kept], target[kept]]), num_nodes=num_nodes
+    )
+    num_context = round(context_share * len(labels))
+    return remaining, pairs[:, order], labels[order], num_context
+
+
 def generate_graph(
     table_generator: TableGenerator,
     graph_config: dict[str, object],
     num_nodes: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
-    """Generate one graph: node features (num_nodes, num_features), node targets (num_nodes,), edge index (2, num_edges), num_train and the settings.
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    int,
+    dict[str, object],
+]:
+    """Generate one graph: node features (num_nodes, num_features), targets, edge index (2, num_edges), pairs, num_train and the settings.
 
+    For a node task, the targets (num_nodes,) are the node targets, `pairs` is None and
+    `num_train` is the number of train nodes, which come first. For a link task, the node
+    targets are dropped: `pairs` (2, num_pairs) are node pairs, the targets (num_pairs,) are 1
+    for an edge and 0 for a non-edge, `num_train` is the number of context pairs, which come
+    first, and the edge index has the remaining edges only (see sample_link_pairs). The
+    context share of the pairs is drawn from `table_generator.train_share_range`.
     The graph settings are sampled from `graph_config`, the [data.graph] settings of the config.
     Without `num_nodes`, the number of nodes is sampled with `table_generator.sample_num_rows`.
     In a covariate SBM, the covariates set the blocks and so the topology.
@@ -323,10 +374,20 @@ def generate_graph(
         x, y, z, num_train, table_settings = table_generator.generate(
             aggregate, num_nodes
         )
+    pairs = None
+    if graph_settings["link"]:
+        edge_index, pairs, y, num_train = sample_link_pairs(
+            edge_index,
+            num_nodes,
+            graph_settings["link_holdout"],
+            random.uniform(*table_generator.train_share_range),
+            graph_settings["max_link_pairs"],
+        )
     return (
         x,
         y,
         edge_index,
+        pairs,
         num_train,
         {"table": table_settings, "graph": graph_settings},
     )
@@ -334,7 +395,7 @@ def generate_graph(
 
 if __name__ == "__main__":
     data_config = load_data_config(GRAPH_BASE_CONFIG_PATH)
-    x, y, edge_index, num_train, settings = generate_graph(
+    x, y, edge_index, pairs, num_train, settings = generate_graph(
         TableGenerator.from_config(data_config), data_config["graph"]
     )
-    print(x.shape, y.shape, edge_index.shape, num_train, settings["graph"])
+    print(x.shape, y.shape, edge_index.shape, pairs, num_train, settings["graph"])

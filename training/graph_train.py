@@ -17,6 +17,7 @@ from evaluation.graphs import (
     load_graphland_graphs,
     load_prior_graphs,
     load_pyg_graphs,
+    load_pyg_link_graphs,
 )
 from evaluation.tables import (
     format_metrics,
@@ -55,8 +56,9 @@ def train_step(
     """Do one optimizer step on `batch_size` new graphs from the prior.
 
     The model sees one graph at a time. The gradients of the graphs add up, and the loss of
-    each graph is the cross-entropy over its test nodes (see prediction_loss). Regression
-    targets are standardized with the train nodes, as at inference.
+    each graph is the cross-entropy over its test nodes, or over its test pairs for a link
+    task (see prediction_loss). Regression targets are standardized with the train nodes, as
+    at inference.
     Return the metrics of each graph, the gradient norms before clipping, the gradient norm
     of each graph, and the seconds spent to generate the graphs.
     """
@@ -67,12 +69,14 @@ def train_step(
     generation_seconds = 0.0
     for _ in range(batch_size):
         start = time.perf_counter()
-        x, y, edge_index, num_train, settings = generate_graph(
+        x, y, edge_index, pairs, num_train, settings = generate_graph(
             table_generator, graph_config
         )
         generation_seconds += time.perf_counter() - start
         y = standardize_targets(y, num_train).to(device)
-        logits = model(x.to(device), y[:num_train], edge_index.to(device))
+        if pairs is not None:
+            pairs = pairs.to(device)
+        logits = model(x.to(device), y[:num_train], edge_index.to(device), pairs)
         loss = prediction_loss(logits, y[num_train:], model.bins)
         if not loss.isfinite():
             raise RuntimeError(
@@ -127,6 +131,7 @@ if __name__ == "__main__":
         "prior": load_prior_graphs(data_config, config_path.stem),
         "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
         "graphland": load_graphland_graphs(["tolokers-2"]),
+        "pyg links": load_pyg_link_graphs(("cora",), num_splits=1),
     }
     records_path = run_dir / "eval.jsonl"
     for name, graphs in validation_sets.items():

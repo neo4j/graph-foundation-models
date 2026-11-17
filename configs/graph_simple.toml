@@ -85,6 +85,9 @@ degree_corrected_prob = 0.5
 degree_shape_range = [2.0, 3.0]
 rewire_prob_range = [0.01, 1.0]
 spatial_dims_range = [2, 3]
+link_prob = 0.3
+link_holdout_range = [0.05, 0.5]
+max_link_pairs = 4096
 
 [model]
 embed_dim = 128
