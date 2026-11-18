@@ -5,7 +5,12 @@ from functools import partial
 import torch
 from torch_geometric.utils import negative_sampling, remove_self_loops, to_undirected
 
-from priors.generate_table import BASE_CONFIG_PATH, TableGenerator, load_data_config
+from priors.generate_table import (
+    BASE_CONFIG_PATH,
+    Sources,
+    TableGenerator,
+    load_data_config,
+)
 from priors.utils import log_uniform
 
 
@@ -13,6 +18,7 @@ GRAPH_BASE_CONFIG_PATH = BASE_CONFIG_PATH.with_name("graph_base.toml")
 COVARIATE_GRAPH_TYPES = ("dc_sbm", "spatial")
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
+KNN_TIE_NOISE = 1e-2
 
 
 def sample_graph_settings(
@@ -40,8 +46,9 @@ def sample_graph_settings(
     graph, uniform over `graph_types`. All *_range settings are log-uniform, except the
     integer ones, which are uniform.
     A DC-SBM or a spatial graph is a covariate graph with `covariate_prob`: its topology then
-    depends on node covariates, made from the features x, the target y and the hidden values
-    z. A random non-empty set of the `covariate_sources` is used, with shares from a flat Dirichlet.
+    depends on node covariates, made from the latent sources of the table: the units behind
+    the features x and the target y, and the hidden units z (see TableGenerator.generate). A
+    random non-empty set of the `covariate_sources` is used, with shares from a flat Dirichlet.
     All other graphs have an independent topology. With `neighbor_prob`, the node values then
     depend on the neighbors in the SCM, with a strength in `neighbor_strength_range`
     and shares of the `aggregators` from a flat Dirichlet.
@@ -125,11 +132,8 @@ def sample_blocks(
     if covariates is None:
         return torch.multinomial(block_shares, num_nodes, replacement=True)
     projection = covariates @ torch.randn(covariates.shape[1])
-    # the categorical columns are represented as floats (scaled to N(0, 1)), so they won't dominate.
-    # but there is an implict ordering of the categorical columns - fix.
     quantiles = projection.argsort().argsort() / num_nodes
     return torch.bucketize(quantiles, block_shares.cumsum(0)[:-1], right=True)
-    # the clustering does not appear very strong? maybe need to cluster over multiple projections (i.e centers)?
 
 
 def sample_dc_sbm(
@@ -179,17 +183,26 @@ def sample_small_world(
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
-def sample_weighted_columns(values: torch.Tensor) -> torch.Tensor:
-    """A random subset of the columns with random weights.
+def sample_weighted_columns(
+    values: torch.Tensor, features: torch.Tensor
+) -> torch.Tensor:
+    """The columns of a random subset of the features, with random weights.
 
-    The number of kept columns is uniform from 2 to num_columns (1 if there is only 1).
-    Each kept column is multiplied by a log-uniform weight in FEATURE_WEIGHT_RANGE.
+    `features` has the feature of each column of `values`; a feature can span several columns.
+    The number of kept features is uniform from 2 to the number of features (1 if there is
+    only 1). The columns of a kept feature are multiplied by a log-uniform weight in
+    FEATURE_WEIGHT_RANGE, divided by the square root of its number of columns, so that a
+    feature counts as one column.
     """
-    num_columns = values.shape[1]
-    num_kept = random.randint(min(2, num_columns), num_columns)
-    kept = torch.randperm(num_columns)[:num_kept]
-    log_weights = torch.empty(num_kept).uniform_(*map(math.log, FEATURE_WEIGHT_RANGE))
-    return values[:, kept] * log_weights.exp()
+    num_features = int(features.max()) + 1
+    num_kept = random.randint(min(2, num_features), num_features)
+    weights = torch.zeros(num_features)
+    weights[torch.randperm(num_features)[:num_kept]] = (
+        torch.empty(num_kept).uniform_(*map(math.log, FEATURE_WEIGHT_RANGE)).exp()
+    )
+    column_weights = (weights / torch.bincount(features).sqrt())[features]
+    kept = column_weights > 0
+    return values[:, kept] * column_weights[kept]
 
 
 def _unit_variance(values: torch.Tensor) -> torch.Tensor:
@@ -197,26 +210,30 @@ def _unit_variance(values: torch.Tensor) -> torch.Tensor:
     return values / values.var(dim=0).sum().sqrt().clamp(min=1e-6)
 
 
-def sample_covariates(
-    sources: dict[str, torch.Tensor], shares: dict[str, float]
-) -> torch.Tensor:
+def sample_covariates(sources: Sources, shares: dict[str, float]) -> torch.Tensor:
     """Node covariates that the topology depends on, of shape (num_nodes, num_covariates).
 
-    They are weighted columns of each source in `shares` concatenated. Each part (x,y,z) is scaled to
-    a total variance of 1, then by the square root of its share. So a source makes up its
-    share of the squared distance between two random nodes on average.
+    They are weighted columns of each latent source in `shares` concatenated (see
+    sample_weighted_columns). Each part (x, y, z) is scaled to a total variance of 1, then by
+    the square root of its share. So a source makes up its share of the squared distance
+    between two random nodes on average.
     """
     parts = [
-        _unit_variance(sample_weighted_columns(sources[name])) * math.sqrt(share)
+        _unit_variance(sample_weighted_columns(*sources[name])) * math.sqrt(share)
         for name, share in shares.items()
     ]
     return torch.cat(parts, dim=1)
 
 
 def sample_spatial(points: torch.Tensor, avg_degree: float) -> torch.Tensor:
-    """Sample an undirected kNN graph of the given points, of shape (num_nodes, num_dims)."""
+    """Sample an undirected kNN graph of the given points, of shape (num_nodes, num_dims).
+
+    Small noise on the points breaks the ties between equal points, so that nodes with the
+    same covariates get random neighbors among themselves.
+    """
     num_nodes = len(points)
     num_neighbors = max(1, round(avg_degree / KNN_DEGREE_FACTOR))
+    points = points + KNN_TIE_NOISE * points.std() * torch.randn_like(points)
     distances = torch.cdist(points, points).fill_diagonal_(math.inf)
     neighbors = distances.topk(num_neighbors, largest=False).indices
     source = torch.arange(num_nodes).repeat_interleave(num_neighbors)
@@ -346,9 +363,9 @@ def generate_graph(
     The graph settings are sampled from `graph_config`, the [data.graph] settings of the config.
     Without `num_nodes`, the number of nodes is sampled with `table_generator.sample_num_rows`.
     In a covariate SBM, the covariates set the blocks and so the topology.
-    In a covariate kNN graph, the covariates are the points. A missing feature counts as 0,
-    the mean, in the covariates.
-    The covariates mix the features, the target and the hidden SCM values, which share causes with the features and the target.
+    In a covariate kNN graph, the covariates are the points. The covariates mix the latent
+    sources of the table (see sample_covariates): the SCM units behind the features and the
+    target, and the hidden units, which share causes with them.
     In all other graphs, the topology is sampled first, independently. Then the table is
     generated on it, where each node also depends on its neighbors with `neighbor_strength`.
     With strength 0, the features (plus targets) and the topology are independent.
@@ -357,10 +374,9 @@ def generate_graph(
         num_nodes = table_generator.sample_num_rows()
     graph_settings = sample_graph_settings(**graph_config)
     if graph_settings["covariate"]:
-        x, y, z, num_train, table_settings = table_generator.generate(
+        x, y, sources, num_train, table_settings = table_generator.generate(
             num_rows=num_nodes
         )
-        sources = {"x": x.nan_to_num(), "y": y[:, None].float(), "z": z}
         covariates = sample_covariates(sources, graph_settings["covariate_shares"])
         edge_index = sample_topology(num_nodes, graph_settings, covariates)
     else:
@@ -375,7 +391,7 @@ def generate_graph(
             if graph_settings["neighbor_strength"] > 0
             else None
         )
-        x, y, z, num_train, table_settings = table_generator.generate(
+        x, y, _, num_train, table_settings = table_generator.generate(
             aggregate, num_nodes
         )
     pairs = None

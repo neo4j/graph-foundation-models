@@ -305,13 +305,18 @@ class SCM(torch.nn.Module):
         """The number of units of each variable, roots first."""
         return self.root_dims + [v.linear.out_features for v in self.variables]
 
+    def converter_slices(self) -> list[torch.Tensor]:
+        """The units of each converter, as indices over the units of all variables, roots first."""
+        offsets = [0, *itertools.accumulate(self.variable_dims())]
+        return [
+            offsets[c["variable"]] + c["start"] + torch.arange(c["width"])
+            for c in self.converters
+        ]
+
     def converter_units(self) -> torch.Tensor:
         """Whether each unit of all variables, roots first, is a unit of a converter."""
-        offsets = [0, *itertools.accumulate(self.variable_dims())]
-        is_converter = torch.zeros(offsets[-1], dtype=torch.bool)
-        for converter in self.converters:
-            start = offsets[converter["variable"]] + converter["start"]
-            is_converter[start : start + converter["width"]] = True
+        is_converter = torch.zeros(sum(self.variable_dims()), dtype=torch.bool)
+        is_converter[torch.cat(self.converter_slices())] = True
         return is_converter
 
     def _convert(

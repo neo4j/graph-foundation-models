@@ -17,6 +17,8 @@ from priors.utils import log_uniform, sample_class_groups, standardize
 
 
 BASE_CONFIG_PATH = Path(__file__).parents[1] / "configs" / "base.toml"
+Sources = dict[str, tuple[torch.Tensor, torch.Tensor]]
+CATEGORY_EMBED_DIM = 2
 
 
 def load_data_config(path: Path = BASE_CONFIG_PATH) -> dict[str, dict[str, object]]:
@@ -56,6 +58,7 @@ class TableGenerator:
         categorical_table_prob: float,
         num_categories_gamma: list[float],
         category_ordered_prob: float,
+        category_covariate_prob: float,
         class_concentration_range: list[float],
         merge_groups_prob: float,
         scm_config: dict[str, object],
@@ -82,6 +85,7 @@ class TableGenerator:
         self.categorical_table_prob = categorical_table_prob
         self.num_categories_gamma = num_categories_gamma
         self.category_ordered_prob = category_ordered_prob
+        self.category_covariate_prob = category_covariate_prob
         self.class_concentration_range = class_concentration_range
         self.merge_groups_prob = merge_groups_prob
         self.scm_config = scm_config
@@ -102,9 +106,9 @@ class TableGenerator:
         self,
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
         num_rows: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, dict[str, object]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, Sources, int, dict[str, object]]:
         """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,),
-        hidden values (num_rows, num_hidden), num_train and the settings of the SCM.
+        latent sources (see _latent_sources), num_train and the settings of the SCM.
 
         The first `num_train` rows are the train rows, and the others are the test rows. Without
         `num_rows`, the number of rows is sampled with `sample_num_rows`. The number of features is
@@ -135,7 +139,8 @@ class TableGenerator:
         convert_to_groups): thresholds on one unit, the nearest of random centers, or a softmax
         of several units.
         The categorical features and their groups are also sampled first, and each comes from a
-        converter in the same way. The categories of a feature are its codes 0, 1, ...
+        converter in the same way. The categories of a feature are its codes 0, 1, ... The
+        classes of the target are permuted at random, so their codes carry no order.
         The features and the target are never inputs of a converter to avoid leakage in terms of trivial correlation.
 
         With `aggregate`, the rows are the nodes of a graph, and `aggregate` gives the
@@ -144,9 +149,12 @@ class TableGenerator:
         The row order must then stay the same, so the table is valid only if the first `num_train`
         rows and the test rows have the same classes.
 
-        The hidden values are the SCM units that are neither features nor the target. They are
-        not part of the table. They are supposed to be used to generate
-        a graph topology that is "intertwined" with the node features (through the SCM).
+        The latent sources are the SCM values behind the table, before the column transforms,
+        the missing cells and the codes: the units of the features, of the target and the
+        hidden units. They are not part of the table. With `category_covariate_prob`, a
+        categorical feature or the class target enters the sources as a random embedding of
+        its category instead of its converter units (see _category_embedding), so that a
+        topology can depend on the category itself.
         """
         if num_rows is None:
             num_rows = self.sample_num_rows()
@@ -218,7 +226,22 @@ class TableGenerator:
                 + [outputs[k][:, None].float() for k in feature_converters],
                 dim=1,
             )
-            z = standardize(_clip_outliers(values[:, is_hidden]))
+            slices = scm.converter_slices()
+            categorical = [
+                _category_embedding(outputs[k])
+                if random.random() < self.category_covariate_prob
+                else values[:, slices[k]]
+                for k in feature_converters
+            ]
+            if regression:
+                target = y[:, None]
+            elif random.random() < self.category_covariate_prob:
+                target = _category_embedding(y)
+            else:
+                target = values[:, slices[0]]
+            sources = _latent_sources(
+                values, feature_units, categorical, target, is_hidden
+            )
             x = standardize(_clip_outliers(x))
             if random.random() < self.duplicate_table_prob:
                 x = _duplicate_columns(x)
@@ -227,7 +250,10 @@ class TableGenerator:
             x = x[:, torch.randperm(num_features)]
             # drop constant features
             x = x[:, (x != x[0]).any(dim=0)]
-            if x.shape[1] == 0 or not (x.isfinite().all() and z.isfinite().all()):
+            if x.shape[1] == 0 or not (
+                x.isfinite().all()
+                and all(v.isfinite().all() for v, _ in sources.values())
+            ):
                 continue
             if random.random() < self.missing_table_prob:
                 x = _add_missing(x, random.uniform(0, self.max_missing_rate))
@@ -237,8 +263,9 @@ class TableGenerator:
                     y = _transform_column(y, random.choice(self.column_transforms))
                 if y.std() < 0.5:
                     continue
-                return x, y, z, num_train, settings
+                return x, y, sources, num_train, settings
             y = y.unique(return_inverse=True)[1]
+            y = torch.randperm(int(y.max()) + 1)[y]
             if random.random() < self.label_noise_table_prob:
                 y = _add_label_noise(y, random.uniform(0, self.max_label_noise))
             # for graphs, if the row order is invalid (i.e some class missing in test), simple drop everything and try again from scratch
@@ -246,7 +273,49 @@ class TableGenerator:
                 y, num_train, num_attempts=0 if aggregate is not None else 10
             )
             if order is not None:
-                return x[order], y[order], z[order], num_train, settings
+                sources = {k: (v[order], f) for k, (v, f) in sources.items()}
+                return x[order], y[order], sources, num_train, settings
+
+
+def _category_embedding(codes: torch.Tensor) -> torch.Tensor:
+    """A random N(0, 1) vector of CATEGORY_EMBED_DIM per category, for each row's category `codes` (num_rows,).
+
+    Rows of one category get the same vector, and the distances between the categories are random.
+    """
+    return torch.randn(int(codes.max()) + 1, CATEGORY_EMBED_DIM)[codes]
+
+
+def _latent_sources(
+    values: torch.Tensor,
+    feature_units: torch.Tensor,
+    categorical: list[torch.Tensor],
+    target: torch.Tensor,
+    is_hidden: torch.Tensor,
+) -> Sources:
+    """The latent sources of a table, from the unit `values` (num_rows, num_units) of its SCM.
+
+    "x" has the units of the numeric features, then the columns (num_rows, width) of each
+    `categorical` feature: its converter units or a category embedding; "y" has the `target`
+    columns (num_rows, width) in the same way; "z" has the hidden units. Each source is
+    clipped and standardized, and comes with the feature of each of its columns, as a
+    categorical feature or the target can span several columns.
+    """
+    x = torch.cat([values[:, feature_units], *categorical], dim=1)
+    x_features = torch.cat(
+        [
+            torch.arange(len(feature_units)),
+            *[
+                torch.full((c.shape[1],), len(feature_units) + i)
+                for i, c in enumerate(categorical)
+            ],
+        ]
+    )
+    z = values[:, is_hidden]
+    return {
+        "x": (standardize(_clip_outliers(x)), x_features),
+        "y": (standardize(_clip_outliers(target)), torch.zeros(target.shape[1]).long()),
+        "z": (standardize(_clip_outliers(z)), torch.arange(z.shape[1])),
+    }
 
 
 def _categorical_column(num_rows: int) -> torch.Tensor:
@@ -461,7 +530,7 @@ def _valid_row_order(
 
 
 if __name__ == "__main__":
-    x, y, z, num_train, settings = TableGenerator.from_config(
+    x, y, sources, num_train, settings = TableGenerator.from_config(
         load_data_config()
     ).generate()
-    print(x.shape, y.shape, z.shape, num_train, settings)
+    print(x.shape, y.shape, {k: v.shape for k, (v, _) in sources.items()}, num_train)
