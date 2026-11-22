@@ -1,5 +1,6 @@
 import math
 import random
+from collections.abc import Callable
 from functools import partial
 
 import torch
@@ -11,11 +12,10 @@ from priors.generate_table import (
     TableGenerator,
     load_data_config,
 )
-from priors.utils import log_uniform
+from priors.utils import log_uniform, standardize
 
 
 GRAPH_BASE_CONFIG_PATH = BASE_CONFIG_PATH.with_name("graph_base.toml")
-COVARIATE_GRAPH_TYPES = ("dc_sbm", "spatial")
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
 KNN_TIE_NOISE = 1e-2
@@ -24,79 +24,92 @@ KNN_TIE_NOISE = 1e-2
 def sample_graph_settings(
     graph_types: list[str],
     avg_degree_range: list[float],
-    covariate_prob: float,
-    covariate_sources: list[str],
-    neighbor_prob: float,
-    neighbor_strength_range: list[float],
-    aggregators: list[str],
-    num_blocks_range: list[int],
-    block_size_concentration_range: list[float],
-    in_out_ratio_range: list[float],
     degree_corrected_prob: float,
     degree_shape_range: list[float],
+    coupling_probs: dict[str, float],
+    covariate_sources: list[str],
+    neighbor_weight_range: list[float],
+    neighbor_share_range: list[float],
+    neighbor_steps_range: list[int],
+    aggregators: list[str],
+    block_size_range: list[float],
+    block_size_concentration_range: list[float],
+    mixing_range: list[float],
+    block_partner_prob: float,
+    num_dims_range: list[int],
     rewire_prob_range: list[float],
-    spatial_dims_range: list[int],
+    triad_prob_range: list[float],
+    lengthscale_range: list[float],
     link_prob: float,
     link_holdout_range: list[float],
     max_link_pairs: int,
 ) -> dict[str, object]:
     """Sample the settings of one graph, from the [data.graph] settings of the config.
 
-    The graph is a DC-SBM ("dc_sbm"), a small-world ("small_world") or a spatial ("spatial")
-    graph, uniform over `graph_types`. All *_range settings are log-uniform, except the
-    integer ones, which are uniform.
-    A DC-SBM or a spatial graph is a covariate graph with `covariate_prob`: its topology then
-    depends on node covariates, made from the latent sources of the table: the units behind
-    the features x and the target y, and the hidden units z (see TableGenerator.generate). A
-    random non-empty set of the `covariate_sources` is used, with shares from a flat Dirichlet.
-    All other graphs have an independent topology. With `neighbor_prob`, the node values then
-    depend on the neighbors in the SCM, with a strength in `neighbor_strength_range`
-    and shares of the `aggregators` from a flat Dirichlet.
-    When strength is 0, the node values are independent of the topology.
+    The graph is a DC-SBM, a geometric graph or a grown graph, uniform over `graph_types`.
+    All *_range settings are log-uniform, except the integer ones, which are uniform.
+    With `degree_corrected_prob`, the graph has degree weights with a shape in
+    `degree_shape_range` (see _sample_degree_weights), so a few nodes are hubs.
+    The coupling of the topology and the table is one of `coupling_probs`, or none with the remaining probability.
+    With coupling "table", the topology depends on a random non-empty set of the `covariate_sources` of the table, with
+    shares from a flat Dirichlet. With coupling "topology" or "causes", the values of the
+    table aggregate those of the neighbors (see aggregate_neighbors), with a mean node weight in
+    `neighbor_weight_range`, a share of the variables in `neighbor_share_range`, at most a
+    number of rounds in `neighbor_steps_range` and shares of the `aggregators` from a flat Dirichlet.
+
+    A DC-SBM has a mean block size in `block_size_range`, a block size concentration
+    in `block_size_concentration_range`, a mixing share in `mixing_range` and, with
+    `block_partner_prob`, a partner block for each block instead of communities. A geometric
+    graph without covariates has uniform points in a number of dimensions in `num_dims_range`,
+    and a rewiring probability in `rewire_prob_range`. A grown graph has a triad closure
+    probability in `triad_prob_range` and, with covariates, a lengthscale in `lengthscale_range`.
     With `link_prob`, the graph is a link task (see sample_link_pairs): a share of its edges in
     `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs.
     """
     graph_type = random.choice(graph_types)
+    coupling = random.choices(
+        [*coupling_probs, None],
+        [*coupling_probs.values(), 1 - sum(coupling_probs.values())],
+    )[0]
     settings = {
         "graph_type": graph_type,
         "avg_degree": log_uniform(*avg_degree_range),
-        "covariate": graph_type in COVARIATE_GRAPH_TYPES
-        and random.random() < covariate_prob,
+        "degree_shape": log_uniform(*degree_shape_range)
+        if random.random() < degree_corrected_prob
+        else None,
+        "coupling": coupling,
         "link": random.random() < link_prob,
     }
     if settings["link"]:
         settings["link_holdout"] = log_uniform(*link_holdout_range)
         settings["max_link_pairs"] = max_link_pairs
-    if settings["covariate"]:
+    if coupling == "table":
         sources = random.sample(
             covariate_sources, random.randint(1, len(covariate_sources))
         )
         shares = torch.distributions.Dirichlet(torch.ones(len(sources))).sample()
         settings["covariate_shares"] = dict(zip(sources, shares.tolist(), strict=True))
-    elif random.random() < neighbor_prob:
-        settings["neighbor_strength"] = log_uniform(*neighbor_strength_range)
+    if coupling in ("topology", "causes"):
+        settings["neighbor_weight"] = log_uniform(*neighbor_weight_range)
+        settings["neighbor_share"] = log_uniform(*neighbor_share_range)
+        settings["neighbor_steps"] = random.randint(*neighbor_steps_range)
         shares = torch.distributions.Dirichlet(torch.ones(len(aggregators))).sample()
         settings["aggregator_shares"] = dict(
             zip(aggregators, shares.tolist(), strict=True)
         )
-    else:
-        settings["neighbor_strength"] = 0.0
-    if settings["graph_type"] == "dc_sbm":
-        settings["num_blocks"] = random.randint(*num_blocks_range)
+    if graph_type == "dc_sbm":
+        settings["block_size"] = log_uniform(*block_size_range)
         settings["block_size_concentration"] = log_uniform(
             *block_size_concentration_range
         )
-        settings["in_out_ratio"] = log_uniform(*in_out_ratio_range)
-        settings["degree_shape"] = (
-            log_uniform(*degree_shape_range)
-            if random.random() < degree_corrected_prob
-            else None
-        )
-    if settings["graph_type"] == "small_world":
+        settings["mixing"] = log_uniform(*mixing_range)
+        settings["block_partner"] = random.random() < block_partner_prob
+    if graph_type == "geometric":
+        settings["num_dims"] = random.randint(*num_dims_range)
         settings["rewire_prob"] = log_uniform(*rewire_prob_range)
-    if settings["graph_type"] == "spatial":
-        if not settings["covariate"]:
-            settings["num_dims"] = random.randint(*spatial_dims_range)
+    if graph_type == "growth":
+        settings["triad_prob"] = log_uniform(*triad_prob_range)
+        settings["lengthscale"] = log_uniform(*lengthscale_range)
     return settings
 
 
@@ -105,9 +118,10 @@ def _sample_degree_weights(num_nodes: int, degree_shape: float | None) -> torch.
 
     The weights come from Pareto(1, degree_shape), so a small shape gives a few hubs with
     many edges. The degrees then follow a power law with exponent about degree_shape + 1.
+    Without `degree_shape`, all weights are 1.
     """
     if degree_shape is None:
-        return torch.ones(num_nodes)  # falls back to SBM
+        return torch.ones(num_nodes)
     weights = torch.distributions.Pareto(1.0, degree_shape).sample((num_nodes,))
     return weights / weights.mean()
 
@@ -120,66 +134,154 @@ def sample_blocks(
 ) -> torch.Tensor:
     """Sample the block of each node, of shape (num_nodes,).
 
-    The block shares come from Dirichlet(block_size_concentration), so a small concentration
-    gives blocks of very different sizes. Without `covariates`, the blocks are random. With
-    them, the nodes are sorted by a random linear combination of their covariates and cut into
-    blocks with these shares, as in a covariate SBM. Nodes in one block then have similar
-    values of this combination.
+    With `covariates`, `num_blocks` random distinct rows of the covariates are the block
+    centers, fewer if there are fewer distinct rows, and each node is in the block of its
+    nearest center. So a block is a region of the covariate space, and nodes with the same
+    covariates are in the same block. Without covariates, or with one distinct row, the block
+    shares come from Dirichlet(block_size_concentration), so a small concentration gives blocks
+    of very different sizes, and the blocks are random.
     """
+    if covariates is not None and len(points := covariates.unique(dim=0)) > 1:
+        centers = points[torch.randperm(len(points))[:num_blocks]]
+        return torch.cdist(covariates, centers).argmin(dim=1)
     block_shares = torch.distributions.Dirichlet(
         torch.full((num_blocks,), block_size_concentration)
     ).sample()
-    if covariates is None:
-        return torch.multinomial(block_shares, num_nodes, replacement=True)
-    projection = covariates @ torch.randn(covariates.shape[1])
-    quantiles = projection.argsort().argsort() / num_nodes
-    return torch.bucketize(quantiles, block_shares.cumsum(0)[:-1], right=True)
+    return torch.multinomial(block_shares, num_nodes, replacement=True)
 
 
 def sample_dc_sbm(
     blocks: torch.Tensor,
     avg_degree: float,
-    in_out_ratio: float,
+    mixing: float,
+    partner: bool,
     degree_shape: float | None,
 ) -> torch.Tensor:
     """Sample an undirected degree-corrected SBM (DC-SBM) on nodes with the given blocks.
 
-    An edge inside a block is `in_out_ratio` times as likely as an edge between two blocks:
-    above 1 the blocks are communities, below 1 nodes link mostly to other blocks. The
-    probability of an edge is also multiplied by the degree weights of its two nodes. The edge
-    probabilities are scaled to give `avg_degree` on average. Without `degree_shape` it is a
-    plain SBM, and with one block also an ER graph. One block with `degree_shape` gives a
-    Chung-Lu graph.
+    Each block has one dense partner block: itself, so the blocks are communities, or with
+    `partner` the block that a random permutation maps it to, which can be itself, so some
+    blocks link mostly to another block. A share `mixing` of the edges is between a block and
+    its other blocks, and the rest between a block and its partner, as the mixing parameter of
+    Lancichinetti et al. (2008); with one non-empty block, all edges are inside it. The
+    probability of an edge is also proportional to the degree weights of its two nodes (see
+    _sample_degree_weights), and the probabilities are scaled to give `avg_degree` on average.
+    Without `degree_shape`, it is a plain SBM.
     """
-    num_nodes = len(blocks)
+    num_nodes, num_blocks = len(blocks), int(blocks.max()) + 1
+    affinity = torch.eye(num_blocks, dtype=torch.bool)
+    if partner:
+        affinity = affinity[torch.randperm(num_blocks)]
+        affinity = affinity | affinity.T
     weights = _sample_degree_weights(num_nodes, degree_shape)
-    same_block = blocks[:, None] == blocks[None, :]
-    relative_probs = (
-        (1 + (in_out_ratio - 1) * same_block) * weights[:, None] * weights[None, :]
-    )
-    edge_probs = relative_probs * avg_degree * num_nodes / relative_probs.sum()
-    # slow, num_nodes^2 because it's drawn every node pair
+    relative_probs = (weights[:, None] * weights[None, :]).fill_diagonal_(0)
+    dense = affinity[blocks][:, blocks]
+    dense_probs, sparse_probs = relative_probs * dense, relative_probs * ~dense
+    edge_probs = dense_probs / dense_probs.sum()
+    if sparse_probs.any():
+        sparse_probs = sparse_probs / sparse_probs.sum()
+        edge_probs = (1 - mixing) * edge_probs + mixing * sparse_probs
+    edge_probs = edge_probs * avg_degree * num_nodes
     edge_index = torch.bernoulli(edge_probs.clamp(max=1.0).triu(diagonal=1)).nonzero().T
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
-def sample_small_world(
-    num_nodes: int, avg_degree: float, rewire_prob: float
+def sample_geometric(
+    points: torch.Tensor,
+    avg_degree: float,
+    degree_shape: float | None,
+    rewire_prob: float,
 ) -> torch.Tensor:
-    """Sample an undirected Watts-Strogatz graph.
+    """Sample an undirected graph that links each of the `points` (num_nodes, num_dims) to its nearest points, with shortcuts.
 
-    Each node on a ring links to its round(avg_degree / 2) next nodes on each side. Then each
-    edge has its end moved to a random node with `rewire_prob`. Self loops and duplicate
-    edges from the rewiring are removed.
+    Node i links to its k_i nearest nodes, with k_i its degree weight (see
+    _sample_degree_weights) times avg_degree / KNN_DEGREE_FACTOR, rounded and at least 1. So
+    without degree weights it is a kNN graph, and with them a few hubs link to a whole region.
+    Then each link has its end moved to a uniform random node with `rewire_prob`, as in a
+    Watts-Strogatz graph: on points in one dimension, a small probability gives a small world,
+    and a probability of 1 gives a random graph. Small noise on the points breaks the ties
+    between equal points, so that nodes with the same covariates get random neighbors among
+    themselves. Self loops and duplicate links are removed.
     """
-    half_degree = max(1, round(avg_degree / 2))
-    source = torch.arange(num_nodes).repeat_interleave(half_degree)
-    target = (source + torch.arange(1, half_degree + 1).repeat(num_nodes)) % num_nodes
+    num_nodes = len(points)
+    num_neighbors = (
+        (
+            _sample_degree_weights(num_nodes, degree_shape)
+            * avg_degree
+            / KNN_DEGREE_FACTOR
+        )
+        .round()
+        .long()
+        .clamp(1, num_nodes - 1)
+    )
+    points = points + KNN_TIE_NOISE * points.std() * torch.randn_like(points)
+    distances = torch.cdist(points, points).fill_diagonal_(math.inf)
+    nearest = distances.topk(int(num_neighbors.max()), largest=False).indices
+    kept = torch.arange(nearest.shape[1]) < num_neighbors[:, None]
+    source = torch.arange(num_nodes)[:, None].expand_as(nearest)[kept]
+    target = nearest[kept]
     rewired = torch.rand(len(target)) < rewire_prob
     target[rewired] = torch.randint(num_nodes, (int(rewired.sum()),))
     edge_index = remove_self_loops(torch.stack([source, target]))[0]
-    # shuffle the node ids to avoid leakage
-    edge_index = torch.randperm(num_nodes)[edge_index]
+    return to_undirected(edge_index, num_nodes=num_nodes)
+
+
+def sample_growth(
+    num_nodes: int,
+    avg_degree: float,
+    degree_shape: float | None,
+    triad_prob: float,
+    covariates: torch.Tensor | None,
+    lengthscale: float,
+) -> torch.Tensor:
+    """Sample an undirected graph that grows one node at a time, as in Holme and Kim (2002).
+
+    It starts as a clique of m + 1 nodes, with m = round(avg_degree / 2). Each new node links to
+    m existing nodes. The first link goes to a node chosen with probability proportional to
+    its degree plus a = (degree_shape - 2) * m, preferential attachment, so the degrees follow
+    a power law with exponent degree_shape + 1 (Dorogovtsev et al. 2000). Without
+    `degree_shape`, the choice is uniform and the degrees have an exponential tail. Each next
+    link closes a triangle with `triad_prob`: it goes to a random neighbor of the last chosen
+    node that the new node is not linked to yet, when there is one. Otherwise it is chosen like
+    the first link. With `covariates` (num_nodes, num_covariates), the probability of a node is
+    also multiplied by exp(-d^2 / (2 lengthscale^2)), with d the distance between its
+    covariates and those of the new node, so a new node links to similar nodes. The nodes
+    arrive in a random order, so the node ids do not give the order of arrival. The nodes are
+    chosen with the Gumbel-top-k trick, which samples without replacement in one step.
+    """
+    m = max(1, round(avg_degree / 2))
+    attractiveness = (degree_shape - 2) * m if degree_shape is not None else None
+    order = torch.randperm(num_nodes)
+    if covariates is not None:
+        covariates = covariates[order]
+    neighbors = [set(range(m + 1)) - {i} for i in range(m + 1)]
+    neighbors += [set() for _ in range(num_nodes - m - 1)]
+    degree = torch.full((num_nodes,), float(m))
+    edges = [(i, j) for i in range(m + 1) for j in range(i)]
+    for v in range(m + 1, num_nodes):
+        logits = torch.zeros(v)
+        if attractiveness is not None:
+            logits = (degree[:v] + attractiveness).log()
+        if covariates is not None:
+            squared_distances = (covariates[:v] - covariates[v]).square().sum(dim=1)
+            logits = logits - squared_distances / (2 * lengthscale**2)
+        gumbel = -torch.empty(v).exponential_().log()
+        candidates = iter((logits + gumbel).topk(min(v, 2 * m)).indices.tolist())
+        last = None
+        for _ in range(m):
+            open_neighbors = set()
+            if last is not None and random.random() < triad_prob:
+                open_neighbors = neighbors[last] - neighbors[v] - {v}
+            if open_neighbors:
+                target = random.choice(tuple(open_neighbors))
+            else:
+                target = next(c for c in candidates if c not in neighbors[v])
+            neighbors[v].add(target)
+            neighbors[target].add(v)
+            degree[target] += 1
+            edges.append((v, target))
+            last = target
+    edge_index = order[torch.tensor(edges).T]
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
@@ -225,87 +327,113 @@ def sample_covariates(sources: Sources, shares: dict[str, float]) -> torch.Tenso
     return torch.cat(parts, dim=1)
 
 
-def sample_spatial(points: torch.Tensor, avg_degree: float) -> torch.Tensor:
-    """Sample an undirected kNN graph of the given points, of shape (num_nodes, num_dims).
-
-    Small noise on the points breaks the ties between equal points, so that nodes with the
-    same covariates get random neighbors among themselves.
-    """
-    num_nodes = len(points)
-    num_neighbors = max(1, round(avg_degree / KNN_DEGREE_FACTOR))
-    points = points + KNN_TIE_NOISE * points.std() * torch.randn_like(points)
-    distances = torch.cdist(points, points).fill_diagonal_(math.inf)
-    neighbors = distances.topk(num_neighbors, largest=False).indices
-    source = torch.arange(num_nodes).repeat_interleave(num_neighbors)
-    edge_index = torch.stack([source, neighbors.flatten()])
-    return to_undirected(edge_index, num_nodes=num_nodes)
-
-
 def sample_topology(
     num_nodes: int, settings: dict[str, object], covariates: torch.Tensor | None
 ) -> torch.Tensor:
     """Sample a graph with the given settings. Return its edge index of shape (2, num_edges).
 
-    A DC-SBM or a spatial graph uses the node `covariates` if there are any.
+    A DC-SBM has num_nodes / block_size blocks, at least 2, from the node `covariates` if there
+    are any. A geometric graph uses the covariates as its points, and a grown graph links
+    similar nodes.
     """
     if settings["graph_type"] == "dc_sbm":
         blocks = sample_blocks(
             num_nodes,
-            settings["num_blocks"],
+            max(2, round(num_nodes / settings["block_size"])),
             settings["block_size_concentration"],
             covariates,
         )
-        edge_index = sample_dc_sbm(
+        return sample_dc_sbm(
             blocks,
             settings["avg_degree"],
-            settings["in_out_ratio"],
+            settings["mixing"],
+            settings["block_partner"],
             settings["degree_shape"],
         )
-    if settings["graph_type"] == "small_world":
-        edge_index = sample_small_world(
-            num_nodes, settings["avg_degree"], settings["rewire_prob"]
-        )
-    if settings["graph_type"] == "spatial":
+    if settings["graph_type"] == "geometric":
         points = (
             covariates
             if covariates is not None
             else torch.rand(num_nodes, settings["num_dims"])
         )
-        edge_index = sample_spatial(points, settings["avg_degree"])
-    return edge_index
+        return sample_geometric(
+            points,
+            settings["avg_degree"],
+            settings["degree_shape"],
+            settings["rewire_prob"],
+        )
+    return sample_growth(
+        num_nodes,
+        settings["avg_degree"],
+        settings["degree_shape"],
+        settings["triad_prob"],
+        covariates,
+        settings["lengthscale"],
+    )
 
 
 def aggregate_neighbors(
     values: torch.Tensor,
     edge_index: torch.Tensor,
     aggregator_shares: dict[str, float],
-    strength: float,
+    neighbor_weights: torch.Tensor,
+    neighbor_share: float,
+    neighbor_steps: int,
 ) -> torch.Tensor:
-    """Aggregate the values of the neighbors of each node, with one random aggregator per column.
+    """Replace the values of each row by a weighted mix of its values and the aggregated values of its neighbors, with probability `neighbor_share`.
 
-    Each column of `values` (num_nodes, num_columns) gets the mean, the max (amax) or the sum
-    over the neighbors, with probabilities `aggregator_shares`. The sum is divided by the average degree,
-    so that it has the scale of the mean at a node of average degree.
-    Nodes without neighbors get a 0 contribution, so it's the original SCM values.
-    The result is multiplied by `strength`.
+    Each column of `values` (num_rows, num_columns) gets the mean, the max (amax) or the sum
+    over the neighbors, with probabilities `aggregator_shares`. The sum is divided by the
+    average degree, so that it has the scale of the mean at a node of average degree. Row i
+    with neighbors becomes (1 - neighbor_weights[i]) times its values plus neighbor_weights[i]
+    times the aggregated values, and a row without neighbors keeps its values. This is repeated
+    a uniform number of rounds in [1, neighbor_steps]. 
+    With probability 1 - `neighbor_share`, all values are returned unchanged.
     """
+    if random.random() >= neighbor_share:
+        return values
     source, target = edge_index
     shares = torch.tensor(list(aggregator_shares.values()))
     choices = torch.multinomial(shares, values.shape[1], replacement=True)
-    aggregated = torch.zeros_like(values)
-    for index, aggregator in enumerate(aggregator_shares):
-        columns = choices == index
-        messages = values[:, columns][source]
-        if aggregator == "sum":
-            messages = messages * len(values) / len(source)
-        aggregated[:, columns] = torch.zeros_like(values[:, columns]).scatter_reduce(
-            0,
-            target[:, None].expand_as(messages),
-            messages,
-            aggregator,
-            include_self=False,
-        )
-    return strength * aggregated
+    has_neighbors = torch.zeros(len(values), dtype=torch.bool)
+    has_neighbors[target] = True
+    neighbor_weights = neighbor_weights[:, None] * has_neighbors[:, None]
+    for _ in range(random.randint(1, neighbor_steps)):
+        aggregated = torch.zeros_like(values)
+        for index, aggregator in enumerate(aggregator_shares):
+            columns = choices == index
+            messages = values[:, columns][source]
+            if aggregator == "sum":
+                messages = messages * len(values) / len(source)
+            aggregated[:, columns] = torch.zeros_like(
+                values[:, columns]
+            ).scatter_reduce(
+                0,
+                target[:, None].expand_as(messages),
+                messages,
+                aggregator,
+                include_self=False,
+            )
+        values = (1 - neighbor_weights) * values + neighbor_weights * aggregated
+    return values
+
+
+def sample_neighbor_aggregation(
+    edge_index: torch.Tensor, num_nodes: int, settings: dict[str, object]
+) -> Callable[[torch.Tensor], torch.Tensor]:
+    """The function that aggregates the values of the neighbors of each node in the SCM (see aggregate_neighbors), with the given graph settings.
+
+    Each node gets its own weight, uniform in [0, 2 * neighbor_weight] and at most 1.
+    """
+    neighbor_weights = torch.rand(num_nodes) * 2 * settings["neighbor_weight"]
+    return partial(
+        aggregate_neighbors,
+        edge_index=edge_index,
+        aggregator_shares=settings["aggregator_shares"],
+        neighbor_weights=neighbor_weights.clamp(max=1.0),
+        neighbor_share=settings["neighbor_share"],
+        neighbor_steps=settings["neighbor_steps"],
+    )
 
 
 def sample_link_pairs(
@@ -358,50 +486,56 @@ def generate_graph(
     targets are dropped: `pairs` (2, num_pairs) are node pairs, the targets (num_pairs,) are 1
     for an edge and 0 for a non-edge, `num_train` is the number of context pairs, which come
     first, and the edge index has the remaining edges only (see sample_link_pairs). The
-    context share of the pairs is drawn from `table_generator.train_share_range`.
+    context share of the pairs is drawn like the train share of a table.
     A graph with fewer than two edges stays a node task.
-    The graph settings are sampled from `graph_config`, the [data.graph] settings of the config.
-    Without `num_nodes`, the number of nodes is sampled with `table_generator.sample_num_rows`.
-    In a covariate SBM, the covariates set the blocks and so the topology.
-    In a covariate kNN graph, the covariates are the points. The covariates mix the latent
-    sources of the table (see sample_covariates): the SCM units behind the features and the
-    target, and the hidden units, which share causes with them.
-    In all other graphs, the topology is sampled first, independently. Then the table is
-    generated on it, where each node also depends on its neighbors with `neighbor_strength`.
-    With strength 0, the features (plus targets) and the topology are independent.
+    The graph settings are sampled from [data.graph].
+    The rows of the table are the nodes. The coupling of the table and the topology is one of:
+
+    - "table": the table is generated first, and the topology depends on its latent values
+      (see sample_covariates): the SCM units behind the features, the target and the hidden
+      units.
+    - "topology": the topology is sampled first, and the values of the table aggregate those
+      of the neighbors in the SCM (see sample_neighbor_aggregation).
+    - "causes": the topology depends on the causes of the SCM, standardized and scaled to a
+      total variance of 1 like the covariates of the table, and the values of the table
+      aggregate those of the neighbors.
+    - None: the table and the topology are independent.
     """
     if num_nodes is None:
         num_nodes = table_generator.sample_num_rows()
-    graph_settings = sample_graph_settings(**graph_config)
-    if graph_settings["covariate"]:
-        x, y, sources, num_train, table_settings = table_generator.generate(
-            num_rows=num_nodes
-        )
-        covariates = sample_covariates(sources, graph_settings["covariate_shares"])
-        edge_index = sample_topology(num_nodes, graph_settings, covariates)
-    else:
-        edge_index = sample_topology(num_nodes, graph_settings, None)
-        aggregate = (
-            partial(
-                aggregate_neighbors,
-                edge_index=edge_index,
-                aggregator_shares=graph_settings["aggregator_shares"],
-                strength=graph_settings["neighbor_strength"],
+    settings = sample_graph_settings(**graph_config)
+    if settings["coupling"] == "causes":
+        num_train = round(num_nodes * log_uniform(*table_generator.train_share_range))
+        while True:
+            scm, causes, scm_settings = table_generator.sample_model(num_nodes)
+            covariates = _unit_variance(standardize(causes))
+            edge_index = sample_topology(num_nodes, settings, covariates)
+            aggregate = sample_neighbor_aggregation(edge_index, num_nodes, settings)
+            table = table_generator.make_table(
+                scm, causes, scm_settings, num_train, aggregate
             )
-            if graph_settings["neighbor_strength"] > 0
-            else None
-        )
-        x, y, _, num_train, table_settings = table_generator.generate(
-            aggregate, num_nodes
-        )
+            if table is not None:
+                break
+    elif settings["coupling"] == "topology":
+        edge_index = sample_topology(num_nodes, settings, None)
+        aggregate = sample_neighbor_aggregation(edge_index, num_nodes, settings)
+        table = table_generator.generate(aggregate, num_nodes)
+    else:
+        table = table_generator.generate(num_rows=num_nodes)
+        covariates = None
+        if settings["coupling"] == "table":
+            sources = table[2]
+            covariates = sample_covariates(sources, settings["covariate_shares"])
+        edge_index = sample_topology(num_nodes, settings, covariates)
+    x, y, _, num_train, table_settings = table
     pairs = None
-    if graph_settings["link"] and edge_index.shape[1] >= 4:
+    if settings["link"] and edge_index.shape[1] >= 4:
         edge_index, pairs, y, num_train = sample_link_pairs(
             edge_index,
             num_nodes,
-            graph_settings["link_holdout"],
-            random.uniform(*table_generator.train_share_range),
-            graph_settings["max_link_pairs"],
+            settings["link_holdout"],
+            log_uniform(*table_generator.train_share_range),
+            settings["max_link_pairs"],
         )
     return (
         x,
@@ -409,7 +543,7 @@ def generate_graph(
         edge_index,
         pairs,
         num_train,
-        {"table": table_settings, "graph": graph_settings},
+        {"table": table_settings, "graph": settings},
     )
 
 

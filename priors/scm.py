@@ -142,9 +142,6 @@ class Variable(torch.nn.Module):
     With `combine` "concat", x is the concatenation of the values of all parents. Otherwise,
     the units are computed from each parent alone, with the weights of its inputs, and then
     combined over the parents with one of PARENT_COMBINES.
-
-    The variable also has a neighbor linear map without bias. It is used only when the rows are the
-    nodes of a graph, so that a row also depends on the rows of its neighbors.
     """
 
     def __init__(
@@ -162,7 +159,6 @@ class Variable(torch.nn.Module):
     ):
         super().__init__()
         self.linear = torch.nn.Linear(sum(parent_dims), out_dim)
-        self.neighbor_linear = torch.nn.Linear(sum(parent_dims), out_dim, bias=False)
         self.register_buffer("noise_std", noise_std)
         self.activation = activation
         self.parent_dims = parent_dims
@@ -180,39 +176,21 @@ class Variable(torch.nn.Module):
         """Whether each unit is of the unit type `name`."""
         return self.unit_types == UNIT_TYPES.index(name)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """The values of the units, of shape (num_rows, out_dim). See SCM.forward for `aggregate`."""
-        neighbor_x = None if aggregate is None else aggregate(x)
-        weight, neighbor_weight = self.linear.weight, self.neighbor_linear.weight
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """The values of the units, of shape (num_rows, out_dim)."""
+        weight = self.linear.weight
         if self.combine == "concat":
-            return self._unit_values(x, neighbor_x, weight, neighbor_weight)
+            return self._unit_values(x, weight)
         dims = self.parent_dims
-        neighbor_xs = (
-            [None] * len(dims) if neighbor_x is None else neighbor_x.split(dims, dim=1)
-        )
         values = [
             self._unit_values(*parent)
             for parent in zip(
-                x.split(dims, dim=1),
-                neighbor_xs,
-                weight.split(dims, dim=1),
-                neighbor_weight.split(dims, dim=1),
-                strict=True,
+                x.split(dims, dim=1), weight.split(dims, dim=1), strict=True
             )
         ]
         return PARENT_COMBINES[self.combine](torch.stack(values), dim=0)
 
-    def _unit_values(
-        self,
-        x: torch.Tensor,
-        neighbor_x: torch.Tensor | None,
-        weight: torch.Tensor,
-        neighbor_weight: torch.Tensor,
-    ) -> torch.Tensor:
+    def _unit_values(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """The values of the units computed from the inputs `x` with their `weight` columns."""
         hidden = torch.nn.functional.linear(x, weight, self.linear.bias)
         is_tree = self.is_type("tree")
@@ -234,8 +212,6 @@ class Variable(torch.nn.Module):
             is_type = self.is_type(name)
             if is_type.any():
                 hidden[:, is_type] = function(hidden[:, is_type])
-        if neighbor_x is not None:
-            hidden = hidden + torch.nn.functional.linear(neighbor_x, neighbor_weight)
         hidden = hidden + torch.randn_like(hidden) * self.noise_std
         is_activated = self.is_type("mlp") | self.is_type("product")
         values = torch.where(is_activated, self.activation(hidden), hidden)
@@ -350,13 +326,15 @@ class SCM(torch.nn.Module):
         `causes` has shape (num_rows, sum(root_dims)). `self.parents` has the parents of each
         variable in `self.variables`, as indices over all variables, roots included.
 
-        With `aggregate`, the rows are the nodes of a graph. It maps values of shape
-        (num_rows, num_columns) to the aggregated values of the neighbors of each row, of the
-        same shape. Each variable then adds its neighbor linear map of the aggregated input,
-        before the noise and the activation.
+        With `aggregate`, the rows are the nodes of a graph. It maps the values of a variable,
+        of shape (num_rows, num_units), to a mix of the values of each row and the aggregated
+        values of its neighbors, of the same shape, or returns them unchanged. It is applied to
+        each variable, the roots included, before its converters and its children read it.
         """
         num_roots = len(self.root_dims)
         values = list(causes.clone().split(self.root_dims, dim=1))
+        if aggregate is not None:
+            values = [aggregate(value) for value in values]
         outputs = [None] * len(self.converters)
         for k, converter in enumerate(self.converters):
             if converter["variable"] < num_roots:
@@ -364,7 +342,9 @@ class SCM(torch.nn.Module):
         for i, (variable, parents) in enumerate(
             zip(self.variables, self.parents, strict=True)
         ):
-            value = variable(torch.cat([values[j] for j in parents], dim=1), aggregate)
+            value = variable(torch.cat([values[j] for j in parents], dim=1))
+            if aggregate is not None:
+                value = aggregate(value)
             for k, converter in enumerate(self.converters):
                 if converter["variable"] == num_roots + i:
                     outputs[k] = self._convert(converter, value)
@@ -412,14 +392,14 @@ def _sparsify(scm: SCM, block_wise: bool, dropout_prob: float) -> None:
     """
     for variable, parents in zip(scm.variables, scm.parents, strict=True):
         reads_only_roots = max(parents) < len(scm.root_dims)
-        for linear in (variable.linear, variable.neighbor_linear):
-            if block_wise:
-                mask = _block_mask(linear.weight.shape)
-                keep_prob = mask.mean().item()
-            else:
-                keep_prob = 1.0 if reads_only_roots else 1 - dropout_prob
-                mask = torch.bernoulli(torch.full_like(linear.weight, keep_prob))
-            linear.weight *= mask / math.sqrt(keep_prob)
+        weight = variable.linear.weight
+        if block_wise:
+            mask = _block_mask(weight.shape)
+            keep_prob = mask.mean().item()
+        else:
+            keep_prob = 1.0 if reads_only_roots else 1 - dropout_prob
+            mask = torch.bernoulli(torch.full_like(weight, keep_prob))
+        weight *= mask / math.sqrt(keep_prob)
 
 
 def _sample_variable_dims(
