@@ -6,16 +6,14 @@ from functools import partial
 import torch
 from torch_geometric.utils import negative_sampling, remove_self_loops, to_undirected
 
-from priors.generate_table import (
-    BASE_CONFIG_PATH,
+from priors.generate_nodes import (
+    NodeGenerator,
     Sources,
-    TableGenerator,
     load_data_config,
 )
 from priors.utils import log_uniform, standardize
 
 
-GRAPH_BASE_CONFIG_PATH = BASE_CONFIG_PATH.with_name("graph_base.toml")
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
 KNN_TIE_NOISE = 1e-2
@@ -50,10 +48,10 @@ def sample_graph_settings(
     All *_range settings are log-uniform, except the integer ones, which are uniform.
     With `degree_corrected_prob`, the graph has degree weights with a shape in
     `degree_shape_range` (see _sample_degree_weights), so a few nodes are hubs.
-    The coupling of the topology and the table is one of `coupling_probs`, or none with the remaining probability.
-    With coupling "table", the topology depends on a random non-empty set of the `covariate_sources` of the table, with
+    The coupling of the topology and the nodes is one of `coupling_probs`, or none with the remaining probability.
+    With coupling "nodes", the topology depends on a random non-empty set of the `covariate_sources` of the nodes, with
     shares from a flat Dirichlet. With coupling "topology" or "causes", the values of the
-    table aggregate those of the neighbors (see aggregate_neighbors), with a mean node weight in
+    nodes aggregate those of the neighbors (see aggregate_neighbors), with a mean node weight in
     `neighbor_weight_range`, a share of the variables in `neighbor_share_range`, at most a
     number of rounds in `neighbor_steps_range` and shares of the `aggregators` from a flat Dirichlet.
 
@@ -83,7 +81,7 @@ def sample_graph_settings(
     if settings["link"]:
         settings["link_holdout"] = log_uniform(*link_holdout_range)
         settings["max_link_pairs"] = max_link_pairs
-    if coupling == "table":
+    if coupling == "nodes":
         sources = random.sample(
             covariate_sources, random.randint(1, len(covariate_sources))
         )
@@ -134,10 +132,10 @@ def sample_blocks(
 ) -> torch.Tensor:
     """Sample the block of each node, of shape (num_nodes,).
 
-    With `covariates`, `num_blocks` random distinct rows of the covariates are the block
-    centers, fewer if there are fewer distinct rows, and each node is in the block of its
+    With `covariates`, the covariates of `num_blocks` random distinct nodes are the block
+    centers, fewer if there are fewer distinct nodes, and each node is in the block of its
     nearest center. So a block is a region of the covariate space, and nodes with the same
-    covariates are in the same block. Without covariates, or with one distinct row, the block
+    covariates are in the same block. Without covariates, or with one distinct node, the block
     shares come from Dirichlet(block_size_concentration), so a small concentration gives blocks
     of very different sizes, and the blocks are random.
     """
@@ -380,14 +378,14 @@ def aggregate_neighbors(
     neighbor_share: float,
     neighbor_steps: int,
 ) -> torch.Tensor:
-    """Replace the values of each row by a weighted mix of its values and the aggregated values of its neighbors, with probability `neighbor_share`.
+    """Replace the values of each node by a weighted mix of its values and the aggregated values of its neighbors, with probability `neighbor_share`.
 
-    Each column of `values` (num_rows, num_columns) gets the mean, the max (amax) or the sum
+    Each column of `values` (num_nodes, num_columns) gets the mean, the max (amax) or the sum
     over the neighbors, with probabilities `aggregator_shares`. The sum is divided by the
-    average degree, so that it has the scale of the mean at a node of average degree. Row i
+    average degree, so that it has the scale of the mean at a node of average degree. Node i
     with neighbors becomes (1 - neighbor_weights[i]) times its values plus neighbor_weights[i]
-    times the aggregated values, and a row without neighbors keeps its values. This is repeated
-    a uniform number of rounds in [1, neighbor_steps]. 
+    times the aggregated values, and a node without neighbors keeps its values. This is repeated
+    a uniform number of rounds in [1, neighbor_steps].
     With probability 1 - `neighbor_share`, all values are returned unchanged.
     """
     if random.random() >= neighbor_share:
@@ -468,7 +466,7 @@ def sample_link_pairs(
 
 
 def generate_graph(
-    table_generator: TableGenerator,
+    node_generator: NodeGenerator,
     graph_config: dict[str, object],
     num_nodes: int | None = None,
 ) -> tuple[
@@ -486,55 +484,55 @@ def generate_graph(
     targets are dropped: `pairs` (2, num_pairs) are node pairs, the targets (num_pairs,) are 1
     for an edge and 0 for a non-edge, `num_train` is the number of context pairs, which come
     first, and the edge index has the remaining edges only (see sample_link_pairs). The
-    context share of the pairs is drawn like the train share of a table.
+    context share of the pairs is drawn like the train share of the nodes.
     A graph with fewer than two edges stays a node task.
     The graph settings are sampled from [data.graph].
-    The rows of the table are the nodes. The coupling of the table and the topology is one of:
+    The nodes come from `node_generator`. The coupling of the nodes and the topology is one of:
 
-    - "table": the table is generated first, and the topology depends on its latent values
+    - "nodes": the nodes are generated first, and the topology depends on their latent values
       (see sample_covariates): the SCM units behind the features, the target and the hidden
       units.
-    - "topology": the topology is sampled first, and the values of the table aggregate those
+    - "topology": the topology is sampled first, and the values of the nodes aggregate those
       of the neighbors in the SCM (see sample_neighbor_aggregation).
     - "causes": the topology depends on the causes of the SCM, standardized and scaled to a
-      total variance of 1 like the covariates of the table, and the values of the table
+      total variance of 1 like the covariates of the nodes, and the values of the nodes
       aggregate those of the neighbors.
-    - None: the table and the topology are independent.
+    - None: the nodes and the topology are independent.
     """
     if num_nodes is None:
-        num_nodes = table_generator.sample_num_rows()
+        num_nodes = node_generator.sample_num_nodes()
     settings = sample_graph_settings(**graph_config)
     if settings["coupling"] == "causes":
-        num_train = round(num_nodes * log_uniform(*table_generator.train_share_range))
+        num_train = round(num_nodes * log_uniform(*node_generator.train_share_range))
         while True:
-            scm, causes, scm_settings = table_generator.sample_model(num_nodes)
+            scm, causes, scm_settings = node_generator.sample_model(num_nodes)
             covariates = _unit_variance(standardize(causes))
             edge_index = sample_topology(num_nodes, settings, covariates)
             aggregate = sample_neighbor_aggregation(edge_index, num_nodes, settings)
-            table = table_generator.make_table(
+            nodes = node_generator.make_nodes(
                 scm, causes, scm_settings, num_train, aggregate
             )
-            if table is not None:
+            if nodes is not None:
                 break
     elif settings["coupling"] == "topology":
         edge_index = sample_topology(num_nodes, settings, None)
         aggregate = sample_neighbor_aggregation(edge_index, num_nodes, settings)
-        table = table_generator.generate(aggregate, num_nodes)
+        nodes = node_generator.generate(aggregate, num_nodes)
     else:
-        table = table_generator.generate(num_rows=num_nodes)
+        nodes = node_generator.generate(num_nodes=num_nodes)
         covariates = None
-        if settings["coupling"] == "table":
-            sources = table[2]
+        if settings["coupling"] == "nodes":
+            sources = nodes[2]
             covariates = sample_covariates(sources, settings["covariate_shares"])
         edge_index = sample_topology(num_nodes, settings, covariates)
-    x, y, _, num_train, table_settings = table
+    x, y, _, num_train, node_settings = nodes
     pairs = None
     if settings["link"] and edge_index.shape[1] >= 4:
         edge_index, pairs, y, num_train = sample_link_pairs(
             edge_index,
             num_nodes,
             settings["link_holdout"],
-            log_uniform(*table_generator.train_share_range),
+            log_uniform(*node_generator.train_share_range),
             settings["max_link_pairs"],
         )
     return (
@@ -543,13 +541,13 @@ def generate_graph(
         edge_index,
         pairs,
         num_train,
-        {"table": table_settings, "graph": settings},
+        {"nodes": node_settings, "graph": settings},
     )
 
 
 if __name__ == "__main__":
-    data_config = load_data_config(GRAPH_BASE_CONFIG_PATH)
+    data_config = load_data_config()
     x, y, edge_index, pairs, num_train, settings = generate_graph(
-        TableGenerator.from_config(data_config), data_config["graph"]
+        NodeGenerator.from_config(data_config), data_config["graph"]
     )
     print(x.shape, y.shape, edge_index.shape, pairs, num_train, settings["graph"])

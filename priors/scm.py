@@ -36,12 +36,12 @@ def make_activation(name: str) -> Callable[[torch.Tensor], torch.Tensor]:
 def random_trees(
     x: torch.Tensor, weight: torch.Tensor, num_trees: int, depth: int
 ) -> torch.Tensor:
-    """The values of random tree ensembles on the inputs `x`, one ensemble per row of `weight`, of shape (num_rows, len(weight)).
+    """The values of random tree ensembles on the inputs `x`, one ensemble per row of `weight`, of shape (num_nodes, len(weight)).
 
     Each tree is oblivious: all splits at one depth use the same input and threshold. Unit j
     splits on input i with probability proportional to |weight[j, i]|, so it splits only on its
     inputs with nonzero weights (on any input if it has none). A threshold is the value of a
-    random row. The leaf values are N(0, 1), and the sum over the trees is divided by
+    random node. The leaf values are N(0, 1), and the sum over the trees is divided by
     sqrt(num_trees), so the values have unit variance.
     """
     num_units = len(weight)
@@ -59,8 +59,8 @@ def random_trees(
 
 
 def random_quadratic(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """The linear `values` (num_rows, num_units) of the units plus a random quadratic term of the
-    inputs `x`, of the same shape. For unit j and row r::
+    """The linear `values` (num_nodes, num_units) of the units plus a random quadratic term of the
+    inputs `x`, of the same shape. For unit j and node r::
 
         values[r, j] + sum over i, k of A[j, i, k] * x[r, i] * x[r, k]
 
@@ -74,10 +74,10 @@ def random_quadratic(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
 
 
 def random_gp(x: torch.Tensor, num_units: int, lengthscale: float) -> torch.Tensor:
-    """`num_units` random functions of the inputs `x` from a Gaussian process with a RBF kernel, of shape (num_rows, num_units).
+    """`num_units` random functions of the inputs `x` from a Gaussian process with a RBF kernel, of shape (num_nodes, num_units).
 
     The functions are sums of NUM_GP_FREQUENCIES random Fourier features. The kernel lengthscale
-    is `lengthscale` times sqrt(num_inputs), so it is relative to the distance between rows with
+    is `lengthscale` times sqrt(num_inputs), so it is relative to the distance between nodes with
     standardized inputs. A small lengthscale gives rough functions, a large one almost linear
     functions. The values have unit variance.
     """
@@ -93,9 +93,9 @@ def random_gp(x: torch.Tensor, num_units: int, lengthscale: float) -> torch.Tens
 def nearest_center_values(
     x: torch.Tensor, values: torch.Tensor, num_centers: int
 ) -> torch.Tensor:
-    """The `values` (num_rows, num_units) of each row's nearest center, of the same shape.
+    """The `values` (num_nodes, num_units) of each node's nearest center, of the same shape.
 
-    The centers are `num_centers` random rows. So the units are piecewise constant over the cells
+    The centers are `num_centers` random nodes. So the units are piecewise constant over the cells
     around the centers in the input space `x`.
     """
     centers = torch.randperm(len(x))[:num_centers]
@@ -106,10 +106,10 @@ def soft_center_values(
     x: torch.Tensor, num_units: int, num_centers: int
 ) -> torch.Tensor:
     """The mean of random N(0, 1) values at `num_centers` random centers, weighted by the soft
-    assignment of each row to the centers, of shape (num_rows, num_units).
+    assignment of each node to the centers, of shape (num_nodes, num_units).
 
     The assignment is the posterior of a Gaussian mixture, as in the E step of the EM
-    algorithm. Each center has its own width, relative to the mean squared distance of the rows
+    algorithm. Each center has its own width, relative to the mean squared distance of the nodes
     to their nearest center in the input space `x`. So the units are smooth bumps around the
     centers, as in a radial basis function network.
     """
@@ -177,7 +177,7 @@ class Variable(torch.nn.Module):
         return self.unit_types == UNIT_TYPES.index(name)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """The values of the units, of shape (num_rows, out_dim)."""
+        """The values of the units, of shape (num_nodes, out_dim)."""
         weight = self.linear.weight
         if self.combine == "concat":
             return self._unit_values(x, weight)
@@ -222,12 +222,12 @@ class Variable(torch.nn.Module):
 def convert_to_groups(
     values: torch.Tensor, shares: torch.Tensor, mode: str, softmax_scale: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The group of each row from the units `values` (num_rows, width), and the center of its group.
+    """The group of each node from the units `values` (num_nodes, width), and the center of its group.
 
     In mode "threshold" (width 1), the groups are the bands between thresholds at the quantiles
-    of the cumulative `shares`, so group k has about shares[k] of the rows and the groups are
+    of the cumulative `shares`, so group k has about shares[k] of the nodes and the groups are
     ordered. The center of a band is its median. In the other modes, the group centers are the
-    values of len(`shares`) random rows. In mode "nearest", the group of a row is the index of
+    values of len(`shares`) random nodes. In mode "nearest", the group of a node is the index of
     its nearest group center, so the groups are cells around the centers. In mode "softmax",
     the standardized values times `softmax_scale` plus the log `shares` are the logits of the
     groups (width = number of groups), and the group is drawn from their softmax, with the
@@ -260,7 +260,7 @@ class SCM(torch.nn.Module):
     "regression", it outputs the value of its one unit as the target. In the other modes,
     it turns the units into groups (see convert_to_groups), and the groups into the classes of
     the target or the categories of a categorical feature, inside the SCM. With `write_back`,
-    these units are then replaced by the center of the group of each row, so that the children
+    these units are then replaced by the center of the group of each node, so that the children
     of the variable, and the features and the target that come from them, depend on the group.
     """
 
@@ -298,7 +298,7 @@ class SCM(torch.nn.Module):
     def _convert(
         self, converter: dict[str, object], value: torch.Tensor
     ) -> torch.Tensor:
-        """The output of `converter` on the units `value` (num_rows, units of its variable): the
+        """The output of `converter` on the units `value` (num_nodes, units of its variable): the
         target values, or the classes of the groups. With write-back, the group centers replace
         the units of the converter in `value`, in place.
         """
@@ -321,13 +321,13 @@ class SCM(torch.nn.Module):
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """The values of the units of all variables, roots first, side by side, and the output
-        of each converter: the target values, the classes or the categories of each row.
+        of each converter: the target values, the classes or the categories of each node.
 
-        `causes` has shape (num_rows, sum(root_dims)). `self.parents` has the parents of each
+        `causes` has shape (num_nodes, sum(root_dims)). `self.parents` has the parents of each
         variable in `self.variables`, as indices over all variables, roots included.
 
-        With `aggregate`, the rows are the nodes of a graph. It maps the values of a variable,
-        of shape (num_rows, num_units), to a mix of the values of each row and the aggregated
+        With `aggregate`, the nodes are those of a graph. It maps the values of a variable, of
+        shape (num_nodes, num_units), to a mix of the values of each node and the aggregated
         values of its neighbors, of the same shape, or returns them unchanged. It is applied to
         each variable, the roots included, before its converters and its children read it.
         """
@@ -481,14 +481,14 @@ def sample_scm_settings(
     cause_modes: list[str],
     cause_types: list[str],
     cause_stats_prob: float,
-    anchor_rows_prob: float,
-    num_anchor_rows_range: list[int],
+    anchor_nodes_prob: float,
+    num_anchor_nodes_range: list[int],
     anchor_noise_range: list[float],
     activations: list[str],
     block_wise_prob: float,
     max_dropout_prob: float,
     dropout_beta_range: list[float],
-    unit_type_table_probs: dict[str, float],
+    unit_type_probs: dict[str, float],
     num_trees_range: list[int],
     tree_depth_range: list[int],
     one_type_variable_prob: float,
@@ -507,7 +507,7 @@ def sample_scm_settings(
     The DAG is sampled from the `dag` settings in [data.scm.dag] (see sample_dag). The settings have
     the parents and the number of units of each variable (see _sample_variable_dims), and the number
     of causes over all roots.
-    Each unit type other than mlp is in the SCM with its probability in `unit_type_table_probs`.
+    Each unit type other than mlp is in the SCM with its probability in `unit_type_probs`.
     The shares of the unit types in the SCM are from a Dirichlet. Each variable that is not
     a root has units of one type only with `one_type_variable_prob`, and otherwise a mix of types.
     The number of trees is log-uniform in `num_trees_range`, the tree depth is uniform in
@@ -519,8 +519,8 @@ def sample_scm_settings(
 
     The cause mode is a uniform choice of `cause_modes`: all causes are normal, all are uniform,
     or, in mode "mixed", each cause has a type from `cause_types` with shares from a Dirichlet
-    (see sample_causes). With `anchor_rows_prob`, the rows of the causes are noisy copies of a
-    log-uniform number of anchor rows in `num_anchor_rows_range`, with a log-uniform noise in
+    (see sample_causes). With `anchor_nodes_prob`, the causes of the nodes are noisy copies of
+    those of a log-uniform number of anchor nodes in `num_anchor_nodes_range`, with a log-uniform noise in
     `anchor_noise_range`.
 
     The target comes from a converter on a random variable, a root with `root_converter_prob`
@@ -571,7 +571,7 @@ def sample_scm_settings(
         variable_dims[i] += width
     non_root_dims = variable_dims[num_roots(parents) :]
     unit_types = ["mlp"] + [
-        name for name, prob in unit_type_table_probs.items() if random.random() < prob
+        name for name, prob in unit_type_probs.items() if random.random() < prob
     ]
     shares = torch.zeros(len(UNIT_TYPES))
     shares[[UNIT_TYPES.index(name) for name in unit_types]] = (
@@ -598,8 +598,8 @@ def sample_scm_settings(
         "cause_modes": cause_mode,
         "cause_types": cause_types,
         "cause_stats": random.random() < cause_stats_prob,
-        "num_anchor_rows": log_uniform_int(*num_anchor_rows_range)
-        if random.random() < anchor_rows_prob
+        "num_anchor_nodes": log_uniform_int(*num_anchor_nodes_range)
+        if random.random() < anchor_nodes_prob
         else 0,
         "anchor_noise": log_uniform(*anchor_noise_range),
         "activation": random.choice(activations),

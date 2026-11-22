@@ -23,22 +23,23 @@ CATEGORY_EMBED_DIM = 2
 
 
 def load_data_config(path: Path = BASE_CONFIG_PATH) -> dict[str, dict[str, object]]:
-    """The [data] section of a TOML config, with its [data.table] and [data.scm] settings."""
+    """The [data] section of a TOML config, with its [data.nodes], [data.scm] and [data.graph] settings."""
     with open(path, "rb") as f:
         return tomllib.load(f)["data"]
 
 
-class TableGenerator:
-    """
-    First it will generate a SCM, then it will use it to generate a table (many rows)
-    That includes initialising the input, propagate through SCM,
-    post-processing of features and targets, and additional filtering, or rejecting bad rows/table.
+class NodeGenerator:
+    """Generates the node features and targets of a graph from a random SCM.
+
+    It samples an SCM and the causes of each node, runs the SCM, and turns its units into
+    features and a target with post-processing. Invalid results are rejected and
+    sampled again.
     """
 
     def __init__(
         self,
-        min_rows: int,
-        max_rows: int,
+        min_nodes: int,
+        max_nodes: int,
         min_features: int,
         max_features: int,
         max_classes: int,
@@ -48,15 +49,15 @@ class TableGenerator:
         parent_features_prob: float,
         contiguous_features_prob: float,
         sorted_features_prob: float,
-        duplicate_table_prob: float,
+        duplicate_features_prob: float,
         two_classes_prob: float,
-        transform_table_prob: float,
-        column_transforms: list[str],
-        missing_table_prob: float,
+        transform_features_prob: float,
+        feature_transforms: list[str],
+        missing_values_prob: float,
         max_missing_rate: float,
-        label_noise_table_prob: float,
+        label_noise_prob: float,
         max_label_noise: float,
-        categorical_table_prob: float,
+        categorical_features_prob: float,
         num_categories_gamma: list[float],
         category_ordered_prob: float,
         category_covariate_prob: float,
@@ -64,8 +65,8 @@ class TableGenerator:
         merge_groups_prob: float,
         scm_config: dict[str, object],
     ):
-        self.min_rows = min_rows
-        self.max_rows = max_rows
+        self.min_nodes = min_nodes
+        self.max_nodes = max_nodes
         self.min_features = min_features
         self.max_features = max_features
         self.max_classes = max_classes
@@ -75,15 +76,15 @@ class TableGenerator:
         self.parent_features_prob = parent_features_prob
         self.contiguous_features_prob = contiguous_features_prob
         self.sorted_features_prob = sorted_features_prob
-        self.duplicate_table_prob = duplicate_table_prob
+        self.duplicate_features_prob = duplicate_features_prob
         self.two_classes_prob = two_classes_prob
-        self.transform_table_prob = transform_table_prob
-        self.column_transforms = column_transforms
-        self.missing_table_prob = missing_table_prob
+        self.transform_features_prob = transform_features_prob
+        self.feature_transforms = feature_transforms
+        self.missing_values_prob = missing_values_prob
         self.max_missing_rate = max_missing_rate
-        self.label_noise_table_prob = label_noise_table_prob
+        self.label_noise_prob = label_noise_prob
         self.max_label_noise = max_label_noise
-        self.categorical_table_prob = categorical_table_prob
+        self.categorical_features_prob = categorical_features_prob
         self.num_categories_gamma = num_categories_gamma
         self.category_ordered_prob = category_ordered_prob
         self.category_covariate_prob = category_covariate_prob
@@ -92,42 +93,43 @@ class TableGenerator:
         self.scm_config = scm_config
 
     @classmethod
-    def from_config(cls, data_config: dict[str, dict[str, object]]) -> "TableGenerator":
-        """A table generator with the [data.table] and [data.scm] settings of a config."""
-        return cls(**data_config["table"], scm_config=data_config["scm"])
+    def from_config(cls, data_config: dict[str, dict[str, object]]) -> "NodeGenerator":
+        """A node generator with the [data.nodes] and [data.scm] settings of a config."""
+        return cls(**data_config["nodes"], scm_config=data_config["scm"])
 
-    def sample_num_rows(self) -> int:
-        """A number of rows, log-uniform in [min_rows, max_rows]."""
+    def sample_num_nodes(self) -> int:
+        """A number of nodes, log-uniform in [min_nodes, max_nodes]."""
         return round(
-            math.exp(random.uniform(math.log(self.min_rows), math.log(self.max_rows)))
+            math.exp(random.uniform(math.log(self.min_nodes), math.log(self.max_nodes)))
         )
 
     def generate(
         self,
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        num_rows: int | None = None,
+        num_nodes: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Sources, int, dict[str, object]]:
-        """Generate one table from one new SCM: features (num_rows, num_features), targets (num_rows,),
+        """Generate the nodes of one graph from one new SCM: features (num_nodes, num_features), targets (num_nodes,),
         latent sources (see _latent_sources), num_train and the settings of the SCM.
 
-        The first `num_train` rows (or sampled with `sample_num_rows`)are the train rows, and the others are the test rows.
-        The train share is log-uniform in `train_share_range`. A new SCM is sampled (see sample_model) until it
-        gives a valid table (see make_table). With `aggregate`, the rows are the nodes of a
-        graph (see SCM.forward).
+        The first `num_train` nodes are the train nodes, and the others are the test nodes.
+        Without `num_nodes`, the number of nodes is sampled with `sample_num_nodes`. The train
+        share is log-uniform in `train_share_range`. A new SCM is sampled (see sample_model)
+        until it gives valid nodes (see make_nodes). With `aggregate`, the values of the SCM
+        aggregate over the edges of the graph (see SCM.forward).
         """
-        if num_rows is None:
-            num_rows = self.sample_num_rows()
-        num_train = round(num_rows * log_uniform(*self.train_share_range))
+        if num_nodes is None:
+            num_nodes = self.sample_num_nodes()
+        num_train = round(num_nodes * log_uniform(*self.train_share_range))
         while True:
-            table = self.make_table(*self.sample_model(num_rows), num_train, aggregate)
-            if table is not None:
-                return table
+            nodes = self.make_nodes(*self.sample_model(num_nodes), num_train, aggregate)
+            if nodes is not None:
+                return nodes
 
     @torch.no_grad()
     def sample_model(
-        self, num_rows: int
+        self, num_nodes: int
     ) -> tuple[SCM, torch.Tensor, dict[str, object]]:
-        """Sample one SCM, its causes (num_rows, num_causes) and its settings (see sample_scm_settings).
+        """Sample one SCM, its causes (num_nodes, num_causes) and its settings (see sample_scm_settings).
 
         The number of features is uniform in [min_features, max_features], and is in the
         settings as "num_features". The target is a regression target with `regression_prob`,
@@ -144,7 +146,7 @@ class TableGenerator:
             None
             if random.random() < self.regression_prob
             else sample_class_groups(
-                _sample_num_classes(self.max_classes, num_rows, self.two_classes_prob),
+                _sample_num_classes(self.max_classes, num_nodes, self.two_classes_prob),
                 *group_args,
             )
         )
@@ -156,8 +158,8 @@ class TableGenerator:
             )
             for num_categories in _sample_feature_categories(
                 num_features,
-                num_rows,
-                self.categorical_table_prob,
+                num_nodes,
+                self.categorical_features_prob,
                 self.num_categories_gamma,
             )
         ]
@@ -166,16 +168,16 @@ class TableGenerator:
         )
         scm = sample_scm(settings)
         causes = sample_causes(
-            num_rows,
+            num_nodes,
             settings["cause_types"],
             settings["cause_stats"],
-            settings["num_anchor_rows"],
+            settings["num_anchor_nodes"],
             settings["anchor_noise"],
         )
         return scm, causes, settings | {"num_features": num_features}
 
     @torch.no_grad()
-    def make_table(
+    def make_nodes(
         self,
         scm: SCM,
         causes: torch.Tensor,
@@ -183,37 +185,38 @@ class TableGenerator:
         num_train: int,
         aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Sources, int, dict[str, object]] | None:
-        """The table of the `scm` on the `causes` (see sample_model), as returned by `generate`, or None if it is not valid.
+        """The nodes of the `scm` on the `causes` (see sample_model): features (num_nodes, num_features), targets (num_nodes,),
+        latent sources, num_train and the `settings`, or None if the nodes are not valid.
 
-        A table is not valid if it has values that are not finite, before or after the features
-        and hidden values are clipped and standardized, only constant features, a regression
-        target that is constant up to rounding (its standardized std is far below 1), or, for
-        classification, no row order where the first `num_train` rows and the test rows have
-        the same classes.
+        The nodes are not valid if the SCM has values that are not finite, before or after the
+        features and hidden values are clipped and standardized, if only constant features are
+        left, if a regression target is constant up to rounding (its standardized std is far
+        below 1), or, for classification, if there is no node order where the first `num_train`
+        nodes and the test nodes have the same classes.
         The features are units of the SCM, with `root_features_prob` from the roots/causes
         (see sample_feature_units). With `parent_features_prob`, a uniform random share of the
         features are units, causes included, of parents of the variables of other features
         (see pick_parent_units). All features have their outliers clipped, are standardized
-        and are shuffled, and constant features are dropped. With `duplicate_table_prob`, a
-        random share of the columns are copies of other columns (see _duplicate_columns), with
-        `transform_table_prob` a random share of the columns get a random monotone transform
-        of `column_transforms` (see _transform_columns), and with `missing_table_prob` a
-        uniform rate in [0, `max_missing_rate`] of the cells are missing (NaN). The target comes from a
-        converter inside the SCM (see SCM). For regression, it is the value of one unit,
-        standardized, with a transform with `transform_table_prob`. For classification, with
-        `label_noise_table_prob` a uniform share in [0, `max_label_noise`] of the rows get a
-        random class. The categories of a feature are its codes 0, 1, ... The classes of the
+        and are shuffled, and constant features are dropped. With `duplicate_features_prob`, a
+        random share of the features are copies of other features (see _duplicate_features),
+        with `transform_features_prob` a random share of the features get a random monotone
+        transform of `feature_transforms` (see _transform_features), and with
+        `missing_values_prob` a uniform rate in [0, `max_missing_rate`] of the values are
+        missing (NaN). The target comes from a converter inside the SCM (see SCM). For
+        regression, it is the value of one unit, standardized, with a transform with
+        `transform_features_prob`. For classification, with `label_noise_prob` a uniform share
+        in [0, `max_label_noise`] of the nodes get a random class. The categories of a feature are its codes 0, 1, ... The classes of the
         target are permuted at random, so their codes carry no order.
         The features and the target are never inputs of a converter to avoid leakage in terms of trivial correlation.
 
-        With `aggregate`, the rows are the nodes of a graph, and `aggregate` replaces the values
-        of each row by a mix with those of its neighbors in the SCM (see SCM.forward). The row
-        order must then stay the same, so the table is valid only if the first `num_train` rows and the test rows
-        have the same classes as they are. Otherwise, the rows are shuffled until they are.
+        With `aggregate`, the SCM replaces the values of each node by a mix with those of its
+        neighbors (see SCM.forward). The node order must then stay the same, so the nodes are
+        valid only if the first `num_train` nodes and the test nodes have the same classes as
+        they are. Otherwise, the nodes are shuffled until they are.
 
-        The latent sources are the SCM values behind the table, before the column transforms,
-        the missing cells and the codes: the units of the features, of the target and the
-        hidden units, causes included. They are not part of the table. With
+        The latent sources are the SCM values behind the nodes, before the feature transforms,
+        the missing values and the codes: the units of the features, of the target and the
+        hidden units, causes included. They are not part of the features. With
         `category_covariate_prob`, a categorical feature or the class target enters the
         sources as a random embedding of its category instead of its converter units (see
         _category_embedding), so that a topology can depend on the category itself.
@@ -263,10 +266,10 @@ class TableGenerator:
             target = values[:, slices[0]]
         sources = _latent_sources(values, feature_units, categorical, target, is_hidden)
         x = standardize(_clip_outliers(x))
-        if random.random() < self.duplicate_table_prob:
-            x = _duplicate_columns(x)
-        if random.random() < self.transform_table_prob:
-            x = _transform_columns(x, self.column_transforms)
+        if random.random() < self.duplicate_features_prob:
+            x = _duplicate_features(x)
+        if random.random() < self.transform_features_prob:
+            x = _transform_features(x, self.feature_transforms)
         x = x[:, torch.randperm(num_features)]
         # drop constant features
         x = x[:, (x != x[0]).any(dim=0)]
@@ -274,20 +277,20 @@ class TableGenerator:
             x.isfinite().all() and all(v.isfinite().all() for v, _ in sources.values())
         ):
             return None
-        if random.random() < self.missing_table_prob:
+        if random.random() < self.missing_values_prob:
             x = _add_missing(x, random.uniform(0, self.max_missing_rate))
         if regression:
             y = standardize(y)
-            if random.random() < self.transform_table_prob:
-                y = _transform_column(y, random.choice(self.column_transforms))
+            if random.random() < self.transform_features_prob:
+                y = _transform_column(y, random.choice(self.feature_transforms))
             if y.std() < 0.5:
                 return None
             return x, y, sources, num_train, settings
         y = y.unique(return_inverse=True)[1]
         y = torch.randperm(int(y.max()) + 1)[y]
-        if random.random() < self.label_noise_table_prob:
+        if random.random() < self.label_noise_prob:
             y = _add_label_noise(y, random.uniform(0, self.max_label_noise))
-        order = _valid_row_order(
+        order = _valid_node_order(
             y, num_train, num_attempts=0 if aggregate is not None else 10
         )
         if order is None:
@@ -297,9 +300,9 @@ class TableGenerator:
 
 
 def _category_embedding(codes: torch.Tensor) -> torch.Tensor:
-    """A random N(0, 1) vector of CATEGORY_EMBED_DIM per category, for each row's category `codes` (num_rows,).
+    """A random N(0, 1) vector of CATEGORY_EMBED_DIM per category, for each node's category `codes` (num_nodes,).
 
-    Rows of one category get the same vector, and the distances between the categories are random.
+    Nodes of one category get the same vector, and the distances between the categories are random.
     """
     return torch.randn(int(codes.max()) + 1, CATEGORY_EMBED_DIM)[codes]
 
@@ -311,11 +314,11 @@ def _latent_sources(
     target: torch.Tensor,
     is_hidden: torch.Tensor,
 ) -> Sources:
-    """The latent sources of a table, from the unit `values` (num_rows, num_units) of its SCM.
+    """The latent sources of the nodes, from the unit `values` (num_nodes, num_units) of their SCM.
 
-    "x" has the units of the numeric features, then the columns (num_rows, width) of each
+    "x" has the units of the numeric features, then the columns (num_nodes, width) of each
     `categorical` feature: its converter units or a category embedding; "y" has the `target`
-    columns (num_rows, width) in the same way; "z" has the hidden units, causes included.
+    columns (num_nodes, width) in the same way; "z" has the hidden units, causes included.
     Each source is clipped and standardized, and comes with the feature of each of its columns, as a
     categorical feature or the target can span several columns.
     """
@@ -337,29 +340,29 @@ def _latent_sources(
     }
 
 
-def _categorical_column(num_rows: int) -> torch.Tensor:
+def _categorical_column(num_nodes: int) -> torch.Tensor:
     """A standardized column of 2 to 20 categories with random frequencies."""
     probs = torch.rand(random.randint(2, 20))
-    column = torch.multinomial(probs, num_rows, replacement=True).float()
+    column = torch.multinomial(probs, num_nodes, replacement=True).float()
     return (column - column.mean()) / column.std()
 
 
-def _zipf_column(num_rows: int) -> torch.Tensor:
+def _zipf_column(num_nodes: int) -> torch.Tensor:
     """A zero-mean column of Zipf values with exponent in [2, 4), clipped at 10."""
-    column = np.random.zipf(2 + 2 * random.random(), num_rows).clip(max=10)
+    column = np.random.zipf(2 + 2 * random.random(), num_nodes).clip(max=10)
     column = torch.from_numpy(column).float()
     return column - column.mean()
 
 
-def _beta_column(num_rows: int) -> torch.Tensor:
+def _beta_column(num_nodes: int) -> torch.Tensor:
     """A column of Beta(a, b) values in [0, 1], with a and b log-uniform in [0.3, 5]."""
     distribution = torch.distributions.Beta(log_uniform(0.3, 5), log_uniform(0.3, 5))
-    return distribution.sample((num_rows,))
+    return distribution.sample((num_nodes,))
 
 
-def _lognormal_column(num_rows: int) -> torch.Tensor:
+def _lognormal_column(num_nodes: int) -> torch.Tensor:
     """A zero-mean column of log-normal values exp(N(0, s^2)), with s log-uniform in [0.2, 1]."""
-    column = torch.exp(torch.randn(num_rows) * log_uniform(0.2, 1.0))
+    column = torch.exp(torch.randn(num_nodes) * log_uniform(0.2, 1.0))
     return column - column.mean()
 
 
@@ -373,34 +376,35 @@ CAUSE_COLUMNS = {
 
 
 def _cause_columns(
-    num_rows: int, cause_types: list[str], mean: torch.Tensor, std: torch.Tensor
+    num_nodes: int, cause_types: list[str], mean: torch.Tensor, std: torch.Tensor
 ) -> torch.Tensor:
-    """Independent rows of causes, of shape (num_rows, len(cause_types)). See sample_causes."""
+    """Independent causes of each node, of shape (num_nodes, len(cause_types)). See sample_causes."""
     columns = [
-        torch.randn(num_rows) * std[i] + mean[i]
+        torch.randn(num_nodes) * std[i] + mean[i]
         if cause_type == "normal"
-        else CAUSE_COLUMNS[cause_type](num_rows)
+        else CAUSE_COLUMNS[cause_type](num_nodes)
         for i, cause_type in enumerate(cause_types)
     ]
     return torch.stack(columns, dim=1)
 
 
 def sample_causes(
-    num_rows: int,
+    num_nodes: int,
     cause_types: list[str],
     cause_stats: bool,
-    num_anchor_rows: int,
+    num_anchor_nodes: int,
     anchor_noise: float,
 ) -> torch.Tensor:
-    """Sample the input causes of the SCM, of shape (num_rows, len(cause_types)).
+    """Sample the input causes of the SCM, of shape (num_nodes, len(cause_types)).
 
     Column i is of the type cause_types[i]: "normal", "uniform" in [0, 1), or one of
     CAUSE_COLUMNS. Normal columns are standard, or with `cause_stats` have their own mean and
     std that are sampled first.
 
-    With `num_anchor_rows` > 0, the rows are not independent: each row is a uniform random
-    anchor row plus Gaussian noise with std `anchor_noise` times the std of the column. So the
-    rows form clusters around the anchor rows, as with repeated entities or near duplicates.
+    With `num_anchor_nodes` > 0, the nodes are not independent: the causes of each node are
+    those of a uniform random anchor node plus Gaussian noise with std `anchor_noise` times
+    the std of the column. So the nodes form clusters around the anchor nodes, as with
+    repeated entities or near duplicates.
     """
     num_causes = len(cause_types)
     if cause_stats:
@@ -409,10 +413,10 @@ def sample_causes(
         std = (torch.randn(num_causes) * mean).abs()
     else:
         mean, std = torch.zeros(num_causes), torch.ones(num_causes)
-    if num_anchor_rows == 0:
-        return _cause_columns(num_rows, cause_types, mean, std)
-    anchors = _cause_columns(min(num_anchor_rows, num_rows), cause_types, mean, std)
-    causes = anchors[torch.randint(len(anchors), (num_rows,))]
+    if num_anchor_nodes == 0:
+        return _cause_columns(num_nodes, cause_types, mean, std)
+    anchors = _cause_columns(min(num_anchor_nodes, num_nodes), cause_types, mean, std)
+    causes = anchors[torch.randint(len(anchors), (num_nodes,))]
     return causes + torch.randn_like(causes) * anchor_noise * anchors.std(dim=0)
 
 
@@ -436,7 +440,7 @@ def _sigmoid_transform(column: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(column * log_uniform(0.5, 5.0))
 
 
-COLUMN_TRANSFORMS = {
+FEATURE_TRANSFORMS = {
     "exp": _exp_transform,
     "log": _log_transform,
     "power": _power_transform,
@@ -445,13 +449,13 @@ COLUMN_TRANSFORMS = {
 
 
 def _transform_column(column: torch.Tensor, transform: str) -> torch.Tensor:
-    """The standardized `column`, with its outliers clipped, after the monotone `transform` of COLUMN_TRANSFORMS, clipped and standardized again."""
-    transformed = COLUMN_TRANSFORMS[transform](_clip_outliers(column[:, None]))
+    """The standardized `column`, with its outliers clipped, after the monotone `transform` of FEATURE_TRANSFORMS, clipped and standardized again."""
+    transformed = FEATURE_TRANSFORMS[transform](_clip_outliers(column[:, None]))
     return standardize(_clip_outliers(transformed))[:, 0]
 
 
-def _transform_columns(x: torch.Tensor, transforms: list[str]) -> torch.Tensor:
-    """The standardized columns of `x`, where each column, with a uniform random share of them, gets a uniform random transform of `transforms` (see _transform_column)."""
+def _transform_features(x: torch.Tensor, transforms: list[str]) -> torch.Tensor:
+    """The standardized features `x`, where each feature, with a uniform random share of them, gets a uniform random transform of `transforms` (see _transform_column)."""
     column_prob = random.random()
     columns = [
         _transform_column(column, random.choice(transforms))
@@ -462,57 +466,57 @@ def _transform_columns(x: torch.Tensor, transforms: list[str]) -> torch.Tensor:
     return torch.stack(columns, dim=1)
 
 
-def _duplicate_columns(x: torch.Tensor) -> torch.Tensor:
-    """`x` where each column, with a uniform random share of them, is replaced by a copy of a uniform random column."""
+def _duplicate_features(x: torch.Tensor) -> torch.Tensor:
+    """The features `x` where each feature, with a uniform random share of them, is replaced by a copy of a uniform random feature."""
     num_columns = x.shape[1]
     duplicate = torch.rand(num_columns) < random.random()
     return torch.where(duplicate, x[:, torch.randint(num_columns, (num_columns,))], x)
 
 
 def _add_missing(x: torch.Tensor, rate: float) -> torch.Tensor:
-    """`x` with each cell missing (NaN) with probability `rate`, independently."""
+    """The features `x` with each value missing (NaN) with probability `rate`, independently."""
     return x.masked_fill(torch.rand_like(x) < rate, torch.nan)
 
 
 def _add_label_noise(y: torch.Tensor, rate: float) -> torch.Tensor:
-    """The classes `y`, where each row gets a uniform random class with probability `rate`."""
+    """The classes `y`, where each node gets a uniform random class with probability `rate`."""
     noisy = torch.rand(len(y)) < rate
     return torch.where(noisy, torch.randint_like(y, y.max() + 1), y)
 
 
 def _sample_feature_categories(
     num_features: int,
-    num_rows: int,
-    categorical_table_prob: float,
+    num_nodes: int,
+    categorical_features_prob: float,
     num_categories_gamma: list[float],
 ) -> list[int]:
     """The number of categories of each categorical feature.
 
-    With probability `categorical_table_prob`, each of the `num_features` features is
+    With probability `categorical_features_prob`, each of the `num_features` features is
     categorical with a probability that is uniform in [0, 1], and has
-    max(2, round(Gamma(*num_categories_gamma))) categories, at most half of `num_rows`, so
-    that a converter has at most `num_rows` groups (see sample_class_groups), as a real table
-    has at most one category per row. Otherwise, no feature is categorical.
+    max(2, round(Gamma(*num_categories_gamma))) categories, at most half of `num_nodes`, so
+    that a converter has at most `num_nodes` groups (see sample_class_groups), as a real
+    feature has at most one category per node. Otherwise, no feature is categorical.
     """
-    if random.random() >= categorical_table_prob:
+    if random.random() >= categorical_features_prob:
         return []
     column_prob = random.random()
     return [
-        min(num_rows // 2, max(2, round(random.gammavariate(*num_categories_gamma))))
+        min(num_nodes // 2, max(2, round(random.gammavariate(*num_categories_gamma))))
         for _ in range(num_features)
         if random.random() < column_prob
     ]
 
 
 def _sample_num_classes(
-    max_classes: int, num_rows: int, two_classes_prob: float
+    max_classes: int, num_nodes: int, two_classes_prob: float
 ) -> int:
     """A number of classes: 2 with `two_classes_prob`, and otherwise uniform in [2, `max_classes`].
 
-    At most half of `num_rows`, so that the target converter has at most `num_rows` groups
+    At most half of `num_nodes`, so that the target converter has at most `num_nodes` groups
     (see sample_class_groups).
     """
-    max_classes = min(max_classes, num_rows // 2)
+    max_classes = min(max_classes, num_nodes // 2)
     return 2 if random.random() < two_classes_prob else random.randint(2, max_classes)
 
 
@@ -532,10 +536,10 @@ def _clip_outliers(x: torch.Tensor, threshold: float = 4.0) -> torch.Tensor:
     return x.clamp(mean - threshold * std, mean + threshold * std)
 
 
-def _valid_row_order(
+def _valid_node_order(
     y: torch.Tensor, num_train: int, num_attempts: int = 10
 ) -> torch.Tensor | None:
-    """A row order where the first `num_train` rows and the remaining test rows have the same classes."""
+    """A node order where the first `num_train` nodes and the remaining test nodes have the same classes."""
     order = torch.arange(len(y))
     for _ in range(num_attempts + 1):
         train_classes, test_classes = (
@@ -549,7 +553,7 @@ def _valid_row_order(
 
 
 if __name__ == "__main__":
-    x, y, sources, num_train, settings = TableGenerator.from_config(
+    x, y, sources, num_train, settings = NodeGenerator.from_config(
         load_data_config()
     ).generate()
     print(x.shape, y.shape, {k: v.shape for k, (v, _) in sources.items()}, num_train)

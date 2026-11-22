@@ -20,11 +20,7 @@ from torch_geometric.datasets import (
 from torch_geometric.nn.models import LabelPropagation
 from torch_geometric.utils import scatter, to_undirected
 
-from evaluation.tables import (
-    PRIOR_FEATURE_RANGES,
-    PRIOR_NUM_ROWS,
-    PRIOR_TABLES_PER_NUM_ROWS,
-    PRIOR_TASKS,
+from evaluation.metrics import (
     baseline_metrics,
     classification_metrics,
     is_task,
@@ -33,10 +29,9 @@ from evaluation.tables import (
     standardize,
     standardize_targets,
     task_baselines,
-    task_table_generator,
 )
 from priors.generate_graph import generate_graph, sample_link_pairs
-from priors.generate_table import TableGenerator
+from priors.generate_nodes import NodeGenerator
 
 
 PRIOR_GRAPHS_DIR = Path(__file__).parents[1] / "data" / "validation" / "graph_prior"
@@ -78,8 +73,10 @@ GRAPHLAND_DATASETS = (
     "artnet-views",
 )
 NUM_NEIGHBOR_HOPS = 2
-PRIOR_NUM_NODES = PRIOR_NUM_ROWS + (8192,)
-PRIOR_GRAPH_TASKS = PRIOR_TASKS + ("links",)
+PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
+PRIOR_TASKS = ("binary", "multiclass", "regression", "links")
+PRIOR_NUM_NODES = (128, 215, 362, 609, 1024, 2048, 4096, 8192)
+PRIOR_GRAPHS_PER_NUM_NODES = 5
 LINK_HOLDOUT_SHARE = 0.1
 LINK_CONTEXT_SHARE = 0.5
 MAX_LINK_PAIRS = 4096
@@ -104,17 +101,29 @@ def graph_record(graph: Graph, metrics: dict[str, float]) -> dict[str, object]:
     }
 
 
+def task_node_generator(
+    data_config: dict[str, dict[str, object]], task: str, **node_config: object
+) -> NodeGenerator:
+    """A node generator of the config whose targets are of the `task` in PRIOR_TASKS, with `node_config` overrides."""
+    node_config = (
+        data_config["nodes"]
+        | {"regression_prob": float(task == "regression")}
+        | node_config
+    )
+    return NodeGenerator(**node_config, scm_config=data_config["scm"])
+
+
 def _generate_graph(
-    table_generator: TableGenerator,
+    node_generator: NodeGenerator,
     graph_config: dict[str, object],
     num_nodes: int,
     task: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int]:
-    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_GRAPH_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs)."""
+    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs)."""
     graph_config = graph_config | {"link_prob": float(task == "links")}
     while True:
         x, y, edge_index, pairs, num_train, _ = generate_graph(
-            table_generator, graph_config, num_nodes
+            node_generator, graph_config, num_nodes
         )
         if pairs is not None if task == "links" else is_task(y, task):
             y = standardize_targets(y, num_train)
@@ -124,20 +133,20 @@ def _generate_graph(
 def make_prior_graphs(
     data_config: dict[str, dict[str, object]], seed: int = 0
 ) -> list[Graph]:
-    """Graphs from the prior for each group of few or many features, and binary, multiclass, regression or link targets.
+    """Graphs from the prior for each group of few or many features (PRIOR_FEATURE_RANGES), and binary, multiclass, regression or link targets (PRIOR_TASKS).
 
-    The groups are the same as for the prior tables (see make_prior_tables), and the numbers
-    of nodes are PRIOR_NUM_NODES, up to 8192, with half of the nodes as train nodes, or half
-    of the pairs as context pairs. Graphs with more nodes than the training graphs
-    (`max_rows`) are in separate groups.
+    Each group has PRIOR_GRAPHS_PER_NUM_NODES graphs for each number of nodes in
+    PRIOR_NUM_NODES, with half of the nodes as train nodes, or half of the pairs as context
+    pairs. Graphs with more nodes than the training graphs (`max_nodes`) are in separate
+    groups, to measure how the model generalizes to more nodes.
     """
     random.seed(seed)
     np.random.seed(seed)  # noqa: NPY002
     torch.manual_seed(seed)
     graphs = []
     for features, (min_features, max_features) in PRIOR_FEATURE_RANGES.items():
-        for task in PRIOR_GRAPH_TASKS:
-            table_generator = task_table_generator(
+        for task in PRIOR_TASKS:
+            node_generator = task_node_generator(
                 data_config,
                 task,
                 min_features=min_features,
@@ -146,11 +155,11 @@ def make_prior_graphs(
             )
             for num_nodes in PRIOR_NUM_NODES:
                 group = f"{features}, {task}"
-                if num_nodes > data_config["table"]["max_rows"]:
-                    group += f", >{data_config['table']['max_rows']} nodes"
-                for _ in range(PRIOR_TABLES_PER_NUM_ROWS):
+                if num_nodes > data_config["nodes"]["max_nodes"]:
+                    group += f", >{data_config['nodes']['max_nodes']} nodes"
+                for _ in range(PRIOR_GRAPHS_PER_NUM_NODES):
                     graph = _generate_graph(
-                        table_generator, data_config["graph"], num_nodes, task
+                        node_generator, data_config["graph"], num_nodes, task
                     )
                     graphs.append((group, *graph))
     return graphs
@@ -222,7 +231,7 @@ def load_graphland_graphs(
     """GraphLand graphs with their RL split, a random stratified 10%/10%/80% train/validation/test split.
 
     The validation nodes and the nodes without a label stay in the graph but are not
-    scored. Numeric features are raw, with the missing cells set to the most frequent value
+    scored. Numeric features are raw, with the missing values set to the most frequent value
     by the loader, categorical features are codes, and the graph is undirected.
     Classification targets are classes, regression targets raw.
     """
@@ -367,7 +376,7 @@ def label_propagation_probs(
 def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
     """The records of the baselines of the task of each graph (see baseline_metrics).
 
-    The table baselines see only the node features. "gradient boosting, neighbor means" also
+    The feature baselines see only the node features. "gradient boosting, neighbor means" also
     sees the neighbor means of the features (see neighbor_means), and "label propagation",
     for classification only, sees only the train labels and the edges. On a link task, the
     classification baselines see the pair features (see pair_features).
@@ -414,7 +423,7 @@ def evaluate(
 ) -> list[dict[str, object]]:
     """The record of the model on each graph.
 
-    The column IDs are drawn with a fixed seed, so the results of different steps can be compared.
+    The feature IDs are drawn with a fixed seed, so the results of different steps can be compared.
     The random state of training does not change.
     """
     model.eval()
