@@ -3,6 +3,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch_geometric.utils import softmax
 
 
@@ -89,24 +90,43 @@ class CellEmbedding(nn.Module):
         return embeddings
 
 
+class LengthScale(nn.Module):
+    """Scale the queries of each head by a learned coefficient times the log of the number of keys, so attention stays sharp over long contexts (Scalable-Softmax)."""
+
+    def __init__(self, num_heads: int):
+        super().__init__()
+        self.coefficients = nn.Parameter(torch.rand(num_heads))
+
+    def forward(self, queries: torch.Tensor, num_keys: torch.Tensor) -> torch.Tensor:
+        """Scale the `queries` (..., num_heads, head_dim) by their number of keys `num_keys`, a tensor that broadcasts to (...)."""
+        scale = self.coefficients * num_keys.clamp(min=1).log()[..., None]
+        return queries * scale[..., None]
+
+
 class AttentionBlock(nn.Module):
     """Pre-norm transformer block: queries attend to a context, then pass through a FFN.
 
-    Both steps add their output to their input. As in TabICL, the last linear layers of
-    both steps start at zero, so the block starts as the identity.
+    The same norm is applied to the queries and the context, as in TabICLv2. With
+    `length_scaling`, the queries are scaled by the context length (see LengthScale). Both
+    steps add their output to their input. As in TabICL, the last linear layers of both
+    steps start at zero, so the block starts as the identity.
     """
 
-    def __init__(self, embed_dim: int, num_heads: int):
+    def __init__(self, embed_dim: int, num_heads: int, length_scaling: bool = False):
         super().__init__()
-        self.attention_norm = nn.LayerNorm(embed_dim)
-        self.attention = nn.MultiheadAttention(embed_dim, num_heads, batch_first=True)
-        self.feedforward_norm = nn.LayerNorm(embed_dim)
+        self.num_heads = num_heads
+        self.attention_norm = nn.RMSNorm(embed_dim)
+        self.query_projection = nn.Linear(embed_dim, embed_dim)
+        self.key_value_projection = nn.Linear(embed_dim, 2 * embed_dim)
+        self.length_scale = LengthScale(num_heads) if length_scaling else None
+        self.out_projection = nn.Linear(embed_dim, embed_dim)
+        self.feedforward_norm = nn.RMSNorm(embed_dim)
         self.feedforward = nn.Sequential(
             nn.Linear(embed_dim, 2 * embed_dim),
             nn.GELU(),
             nn.Linear(2 * embed_dim, embed_dim),
         )
-        for linear in (self.attention.out_proj, self.feedforward[-1]):
+        for linear in (self.out_projection, self.feedforward[-1]):
             nn.init.zeros_(linear.weight)
             nn.init.zeros_(linear.bias)
 
@@ -115,21 +135,31 @@ class AttentionBlock(nn.Module):
 
         Return the updated queries, of the same shape.
         """
-        # same layer norm is applied to the queries and the context as in TabICLv2.
-        normed_queries = self.attention_norm(queries)
-        normed_context = self.attention_norm(context)
-        attended, _ = self.attention(
-            normed_queries, normed_context, normed_context, need_weights=False
+        batch, num_queries, embed_dim = queries.shape
+        head_dim = embed_dim // self.num_heads
+        q = self.query_projection(self.attention_norm(queries)).view(
+            batch, num_queries, self.num_heads, head_dim
         )
-        queries = queries + attended
+        if self.length_scale is not None:
+            q = self.length_scale(q, q.new_tensor(context.shape[1]))
+        k, v = (
+            self.key_value_projection(self.attention_norm(context))
+            .view(batch, -1, 2, self.num_heads, head_dim)
+            .unbind(2)
+        )
+        attended = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        )
+        queries = queries + self.out_projection(attended.transpose(1, 2).flatten(2))
         return queries + self.feedforward(self.feedforward_norm(queries))
 
 
 class InducedSelfAttentionBlock(nn.Module):
     """ISAB in Set Transformer.
 
-    Learnable inducing vectors first attend to the train items of each set, which gives a
-    summary of the set. Then all items attend to this summary, in chunks of items. O(num_items) time.
+    Learnable inducing vectors first attend to the train items of each set, with length
+    scaling, which gives a summary of the set. Then all items attend to this summary, in
+    chunks of items. O(num_items) time.
     """
 
     def __init__(self, embed_dim: int, num_heads: int, num_inducing: int):
@@ -137,7 +167,7 @@ class InducedSelfAttentionBlock(nn.Module):
         self.inducing_vectors = nn.Parameter(
             0.02 * torch.randn(num_inducing, embed_dim)
         )
-        self.summarize = AttentionBlock(embed_dim, num_heads)
+        self.summarize = AttentionBlock(embed_dim, num_heads, length_scaling=True)
         self.broadcast = AttentionBlock(embed_dim, num_heads)
 
     def forward(self, x: torch.Tensor, num_train: int) -> torch.Tensor:
@@ -170,11 +200,11 @@ class FeatureBlock(nn.Module):
 
 
 class NodeBlock(nn.Module):
-    """Self-attention over the tokens of each node, in chunks of nodes."""
+    """Self-attention over the tokens of each node, with length scaling, in chunks of nodes."""
 
     def __init__(self, embed_dim: int, num_heads: int):
         super().__init__()
-        self.block = AttentionBlock(embed_dim, num_heads)
+        self.block = AttentionBlock(embed_dim, num_heads, length_scaling=True)
 
     def forward(
         self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
@@ -189,10 +219,10 @@ class NeighborAttentionBlock(nn.Module):
     A node has one or more tokens, the first `num_cls_tokens` of which are its summary. The
     attention weights of a node pair come from the summaries of the two nodes, and all
     tokens of the source node are passed with these weights, or only its summary with
-    `cls_only`, so the memory is linear in the edges and in the tokens. Both steps add their
-    output to their input. As in AttentionBlock, the last linear layers of both steps start
-    at zero, so the block starts as the identity. A node without neighbors gets no
-    attention output.
+    `cls_only`, so the memory is linear in the edges and in the tokens. The queries are
+    scaled by the degree of their node (see LengthScale). Both steps add their output to
+    their input. As in AttentionBlock, the last linear layers of both steps start at zero,
+    so the block starts as the identity. A node without neighbors gets no attention output.
     """
 
     def __init__(
@@ -206,11 +236,12 @@ class NeighborAttentionBlock(nn.Module):
         self.num_heads = num_heads
         self.num_cls_tokens = num_cls_tokens
         self.cls_only = cls_only
-        self.attention_norm = nn.LayerNorm(embed_dim)
+        self.attention_norm = nn.RMSNorm(embed_dim)
         self.qk_projection = nn.Linear(num_cls_tokens * embed_dim, 2 * embed_dim)
+        self.length_scale = LengthScale(num_heads)
         self.value_projection = nn.Linear(embed_dim, embed_dim)
         self.out_projection = nn.Linear(embed_dim, embed_dim)
-        self.feedforward_norm = nn.LayerNorm(embed_dim)
+        self.feedforward_norm = nn.RMSNorm(embed_dim)
         self.feedforward = nn.Sequential(
             nn.Linear(embed_dim, 2 * embed_dim),
             nn.GELU(),
@@ -243,6 +274,8 @@ class NeighborAttentionBlock(nn.Module):
             .view(num_nodes, 2, self.num_heads, head_dim)
             .unbind(1)
         )
+        degrees = torch.bincount(target, minlength=num_nodes).to(queries.dtype)
+        queries = self.length_scale(queries, degrees)
         values = self.value_projection(normed).view(
             num_nodes, num_tokens, self.num_heads, head_dim
         )
@@ -291,7 +324,7 @@ class NodeEncoder(nn.Module):
             self.build_block(name, embed_dim, num_heads, num_inducing, num_cls_tokens)
             for name in NODE_ENCODER_LAYOUT
         )
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = nn.RMSNorm(embed_dim)
 
     @staticmethod
     def build_block(
@@ -340,8 +373,8 @@ class NodeEncoder(nn.Module):
 class InContextLearner(nn.Module):
     """Train items get the embedding of their target, then transformer blocks run over all items, the nodes or the node pairs of a graph.
 
-    All items attend only to the train items, so test items do not affect each other.
-    With ICL_NEIGHBOR_BLOCKS, a neighbor attention block follows each transformer block
+    All items attend only to the train items, with length scaling, so test items do not
+    affect each other. With ICL_NEIGHBOR_BLOCKS, a neighbor attention block follows each transformer block
     when the items are nodes. An MLP maps the normalized test items to logits over the
     classes and over the regression bins, and the task selects one of the two.
     """
@@ -358,13 +391,14 @@ class InContextLearner(nn.Module):
         self.max_classes = max_classes
         self.target_embedding = TargetEmbedding(embed_dim, max_classes)
         self.blocks = nn.ModuleList(
-            AttentionBlock(embed_dim, num_heads) for _ in range(num_blocks)
+            AttentionBlock(embed_dim, num_heads, length_scaling=True)
+            for _ in range(num_blocks)
         )
         self.neighbor_blocks = nn.ModuleList(
             NeighborAttentionBlock(embed_dim, num_heads)
             for _ in range(num_blocks if ICL_NEIGHBOR_BLOCKS else 0)
         )
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = nn.RMSNorm(embed_dim)
         self.head = nn.Sequential(
             nn.Linear(embed_dim, 2 * embed_dim),
             nn.GELU(),
@@ -456,6 +490,7 @@ class GraphFM(nn.Module):
         max_classes: int = 10,
         num_bins: int = 1000,
         num_heads: int = 8,
+        num_encoder_heads: int = 4,
         num_inducing: int = 128,
         num_cls_tokens: int = 4,
         num_neighbor_blocks: int = 2,
@@ -465,7 +500,7 @@ class GraphFM(nn.Module):
         self.bins = RegressionBins(num_bins)
         self.cell_embedding = CellEmbedding(embed_dim, max_classes)
         self.node_encoder = NodeEncoder(
-            embed_dim, num_heads, num_inducing, num_cls_tokens
+            embed_dim, num_encoder_heads, num_inducing, num_cls_tokens
         )
         self.neighbor_blocks = nn.ModuleList(
             NeighborAttentionBlock(num_cls_tokens * embed_dim, num_heads)
