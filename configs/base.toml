@@ -5,7 +5,7 @@ min_features = 2
 max_features = 100
 max_classes = 10
 regression_prob = 0.3
-train_share_range = [0.02, 0.8]
+train_share_range = [0.1, 0.8]
 contiguous_features_prob = 0.5
 sorted_features_prob = 0.5
 duplicate_features_prob = 0.1
@@ -76,7 +76,7 @@ graph_types = ["dc_sbm", "geometric", "growth"]
 avg_degree_range = [3.0, 30.0]
 degree_corrected_prob = 0.9
 degree_shape_range = [1.1, 2.5]
-coupling_probs = { nodes = 0.4, topology = 0.2, causes = 0.3 }
+coupling_probs = { nodes = 0.4, topology = 0.15, causes = 0.4 }
 covariate_sources = ["x", "y", "z"]
 neighbor_weight_range = [0.3, 1.0]
 neighbor_share_range = [0.2, 1.0]
@@ -97,10 +97,9 @@ max_link_pairs = 4096
 [model]
 embed_dim = 128
 num_heads = 8
+num_encoder_heads = 4
 num_inducing = 128
-num_column_blocks = 3
 num_cls_tokens = 4
-num_row_blocks = 3
 num_neighbor_blocks = 2
 num_icl_blocks = 12
 num_bins = 1000
@@ -112,8 +111,24 @@ warmup_share = 0.02
 max_grad_norm = 1.0
 
 [train]
-num_steps = 5000
+num_steps = 100000
 num_workers = 4
 batch_size = 64
 eval_interval = 250
 log_interval = 100
+checkpoint_encoder = false
+
+# Stage 2 trains after stage 1 with a fresh optimizer. Its settings replace the settings
+# of the same names in [data.nodes], [optimizer] and [train].
+[stage2.nodes]
+min_nodes = 1024
+max_nodes = 20480
+train_share_range = [0.2, 0.8]
+
+[stage2.optimizer]
+learning_rate = 2.5e-5
+
+[stage2.train]
+num_steps = 15000
+batch_size = 32
+checkpoint_encoder = true

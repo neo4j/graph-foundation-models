@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, IterableDataset
 
+from evaluation.benchmark import benchmark
 from evaluation.graphs import (
     VALIDATION_DATASETS,
     baseline_records,
@@ -220,55 +221,41 @@ def format_task_metrics(metrics: dict[str, list[dict[str, float]]]) -> str:
     )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=Path("base.toml"),
-        help="TOML config file, as a name in `configs` or an absolute path. Default: base.toml.",
-    )
+def stage2_config(config: dict[str, object]) -> dict[str, object]:
+    """The config of stage 2: the config with [stage2.nodes], [stage2.optimizer] and [stage2.train] in place of the settings of the same names in [data.nodes], [optimizer] and [train]."""
+    stage2 = config["stage2"]
+    return config | {
+        "data": config["data"] | {"nodes": config["data"]["nodes"] | stage2["nodes"]},
+        "optimizer": config["optimizer"] | stage2["optimizer"],
+        "train": config["train"] | stage2["train"],
+    }
 
-    config_path = CONFIGS_DIR / parser.parse_args().config
-    with open(config_path, "rb") as f:
-        config = tomllib.load(f)
+
+def train_stage(
+    model: nn.Module,
+    config: dict[str, object],
+    validation_sets: dict[str, list],
+    run_dir: Path,
+    device: torch.device,
+    first_step: int,
+) -> int:
+    """Train the model on the prior of the `config` for its [train] num_steps, with a fresh optimizer and schedule from its [optimizer] settings.
+
+    The steps count on from `first_step`, so the logs and records of successive stages
+    follow each other. Every eval_interval steps, the model is evaluated on the
+    validation sets and saved. Return the last step.
+    """
     data_config, optimizer_config, train_config = (
         config["data"],
         config["optimizer"],
         config["train"],
     )
-    run_dir = RUNS_DIR / f"{config_path.stem}_{datetime.now():%Y%m%d_%H%M%S}"
-    run_dir.mkdir(parents=True)
-    shutil.copy(config_path, run_dir / "config.toml")
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(message)s",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.FileHandler(run_dir / "train.log"),
-        ],
-    )
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_graphs = prior_graphs(
         NodeGenerator.from_config(data_config),
         data_config["graph"],
         train_config["num_workers"],
     )
-    validation_sets = {
-        "prior": load_prior_graphs(data_config, config_path.stem),
-        "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
-        "graphland": load_graphland_graphs(["tolokers-2"]),
-        "pyg links": load_pyg_link_graphs(("cora",), num_splits=1),
-    }
-    records_path = run_dir / "eval.jsonl"
-    for name, graphs in validation_sets.items():
-        for model_name, records in baseline_records(graphs).items():
-            logger.info(f"baseline {model_name}")
-            log_evaluation(name, model_name, 0, records, records_path)
-
-    model = GraphFM(
-        max_classes=data_config["nodes"]["max_classes"], **config["model"]
-    ).to(device)
+    model.node_encoder.checkpoint_blocks = train_config["checkpoint_encoder"]
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=optimizer_config["learning_rate"],
@@ -277,12 +264,13 @@ if __name__ == "__main__":
     scheduler = build_scheduler(
         optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
     )
+    records_path = run_dir / "eval.jsonl"
     interval_metrics = defaultdict(list)
     interval_grad_norms, interval_graph_grad_norms = [], []
     interval_seconds, interval_generation_seconds = 0.0, 0.0
     torch.cuda.reset_peak_memory_stats()
 
-    for step in range(1, train_config["num_steps"] + 1):
+    for step in range(first_step + 1, first_step + train_config["num_steps"] + 1):
         lr = scheduler.get_last_lr()[0]
         start = time.perf_counter()
         metrics, grad_norms, graph_grad_norms, generation_seconds = train_step(
@@ -335,6 +323,51 @@ if __name__ == "__main__":
                 log_evaluation(name, "graph_fm", step, records, records_path)
             logger.info(f"  eval_seconds {time.perf_counter() - start:.0f}")
             torch.save(model.state_dict(), run_dir / "graph_fm_latest.pt")
-        if step == train_config["num_steps"] // 2:
-            torch.save(model.state_dict(), run_dir / f"graph_fm_step{step}.pt")
-    torch.save(model.state_dict(), run_dir / "graph_fm.pt")
+    return step
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("base.toml"),
+        help="TOML config file, as a name in `configs` or an absolute path. Default: base.toml.",
+    )
+
+    config_path = CONFIGS_DIR / parser.parse_args().config
+    with open(config_path, "rb") as f:
+        config = tomllib.load(f)
+    data_config = config["data"]
+    run_dir = RUNS_DIR / f"{config_path.stem}_{datetime.now():%Y%m%d_%H%M%S}"
+    run_dir.mkdir(parents=True)
+    shutil.copy(config_path, run_dir / "config.toml")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(run_dir / "train.log"),
+        ],
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    validation_sets = {
+        "prior": load_prior_graphs(data_config, config_path.stem),
+        "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
+        "graphland": load_graphland_graphs(["tolokers-2"]),
+        "pyg links": load_pyg_link_graphs(("cora",), num_splits=1),
+    }
+    for name, graphs in validation_sets.items():
+        for model_name, records in baseline_records(graphs).items():
+            logger.info(f"baseline {model_name}")
+            log_evaluation(name, model_name, 0, records, run_dir / "eval.jsonl")
+
+    model = GraphFM(
+        max_classes=data_config["nodes"]["max_classes"], **config["model"]
+    ).to(device)
+    step = 0
+    for name, stage_config in (("stage1", config), ("stage2", stage2_config(config))):
+        logger.info(name)
+        step = train_stage(model, stage_config, validation_sets, run_dir, device, step)
+        torch.save(model.state_dict(), run_dir / f"graph_fm_{name}.pt")
+        benchmark(model, device, run_dir / "benchmark.jsonl", step)

@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 
 from evaluation import graphs
 from evaluation.metrics import log_evaluation, num_classes
@@ -23,6 +24,36 @@ SUITES = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+def benchmark(
+    model: nn.Module,
+    device: torch.device,
+    records_path: Path,
+    step: int = 0,
+    suites: list[str] = tuple(SUITES),
+    datasets: list[str] | None = None,
+    max_nodes: int | None = None,
+) -> None:
+    """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES) and append the records to `records_path` with the training `step`.
+
+    Each suite takes the `datasets` that belong to it, or all of its datasets. Graphs
+    with more classes than the model, or with more nodes than `max_nodes`, are skipped.
+    """
+    max_classes = model.in_context_learner.max_classes
+    for suite in suites:
+        all_names, load = SUITES[suite]
+        names = [n for n in (datasets or all_names) if n in all_names]
+        data = [
+            d
+            for d in load(names)
+            if num_classes(d[2]) <= max_classes
+            and (max_nodes is None or len(d[1]) <= max_nodes)
+        ]
+        logger.info(f"{suite}: {len(data)} splits")
+        if data:
+            records = graphs.evaluate(model, data, device)
+            log_evaluation(suite, "graph_fm", step, records, records_path)
 
 
 if __name__ == "__main__":
@@ -64,17 +95,11 @@ if __name__ == "__main__":
     max_classes = config["data"]["nodes"]["max_classes"]
     model = GraphFM(max_classes=max_classes, **config["model"]).to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
-    records_path = args.checkpoint.with_name("benchmark.jsonl")
-    for suite in args.suites:
-        all_names, load = SUITES[suite]
-        names = [n for n in (args.datasets or all_names) if n in all_names]
-        data = [
-            d
-            for d in load(names)
-            if num_classes(d[2]) <= max_classes
-            and (args.max_nodes is None or len(d[1]) <= args.max_nodes)
-        ]
-        logger.info(f"{suite}: {len(data)} splits")
-        if data:
-            records = graphs.evaluate(model, data, device)
-            log_evaluation(suite, "graph_fm", 0, records, records_path)
+    benchmark(
+        model,
+        device,
+        args.checkpoint.with_name("benchmark.jsonl"),
+        suites=args.suites,
+        datasets=args.datasets,
+        max_nodes=args.max_nodes,
+    )

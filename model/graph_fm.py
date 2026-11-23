@@ -4,6 +4,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from torch_geometric.utils import softmax
 
 
@@ -310,6 +311,8 @@ class NodeEncoder(nn.Module):
     "cls_neighbor" block over the edges with the [CLS] tokens only. The [CLS] tokens stay
     through all blocks. Their outputs are normalized and concatenated into one embedding
     per node.
+    With `checkpoint_blocks`, the blocks recompute their activations in the backward pass,
+    which saves memory on large graphs in exchange for compute.
     """
 
     def __init__(
@@ -325,6 +328,7 @@ class NodeEncoder(nn.Module):
             for name in NODE_ENCODER_LAYOUT
         )
         self.norm = nn.RMSNorm(embed_dim)
+        self.checkpoint_blocks = False
 
     @staticmethod
     def build_block(
@@ -366,7 +370,12 @@ class NodeEncoder(nn.Module):
         cls_tokens = self.cls_tokens.expand(len(embeddings), -1, -1)
         tokens = torch.cat([cls_tokens, self.add_feature_ids(embeddings)], dim=1)
         for block in self.blocks:
-            tokens = block(tokens, num_train, edge_index)
+            if self.checkpoint_blocks and torch.is_grad_enabled():
+                tokens = checkpoint(
+                    block, tokens, num_train, edge_index, use_reentrant=False
+                )
+            else:
+                tokens = block(tokens, num_train, edge_index)
         return self.norm(tokens[:, : len(self.cls_tokens)]).flatten(1)
 
 
