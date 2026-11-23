@@ -444,42 +444,25 @@ class InContextLearner(nn.Module):
 
 
 class PairEncoder(nn.Module):
-    """One embedding per node pair, from the node embeddings and the edges, symmetric in the two nodes.
+    """One embedding per node pair, a linear map of the product and the sum of the two node embeddings, so it is symmetric in the two nodes.
 
-    The embedding is a linear map of the product and the sum of the two node embeddings, the
-    sum of the embeddings of their common neighbors, the log degrees of the two nodes (their
-    sum and their absolute difference) and the log count of the common neighbors.
+    The product and the sum lose no information but the order: coordinate by
+    coordinate, they are the two roots of t^2 - (a + b) t + ab = 0, so the unordered pair
+    {a, b} is determined.
     """
 
     def __init__(self, embed_dim: int):
         super().__init__()
-        self.projection = nn.Linear(3 * embed_dim + 3, embed_dim)
+        self.projection = nn.Linear(2 * embed_dim, embed_dim)
 
-    def forward(
-        self, nodes: torch.Tensor, edge_index: torch.Tensor, pairs: torch.Tensor
-    ) -> torch.Tensor:
-        """Embed the `pairs` (2, num_pairs) of nodes with embeddings `nodes` (num_nodes, embed_dim) and edges `edge_index` (2, num_edges).
+    def forward(self, nodes: torch.Tensor, pairs: torch.Tensor) -> torch.Tensor:
+        """Embed the `pairs` (2, num_pairs) of nodes with embeddings `nodes` (num_nodes, embed_dim).
 
         Return the pair embeddings (num_pairs, embed_dim).
         """
-        adjacency = nodes.new_zeros(len(nodes), len(nodes))
-        adjacency[edge_index[0], edge_index[1]] = 1
-        log_degrees = adjacency.sum(dim=1).log1p()
         u, v = pairs
-        common = adjacency[u] * adjacency[v]
-        counts = torch.stack(
-            [
-                log_degrees[u] + log_degrees[v],
-                (log_degrees[u] - log_degrees[v]).abs(),
-                common.sum(dim=1).log1p(),
-            ],
-            dim=1,
-        )
         return self.projection(
-            torch.cat(
-                [nodes[u] * nodes[v], nodes[u] + nodes[v], common @ nodes, counts],
-                dim=1,
-            )
+            torch.cat([nodes[u] * nodes[v], nodes[u] + nodes[v]], dim=1)
         )
 
 
@@ -550,5 +533,5 @@ class GraphFM(nn.Module):
             nodes = block(nodes[:, None], num_observed, edge_index)[:, 0]
         if pairs is None:
             return self.in_context_learner(nodes, y_train, edge_index)
-        pairs = self.pair_encoder(nodes, edge_index, pairs)
+        pairs = self.pair_encoder(nodes, pairs)
         return self.in_context_learner(pairs, y_train)
