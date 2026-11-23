@@ -11,7 +11,9 @@ from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 from torch_geometric.data import Data
 from torch_geometric.datasets import (
+    Actor,
     Amazon,
+    Coauthor,
     GraphLandDataset,
     HeterophilousGraphDataset,
     Planetoid,
@@ -39,7 +41,11 @@ GRAPHLAND_DIR = Path(__file__).parents[1] / "data" / "graphland"
 PYG_DIR = Path(__file__).parents[1] / "data" / "pyg"
 PYG_DATASETS = {
     "cora": partial(Planetoid, PYG_DIR, "Cora"),
+    "citeseer": partial(Planetoid, PYG_DIR, "CiteSeer"),
     "pubmed": partial(Planetoid, PYG_DIR, "PubMed"),
+    "coauthor cs": partial(Coauthor, PYG_DIR, "CS"),
+    "coauthor physics": partial(Coauthor, PYG_DIR, "Physics"),
+    "actor": partial(Actor, PYG_DIR / "actor"),
     "amazon computers": partial(Amazon, PYG_DIR, "Computers"),
     "amazon photo": partial(Amazon, PYG_DIR, "Photo"),
     "wiki-cs": partial(WikiCS, PYG_DIR / "wiki-cs", is_undirected=True),
@@ -58,7 +64,21 @@ HETEROPHILIC_DATASETS = (
     "tolokers",
     "questions",
 )
-PCA_DATASETS = ("amazon-ratings", "questions")
+VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
+LINK_DATASETS = (
+    "citeseer",
+    "pubmed",
+    "coauthor cs",
+    "coauthor physics",
+    "wiki-cs",
+    "actor",
+    "roman-empire",
+    "amazon-ratings",
+    "questions",
+    "artnet-exp",
+    "city-roads-M",
+)
+PCA_DATASETS = ("amazon-ratings", "questions", "coauthor cs", "coauthor physics")
 PCA_DIMS = 64
 NUM_RANDOM_SPLITS = 10
 GRAPHLAND_DATASETS = (
@@ -237,24 +257,30 @@ def load_graphland_graphs(
     """
     graphs = []
     for name in names:
-        dataset = GraphLandDataset(
-            GRAPHLAND_DIR,
-            name,
-            split="RL",
-            numerical_features_transform=None,
-            fraction_features_transform=None,
-            categorical_features_transform=None,
-            regression_targets_transform=None,
-        )
-        data = dataset[0]
-        if dataset.task != "regression":
-            data.y = data.y.nan_to_num().long()
+        data = _graphland_data(name)
         graphs.append(_mask_split(name, data, data.train_mask, data.test_mask))
     return graphs
 
 
+def _graphland_data(name: str) -> Data:
+    """The GraphLand graph `name` with its RL split masks and raw features (see load_graphland_graphs)."""
+    dataset = GraphLandDataset(
+        GRAPHLAND_DIR,
+        name,
+        split="RL",
+        numerical_features_transform=None,
+        fraction_features_transform=None,
+        categorical_features_transform=None,
+        regression_targets_transform=None,
+    )
+    data = dataset[0]
+    if dataset.task != "regression":
+        data.y = data.y.nan_to_num().long()
+    return data
+
+
 def _pyg_data(name: str) -> Data:
-    """The PyG graph `name`, undirected. The text-embedding features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA."""
+    """The PyG graph `name`, undirected. The high-dimensional features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA."""
     data = PYG_DATASETS[name]()[0]
     data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.y))
     if name in PCA_DATASETS:
@@ -287,7 +313,7 @@ def load_pyg_graphs(
     return graphs
 
 
-def _edge_split(name: str, data: Data, seed: int) -> Graph:
+def _edge_split(name: str, data: Data, seed: int, hard_negatives: bool) -> Graph:
     """The graph `data` as a link task: LINK_HOLDOUT_SHARE of its edges held out as pairs with as many non-edges, LINK_CONTEXT_SHARE of them as context pairs (see sample_link_pairs)."""
     with torch.random.fork_rng():
         torch.manual_seed(seed)
@@ -297,20 +323,26 @@ def _edge_split(name: str, data: Data, seed: int) -> Graph:
             LINK_HOLDOUT_SHARE,
             LINK_CONTEXT_SHARE,
             MAX_LINK_PAIRS,
+            hard_negatives,
         )
     x = standardize(data.x, len(data.x))
     return name, x, y, edge_index, pairs, num_train, len(y) - num_train
 
 
-def load_pyg_link_graphs(
-    names: tuple[str, ...], num_splits: int = NUM_RANDOM_SPLITS
+def load_link_graphs(
+    names: tuple[str, ...],
+    num_splits: int = NUM_RANDOM_SPLITS,
+    hard_negatives: bool = False,
 ) -> list[Graph]:
-    """PyG graphs, undirected, as link tasks with `num_splits` random edge splits (see _edge_split)."""
-    return [
-        _edge_split(name, _pyg_data(name), seed)
-        for name in names
-        for seed in range(num_splits)
-    ]
+    """PyG or GraphLand graphs, undirected, as link tasks with `num_splits` random edge splits, with uniform or hard negatives (see _edge_split)."""
+    graphs = []
+    for name in names:
+        data = _pyg_data(name) if name in PYG_DATASETS else _graphland_data(name)
+        data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.x))
+        graphs += [
+            _edge_split(name, data, seed, hard_negatives) for seed in range(num_splits)
+        ]
+    return graphs
 
 
 def pair_features(

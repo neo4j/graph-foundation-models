@@ -17,12 +17,13 @@ from torch.utils.data import DataLoader, IterableDataset
 from evaluation.benchmark import benchmark
 from evaluation.graphs import (
     VALIDATION_DATASETS,
+    VALIDATION_LINK_DATASETS,
     baseline_records,
     evaluate,
     load_graphland_graphs,
+    load_link_graphs,
     load_prior_graphs,
     load_pyg_graphs,
-    load_pyg_link_graphs,
 )
 from evaluation.metrics import (
     format_metrics,
@@ -355,7 +356,7 @@ if __name__ == "__main__":
         "prior": load_prior_graphs(data_config, config_path.stem),
         "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
         "graphland": load_graphland_graphs(["tolokers-2"]),
-        "pyg links": load_pyg_link_graphs(("cora",), num_splits=1),
+        "pyg links": load_link_graphs(VALIDATION_LINK_DATASETS, num_splits=1),
     }
     for name, graphs in validation_sets.items():
         for model_name, records in baseline_records(graphs).items():

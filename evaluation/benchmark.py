@@ -21,6 +21,11 @@ SUITES = {
         partial(graphs.load_pyg_graphs, train_share=0.1, validation_share=0.1),
     ),
     "heterophilic": (graphs.HETEROPHILIC_DATASETS, graphs.load_pyg_graphs),
+    "links": (graphs.LINK_DATASETS, graphs.load_link_graphs),
+    "links, hard negatives": (
+        graphs.LINK_DATASETS,
+        partial(graphs.load_link_graphs, hard_negatives=True),
+    ),
 }
 
 logger = logging.getLogger(__name__)

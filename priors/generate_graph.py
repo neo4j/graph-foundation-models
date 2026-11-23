@@ -434,12 +434,37 @@ def sample_neighbor_aggregation(
     )
 
 
+def distance_two_negatives(
+    edge_index: torch.Tensor, num_nodes: int, positives: torch.Tensor
+) -> torch.Tensor:
+    """A hard negative pair (2, num_positives) for each positive pair: one of its two nodes, at random, paired with a random node at distance two from it, a neighbor of a neighbor that is not a neighbor.
+    A node without such a node gets a random non-neighbor instead.
+    """
+    num_positives = positives.shape[1]
+    adjacency = torch.sparse_coo_tensor(
+        edge_index, torch.ones(edge_index.shape[1]), (num_nodes, num_nodes)
+    ).coalesce()
+    keep_source = torch.rand(num_positives) < 0.5
+    kept = torch.where(keep_source, positives[0], positives[1])
+    rows = adjacency.index_select(0, kept)
+    non_adjacent = rows.to_dense() == 0
+    non_adjacent[torch.arange(num_positives), kept] = False
+    candidates = (torch.sparse.mm(rows, adjacency).to_dense() > 0) & non_adjacent
+    has_candidates = candidates.any(dim=1, keepdim=True)
+    weights = torch.where(has_candidates, candidates, non_adjacent).float()
+    others = torch.multinomial(weights, 1).squeeze(1)
+    return torch.where(
+        keep_source, torch.stack([kept, others]), torch.stack([others, kept])
+    )
+
+
 def sample_link_pairs(
     edge_index: torch.Tensor,
     num_nodes: int,
     holdout_share: float,
     context_share: float,
     max_pairs: int,
+    hard_negatives: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Hold out `holdout_share` of the undirected edges as positive pairs, and sample as many non-edges as negative pairs.
 
@@ -447,16 +472,24 @@ def sample_link_pairs(
     their labels (num_pairs,) with 1 for an edge, and the number of context pairs, about
     `context_share` of the pairs, which come first. The pairs alternate edge and non-edge, so
     the context pairs and the test pairs both have both labels. At most `max_pairs` pairs are
-    made, and fewer when the graph has fewer edges or non-edges.
+    made, and fewer when the graph has fewer edges or non-edges. The negatives are uniform
+    non-edges, or with `hard_negatives` one per positive at distance two from one of its
+    nodes (see distance_two_negatives).
     """
     source, target = edge_index[:, edge_index[0] < edge_index[1]]
     num_held = min(max(2, round(holdout_share * len(source))), max_pairs // 2)
-    negatives = negative_sampling(edge_index, num_nodes, num_held)
-    num_held = min(num_held, negatives.shape[1])
     order = torch.randperm(len(source))
-    held, kept = order[:num_held], order[num_held:]
-    positives = torch.stack([source[held], target[held]])
-    pairs = torch.stack([positives, negatives[:, :num_held]], dim=2).flatten(1)
+    if hard_negatives:
+        held = order[:num_held]
+        positives = torch.stack([source[held], target[held]])
+        negatives = distance_two_negatives(edge_index, num_nodes, positives)
+    else:
+        negatives = negative_sampling(edge_index, num_nodes, num_held)
+        num_held = min(num_held, negatives.shape[1])
+        held = order[:num_held]
+        positives = torch.stack([source[held], target[held]])
+    kept = order[num_held:]
+    pairs = torch.stack([positives, negatives], dim=2).flatten(1)
     labels = torch.tensor([1, 0]).repeat(num_held)
     remaining = to_undirected(
         torch.stack([source[kept], target[kept]]), num_nodes=num_nodes
