@@ -3,7 +3,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-from torch_geometric.utils import scatter, softmax
+from torch_geometric.utils import softmax
 
 
 NODE_CHUNK = 4096
@@ -150,51 +150,165 @@ class InducedSelfAttentionBlock(nn.Module):
         return map_node_chunks(lambda chunk: self.broadcast(chunk, summary), x, dim=1)
 
 
-class FeatureEncoder(nn.Module):
-    """Each feature is a set of cells, one per node, and ISABs run over the nodes of each feature. So each cell embedding depends on the train cells of its feature."""
+class FeatureBlock(nn.Module):
+    """ISAB over the nodes of each feature: the cells of a feature are one set, whose train cells are summarized. The [CLS] tokens are not used."""
 
     def __init__(
-        self, embed_dim: int, num_heads: int, num_inducing: int, num_blocks: int
+        self, embed_dim: int, num_heads: int, num_inducing: int, num_cls_tokens: int
     ):
         super().__init__()
-        self.blocks = nn.ModuleList(
-            InducedSelfAttentionBlock(embed_dim, num_heads, num_inducing)
-            for _ in range(num_blocks)
-        )
+        self.num_cls_tokens = num_cls_tokens
+        self.block = InducedSelfAttentionBlock(embed_dim, num_heads, num_inducing)
 
-    def forward(self, embeddings: torch.Tensor, num_train: int) -> torch.Tensor:
-        """Update the cell embeddings (num_nodes, num_features, embed_dim), whose first `num_train` nodes are train nodes.
-
-        Return the updated cell embeddings, of the same shape.
-        """
-        features = embeddings.transpose(0, 1)
-        for block in self.blocks:
-            features = block(features, num_train)
-        return features.transpose(0, 1)
+    def forward(
+        self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
+    ) -> torch.Tensor:
+        """Update the cells of the node tokens (num_nodes, num_cls_tokens + num_features, embed_dim), whose first `num_train` nodes are train nodes."""
+        cls_tokens, cells = tokens.tensor_split([self.num_cls_tokens], dim=1)
+        cells = self.block(cells.transpose(0, 1), num_train).transpose(0, 1)
+        return torch.cat([cls_tokens, cells], dim=1)
 
 
-class NodeEncoder(nn.Module):
-    """Learnable [CLS] tokens are put before the cells of each node, and transformer blocks run over the cells of each node.
+class NodeBlock(nn.Module):
+    """Self-attention over the tokens of each node, in chunks of nodes."""
 
-    Each feature gets a random ID to avoid feature collapse.
-    The outputs of the [CLS] tokens are normalized and concatenated into one embedding per node.
-    The nodes are encoded in chunks.
+    def __init__(self, embed_dim: int, num_heads: int):
+        super().__init__()
+        self.block = AttentionBlock(embed_dim, num_heads)
+
+    def forward(
+        self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
+    ) -> torch.Tensor:
+        """Update the node tokens (num_nodes, num_tokens, embed_dim)."""
+        return map_node_chunks(lambda chunk: self.block(chunk, chunk), tokens)
+
+
+class NeighborAttentionBlock(nn.Module):
+    """Pre-norm graph transformer block: each node attends to its neighbors, then passes through a FFN.
+
+    A node has one or more tokens, the first `num_cls_tokens` of which are its summary. The
+    attention weights of a node pair come from the summaries of the two nodes, and all
+    tokens of the source node are passed with these weights, or only its summary with
+    `cls_only`, so the memory is linear in the edges and in the tokens. Both steps add their
+    output to their input. As in AttentionBlock, the last linear layers of both steps start
+    at zero, so the block starts as the identity. A node without neighbors gets no
+    attention output.
     """
 
     def __init__(
-        self, embed_dim: int, num_heads: int, num_cls_tokens: int, num_blocks: int
+        self,
+        embed_dim: int,
+        num_heads: int,
+        num_cls_tokens: int = 1,
+        cls_only: bool = False,
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.num_cls_tokens = num_cls_tokens
+        self.cls_only = cls_only
+        self.attention_norm = nn.LayerNorm(embed_dim)
+        self.qk_projection = nn.Linear(num_cls_tokens * embed_dim, 2 * embed_dim)
+        self.value_projection = nn.Linear(embed_dim, embed_dim)
+        self.out_projection = nn.Linear(embed_dim, embed_dim)
+        self.feedforward_norm = nn.LayerNorm(embed_dim)
+        self.feedforward = nn.Sequential(
+            nn.Linear(embed_dim, 2 * embed_dim),
+            nn.GELU(),
+            nn.Linear(2 * embed_dim, embed_dim),
+        )
+        for linear in (self.out_projection, self.feedforward[-1]):
+            nn.init.zeros_(linear.weight)
+            nn.init.zeros_(linear.bias)
+
+    def forward(
+        self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
+    ) -> torch.Tensor:
+        """Update the node tokens (num_nodes, num_tokens, embed_dim) by attention of each target node to its source nodes in `edge_index` (2, num_edges).
+
+        Return the updated node tokens, of the same shape.
+        """
+        if not self.cls_only:
+            return self.attend(tokens, edge_index)
+        cls_tokens, cells = tokens.tensor_split([self.num_cls_tokens], dim=1)
+        return torch.cat([self.attend(cls_tokens, edge_index), cells], dim=1)
+
+    def attend(self, tokens: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+        """Update all the node tokens (num_nodes, num_tokens, embed_dim) over the edges `edge_index` (2, num_edges)."""
+        source, target = edge_index
+        num_nodes, num_tokens, embed_dim = tokens.shape
+        head_dim = embed_dim // self.num_heads
+        normed = self.attention_norm(tokens)
+        queries, keys = (
+            self.qk_projection(normed[:, : self.num_cls_tokens].flatten(1))
+            .view(num_nodes, 2, self.num_heads, head_dim)
+            .unbind(1)
+        )
+        values = self.value_projection(normed).view(
+            num_nodes, num_tokens, self.num_heads, head_dim
+        )
+        scores = (queries[target] * keys[source]).sum(dim=-1) / math.sqrt(head_dim)
+        weights = softmax(scores, target, num_nodes=num_nodes)
+        attended = torch.cat(
+            [
+                torch.sparse.mm(
+                    torch.sparse_coo_tensor(
+                        edge_index.flip(0), weights[:, head], (num_nodes, num_nodes)
+                    ),
+                    values[:, :, head].flatten(1),
+                ).view(num_nodes, num_tokens, head_dim)
+                for head in range(self.num_heads)
+            ],
+            dim=-1,
+        )
+        tokens = tokens + self.out_projection(attended)
+        return tokens + self.feedforward(self.feedforward_norm(tokens))
+
+
+NODE_ENCODER_LAYOUT = 3 * ("feature", "node", "neighbor")
+ICL_NEIGHBOR_BLOCKS = False
+
+
+class NodeEncoder(nn.Module):
+    """Turn the cell embeddings into node embeddings with the blocks of NODE_ENCODER_LAYOUT, in order.
+
+    Each node gets learnable [CLS] tokens before its cells, and each feature gets a random
+    ID to avoid feature collapse. A FeatureBlock runs over the nodes of each feature, a
+    NodeBlock over the tokens of each node, a NeighborAttentionBlock over the edges and a
+    "cls_neighbor" block over the edges with the [CLS] tokens only. The [CLS] tokens stay
+    through all blocks. Their outputs are normalized and concatenated into one embedding
+    per node.
+    """
+
+    def __init__(
+        self, embed_dim: int, num_heads: int, num_inducing: int, num_cls_tokens: int
     ):
         super().__init__()
         self.feature_id_projection = nn.Linear(embed_dim // 4, embed_dim)
         self.cls_tokens = nn.Parameter(
-            nn.init.trunc_normal_(
-                torch.empty(num_cls_tokens, embed_dim), std=0.02
-            )  # aligned with tabiclv2
+            nn.init.trunc_normal_(torch.empty(num_cls_tokens, embed_dim), std=0.02)
         )
         self.blocks = nn.ModuleList(
-            AttentionBlock(embed_dim, num_heads) for _ in range(num_blocks)
+            self.build_block(name, embed_dim, num_heads, num_inducing, num_cls_tokens)
+            for name in NODE_ENCODER_LAYOUT
         )
         self.norm = nn.LayerNorm(embed_dim)
+
+    @staticmethod
+    def build_block(
+        name: str,
+        embed_dim: int,
+        num_heads: int,
+        num_inducing: int,
+        num_cls_tokens: int,
+    ) -> nn.Module:
+        """The block of NODE_ENCODER_LAYOUT named `name`."""
+        if name == "feature":
+            return FeatureBlock(embed_dim, num_heads, num_inducing, num_cls_tokens)
+        if name == "node":
+            return NodeBlock(embed_dim, num_heads)
+        return NeighborAttentionBlock(
+            embed_dim, num_heads, num_cls_tokens, cls_only=name == "cls_neighbor"
+        )
 
     def add_feature_ids(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Add a feature ID to all cell embeddings (num_nodes, num_features, embed_dim) of each feature.
@@ -202,7 +316,6 @@ class NodeEncoder(nn.Module):
         The IDs are drawn again at each forward pass, no feature order dependency.
         A learnable projection maps them into the embedding space.
         """
-        # possibly reuse at batch-level?
         feature_ids = torch.randn(
             embeddings.shape[1],
             self.feature_id_projection.in_features,
@@ -210,19 +323,17 @@ class NodeEncoder(nn.Module):
         )
         return embeddings + self.feature_id_projection(feature_ids)
 
-    def forward(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Turn the cell embeddings (num_nodes, num_features, embed_dim) into node embeddings.
+    def forward(
+        self, embeddings: torch.Tensor, num_train: int, edge_index: torch.Tensor
+    ) -> torch.Tensor:
+        """Turn the cell embeddings (num_nodes, num_features, embed_dim), whose first `num_train` nodes are train nodes, into node embeddings with the edges `edge_index` (2, num_edges).
 
         Return the node embeddings, of shape (num_nodes, num_cls_tokens * embed_dim).
         """
-        return map_node_chunks(self.encode_nodes, self.add_feature_ids(embeddings))
-
-    def encode_nodes(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Turn the cell embeddings with feature IDs (num_nodes, num_features, embed_dim) into node embeddings (num_nodes, num_cls_tokens * embed_dim)."""
         cls_tokens = self.cls_tokens.expand(len(embeddings), -1, -1)
-        tokens = torch.cat([cls_tokens, embeddings], dim=1)
+        tokens = torch.cat([cls_tokens, self.add_feature_ids(embeddings)], dim=1)
         for block in self.blocks:
-            tokens = block(tokens, tokens)
+            tokens = block(tokens, num_train, edge_index)
         return self.norm(tokens[:, : len(self.cls_tokens)]).flatten(1)
 
 
@@ -230,8 +341,9 @@ class InContextLearner(nn.Module):
     """Train items get the embedding of their target, then transformer blocks run over all items, the nodes or the node pairs of a graph.
 
     All items attend only to the train items, so test items do not affect each other.
-    An MLP maps the normalized test items to logits over the classes and over the
-    regression bins, and the task selects one of the two.
+    With ICL_NEIGHBOR_BLOCKS, a neighbor attention block follows each transformer block
+    when the items are nodes. An MLP maps the normalized test items to logits over the
+    classes and over the regression bins, and the task selects one of the two.
     """
 
     def __init__(
@@ -248,6 +360,10 @@ class InContextLearner(nn.Module):
         self.blocks = nn.ModuleList(
             AttentionBlock(embed_dim, num_heads) for _ in range(num_blocks)
         )
+        self.neighbor_blocks = nn.ModuleList(
+            NeighborAttentionBlock(embed_dim, num_heads)
+            for _ in range(num_blocks if ICL_NEIGHBOR_BLOCKS else 0)
+        )
         self.norm = nn.LayerNorm(embed_dim)
         self.head = nn.Sequential(
             nn.Linear(embed_dim, 2 * embed_dim),
@@ -255,85 +371,33 @@ class InContextLearner(nn.Module):
             nn.Linear(2 * embed_dim, max_classes + num_bins),
         )
 
-    def forward(self, items: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        items: torch.Tensor,
+        y_train: torch.Tensor,
+        edge_index: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Predict the test items from the item embeddings (num_items, embed_dim), where the first items are the train items with targets `y_train` (num_train,).
 
-        Return the logits of the test items over the classes (num_test, max_classes), or
-        over the bins (num_test, num_bins) for a regression target.
+        `edge_index` (2, num_edges) are the edges between the items when the items are
+        nodes, for the neighbor blocks. Return the logits of the test items over the classes
+        (num_test, max_classes), or over the bins (num_test, num_bins) for a regression
+        target.
         """
         num_train = len(y_train)
         items = torch.cat(
             [items[:num_train] + self.target_embedding(y_train), items[num_train:]]
-        )[None]
-        for block in self.blocks:
-            items = block(items, items[:, :num_train])
-        logits = self.head(self.norm(items[0, num_train:]))
+        )
+        for i, block in enumerate(self.blocks):
+            items = block(items[None], items[None, :num_train])[0]
+            if edge_index is not None and self.neighbor_blocks:
+                items = self.neighbor_blocks[i](items[:, None], num_train, edge_index)[
+                    :, 0
+                ]
+        logits = self.head(self.norm(items[num_train:]))
         if y_train.is_floating_point():
             return logits[:, self.max_classes :]
         return logits[:, : self.max_classes]
-
-
-class NeighborAttentionBlock(nn.Module):
-    """Pre-norm graph transformer block: each node attends to its neighbors, then passes through a FFN.
-
-    Both steps add their output to their input. As in AttentionBlock, the last linear layers of
-    both steps start at zero, so the block starts as the identity. A node without neighbors
-    gets no attention output.
-    """
-
-    def __init__(self, embed_dim: int, num_heads: int):
-        super().__init__()
-        self.num_heads = num_heads
-        self.attention_norm = nn.LayerNorm(embed_dim)
-        self.qkv_projection = nn.Linear(embed_dim, 3 * embed_dim)
-        self.out_projection = nn.Linear(embed_dim, embed_dim)
-        self.feedforward_norm = nn.LayerNorm(embed_dim)
-        self.feedforward = nn.Sequential(
-            nn.Linear(embed_dim, 2 * embed_dim),
-            nn.GELU(),
-            nn.Linear(2 * embed_dim, embed_dim),
-        )
-        for linear in (self.out_projection, self.feedforward[-1]):
-            nn.init.zeros_(linear.weight)
-            nn.init.zeros_(linear.bias)
-
-    def forward(self, nodes: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
-        """Update the node embeddings (num_nodes, embed_dim) by attention of each target node to its source nodes in `edge_index` (2, num_edges).
-
-        Return the updated node embeddings, of the same shape.
-        """
-        source, target = edge_index
-        num_nodes, embed_dim = nodes.shape
-        head_dim = embed_dim // self.num_heads
-        qkv = self.qkv_projection(self.attention_norm(nodes))
-        queries, keys, values = qkv.view(num_nodes, 3, self.num_heads, head_dim).unbind(
-            1
-        )
-        scores = (queries[target] * keys[source]).sum(dim=-1) / math.sqrt(head_dim)
-        weights = softmax(scores, target, num_nodes=num_nodes)
-        messages = weights[..., None] * values[source]
-        attended = scatter(messages, target, dim=0, dim_size=num_nodes, reduce="sum")
-        nodes = nodes + self.out_projection(attended.flatten(1))
-        return nodes + self.feedforward(self.feedforward_norm(nodes))
-
-
-class NeighborEncoder(nn.Module):
-    """Blocks of neighbor attention over the node embeddings (see NeighborAttentionBlock)."""
-
-    def __init__(self, embed_dim: int, num_heads: int, num_blocks: int):
-        super().__init__()
-        self.blocks = nn.ModuleList(
-            NeighborAttentionBlock(embed_dim, num_heads) for _ in range(num_blocks)
-        )
-
-    def forward(self, nodes: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
-        """Update the node embeddings (num_nodes, embed_dim) with the edges `edge_index` (2, num_edges).
-
-        Return the updated node embeddings, of the same shape.
-        """
-        for block in self.blocks:
-            nodes = block(nodes, edge_index)
-        return nodes
 
 
 class PairEncoder(nn.Module):
@@ -379,11 +443,11 @@ class PairEncoder(nn.Module):
 class GraphFM(nn.Module):
     """Graph foundation model that predicts the targets of the test nodes, or of the test node pairs, from the train ones in context.
 
-    The cells of the node features are embedded (CellEmbedding), encoded over the nodes of
-    each feature (FeatureEncoder) and over the cells of each node (NodeEncoder), then over
-    the edges (NeighborEncoder). For a link task, a PairEncoder turns the node embeddings
-    into pair embeddings. An InContextLearner predicts the targets, which are classes or a
-    standardized regression target predicted over `bins`.
+    The cells of the node features are embedded (CellEmbedding) and encoded into node
+    embeddings (NodeEncoder), which neighbor attention blocks then update over the edges.
+    For a link task, a PairEncoder turns the node embeddings into pair embeddings. An
+    InContextLearner predicts the targets, which are classes or a standardized regression
+    target predicted over `bins`.
     """
 
     def __init__(
@@ -393,23 +457,19 @@ class GraphFM(nn.Module):
         num_bins: int = 1000,
         num_heads: int = 8,
         num_inducing: int = 128,
-        num_feature_blocks: int = 3,
         num_cls_tokens: int = 4,
-        num_node_blocks: int = 3,
         num_neighbor_blocks: int = 2,
         num_icl_blocks: int = 12,
     ):
         super().__init__()
         self.bins = RegressionBins(num_bins)
         self.cell_embedding = CellEmbedding(embed_dim, max_classes)
-        self.feature_encoder = FeatureEncoder(
-            embed_dim, num_heads, num_inducing, num_feature_blocks
-        )
         self.node_encoder = NodeEncoder(
-            embed_dim, num_heads, num_cls_tokens, num_node_blocks
+            embed_dim, num_heads, num_inducing, num_cls_tokens
         )
-        self.neighbor_encoder = NeighborEncoder(
-            num_cls_tokens * embed_dim, num_heads, num_neighbor_blocks
+        self.neighbor_blocks = nn.ModuleList(
+            NeighborAttentionBlock(num_cls_tokens * embed_dim, num_heads)
+            for _ in range(num_neighbor_blocks)
         )
         self.pair_encoder = PairEncoder(num_cls_tokens * embed_dim)
         self.in_context_learner = InContextLearner(
@@ -441,8 +501,10 @@ class GraphFM(nn.Module):
         else:
             node_targets, num_observed = y_train[:0], len(x)
         embeddings = self.cell_embedding(x, node_targets)
-        embeddings = self.feature_encoder(embeddings, num_observed)
-        nodes = self.node_encoder(embeddings)
-        nodes = self.neighbor_encoder(nodes, edge_index)
-        items = nodes if pairs is None else self.pair_encoder(nodes, edge_index, pairs)
-        return self.in_context_learner(items, y_train)
+        nodes = self.node_encoder(embeddings, num_observed, edge_index)
+        for block in self.neighbor_blocks:
+            nodes = block(nodes[:, None], num_observed, edge_index)[:, 0]
+        if pairs is None:
+            return self.in_context_learner(nodes, y_train, edge_index)
+        pairs = self.pair_encoder(nodes, edge_index, pairs)
+        return self.in_context_learner(pairs, y_train)
