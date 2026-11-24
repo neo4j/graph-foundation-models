@@ -41,6 +41,7 @@ def sample_graph_settings(
     link_prob: float,
     link_holdout_range: list[float],
     max_link_pairs: int,
+    hard_negatives_prob: float,
 ) -> dict[str, object]:
     """Sample the settings of one graph, from the [data.graph] settings of the config.
 
@@ -62,7 +63,8 @@ def sample_graph_settings(
     and a rewiring probability in `rewire_prob_range`. A grown graph has a triad closure
     probability in `triad_prob_range` and, with covariates, a lengthscale in `lengthscale_range`.
     With `link_prob`, the graph is a link task (see sample_link_pairs): a share of its edges in
-    `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs.
+    `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs,
+    and with `hard_negatives_prob` the negative pairs are at distance two instead of uniform.
     """
     graph_type = random.choice(graph_types)
     coupling = random.choices(
@@ -81,6 +83,7 @@ def sample_graph_settings(
     if settings["link"]:
         settings["link_holdout"] = log_uniform(*link_holdout_range)
         settings["max_link_pairs"] = max_link_pairs
+        settings["hard_negatives"] = random.random() < hard_negatives_prob
     if coupling == "nodes":
         sources = random.sample(
             covariate_sources, random.randint(1, len(covariate_sources))
@@ -567,6 +570,7 @@ def generate_graph(
             settings["link_holdout"],
             log_uniform(*node_generator.train_share_range),
             settings["max_link_pairs"],
+            settings["hard_negatives"],
         )
     return (
         x,

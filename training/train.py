@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader, IterableDataset
 from evaluation.benchmark import benchmark
 from evaluation.graphs import (
     VALIDATION_DATASETS,
+    VALIDATION_GRAPHLAND_DATASETS,
     VALIDATION_LINK_DATASETS,
     baseline_records,
     evaluate,
@@ -355,8 +356,11 @@ if __name__ == "__main__":
     validation_sets = {
         "prior": load_prior_graphs(data_config, config_path.stem),
         "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
-        "graphland": load_graphland_graphs(["tolokers-2"]),
+        "graphland": load_graphland_graphs(VALIDATION_GRAPHLAND_DATASETS),
         "pyg links": load_link_graphs(VALIDATION_LINK_DATASETS, num_splits=1),
+        "pyg links, hard negatives": load_link_graphs(
+            VALIDATION_LINK_DATASETS, num_splits=1, hard_negatives=True
+        ),
     }
     for name, graphs in validation_sets.items():
         for model_name, records in baseline_records(graphs).items():

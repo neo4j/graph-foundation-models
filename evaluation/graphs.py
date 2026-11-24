@@ -55,7 +55,7 @@ PYG_DATASETS = {
     "tolokers": partial(HeterophilousGraphDataset, PYG_DIR, "Tolokers"),
     "questions": partial(HeterophilousGraphDataset, PYG_DIR, "Questions"),
 }
-VALIDATION_DATASETS = ("cora", "amazon computers", "amazon photo", "minesweeper")
+VALIDATION_DATASETS = ("cora", "amazon computers", "minesweeper")
 BASIC_DATASETS = ("amazon-ratings", "pubmed", "questions", "wiki-cs")
 HETEROPHILIC_DATASETS = (
     "roman-empire",
@@ -65,6 +65,7 @@ HETEROPHILIC_DATASETS = (
     "questions",
 )
 VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
+VALIDATION_GRAPHLAND_DATASETS = ("tolokers-2", "artnet-views")
 LINK_DATASETS = (
     "citeseer",
     "pubmed",
@@ -94,8 +95,8 @@ GRAPHLAND_DATASETS = (
 )
 NUM_NEIGHBOR_HOPS = 2
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
-PRIOR_TASKS = ("binary", "multiclass", "regression", "links")
-PRIOR_NUM_NODES = (128, 215, 362, 609, 1024, 2048, 4096, 8192)
+PRIOR_TASKS = ("binary", "multiclass", "regression", "links", "hard links")
+PRIOR_NUM_NODES = (128, 512, 1024, 2048, 8192, 20480)
 PRIOR_GRAPHS_PER_NUM_NODES = 5
 LINK_HOLDOUT_SHARE = 0.1
 LINK_CONTEXT_SHARE = 0.5
@@ -139,13 +140,17 @@ def _generate_graph(
     num_nodes: int,
     task: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int]:
-    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs)."""
-    graph_config = graph_config | {"link_prob": float(task == "links")}
+    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs). The negatives of "hard links" are at distance two."""
+    is_link_task = task in ("links", "hard links")
+    graph_config = graph_config | {
+        "link_prob": float(is_link_task),
+        "hard_negatives_prob": float(task == "hard links"),
+    }
     while True:
         x, y, edge_index, pairs, num_train, _ = generate_graph(
             node_generator, graph_config, num_nodes
         )
-        if pairs is not None if task == "links" else is_task(y, task):
+        if pairs is not None if is_link_task else is_task(y, task):
             y = standardize_targets(y, num_train)
             return x, y, edge_index, pairs, num_train, len(y) - num_train
 
@@ -153,12 +158,11 @@ def _generate_graph(
 def make_prior_graphs(
     data_config: dict[str, dict[str, object]], seed: int = 0
 ) -> list[Graph]:
-    """Graphs from the prior for each group of few or many features (PRIOR_FEATURE_RANGES), and binary, multiclass, regression or link targets (PRIOR_TASKS).
+    """Graphs from the prior in groups of few or many features (PRIOR_FEATURE_RANGES), binary, multiclass, regression, link or hard-negative link targets (PRIOR_TASKS) and a number of nodes in PRIOR_NUM_NODES.
 
-    Each group has PRIOR_GRAPHS_PER_NUM_NODES graphs for each number of nodes in
-    PRIOR_NUM_NODES, with half of the nodes as train nodes, or half of the pairs as context
-    pairs. Graphs with more nodes than the training graphs (`max_nodes`) are in separate
-    groups, to measure how the model generalizes to more nodes.
+    Each group has PRIOR_GRAPHS_PER_NUM_NODES graphs, with half of the nodes as train nodes,
+    or half of the pairs as context pairs. The groups by number of nodes show how the model
+    does on the sizes of each training stage and beyond them.
     """
     random.seed(seed)
     np.random.seed(seed)  # noqa: NPY002
@@ -174,9 +178,7 @@ def make_prior_graphs(
                 train_share_range=[0.5, 0.5],
             )
             for num_nodes in PRIOR_NUM_NODES:
-                group = f"{features}, {task}"
-                if num_nodes > data_config["nodes"]["max_nodes"]:
-                    group += f", >{data_config['nodes']['max_nodes']} nodes"
+                group = f"{features}, {task}, {num_nodes} nodes"
                 for _ in range(PRIOR_GRAPHS_PER_NUM_NODES):
                     graph = _generate_graph(
                         node_generator, data_config["graph"], num_nodes, task

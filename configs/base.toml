@@ -93,6 +93,7 @@ lengthscale_range = [0.1, 1.0]
 link_prob = 0.3
 link_holdout_range = [0.05, 0.5]
 max_link_pairs = 4096
+hard_negatives_prob = 0.0
 
 [model]
 embed_dim = 128
