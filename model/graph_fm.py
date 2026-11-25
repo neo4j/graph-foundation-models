@@ -507,6 +507,27 @@ class GraphFM(nn.Module):
             num_icl_blocks,
         )
 
+    def encode_nodes(
+        self, x: torch.Tensor, node_targets: torch.Tensor, edge_index: torch.Tensor
+    ) -> torch.Tensor:
+        """The node embeddings (num_nodes, embed_dim) of the graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges).
+
+        The first nodes are the train nodes, with `node_targets` (num_train,). With no
+        targets, as in a link task, all nodes are observed.
+        """
+        num_observed = len(node_targets) or len(x)
+        embeddings = self.cell_embedding(x, node_targets)
+        nodes = self.node_encoder(embeddings, num_observed, edge_index)
+        for block in self.neighbor_blocks:
+            nodes = block(nodes[:, None], num_observed, edge_index)[:, 0]
+        return nodes
+
+    def pair_logits(
+        self, nodes: torch.Tensor, y_train: torch.Tensor, pairs: torch.Tensor
+    ) -> torch.Tensor:
+        """The logits over the two classes of the `pairs` (2, num_pairs) of nodes with embeddings `nodes`, after the first context pairs with labels `y_train` (num_train,), 1 for an edge."""
+        return self.in_context_learner(self.pair_encoder(nodes, pairs), y_train)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -524,14 +545,7 @@ class GraphFM(nn.Module):
         logits of the other pairs over the classes are returned.
         """
         if pairs is None:
-            node_targets, num_observed = y_train, len(y_train)
-        else:
-            node_targets, num_observed = y_train[:0], len(x)
-        embeddings = self.cell_embedding(x, node_targets)
-        nodes = self.node_encoder(embeddings, num_observed, edge_index)
-        for block in self.neighbor_blocks:
-            nodes = block(nodes[:, None], num_observed, edge_index)[:, 0]
-        if pairs is None:
+            nodes = self.encode_nodes(x, y_train, edge_index)
             return self.in_context_learner(nodes, y_train, edge_index)
-        pairs = self.pair_encoder(nodes, pairs)
-        return self.in_context_learner(pairs, y_train)
+        nodes = self.encode_nodes(x, y_train[:0], edge_index)
+        return self.pair_logits(nodes, y_train, pairs)

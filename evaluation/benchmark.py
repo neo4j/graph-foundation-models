@@ -8,23 +8,37 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from evaluation import graphs
+from evaluation import graphs, ranking
 from evaluation.metrics import log_evaluation, num_classes
 from model.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
 
 
 SUITES = {
-    "graphland": (graphs.GRAPHLAND_DATASETS, graphs.load_graphland_graphs),
+    "graphland": (
+        graphs.GRAPHLAND_DATASETS,
+        graphs.load_graphland_graphs,
+        graphs.evaluate,
+    ),
     "basic": (
         graphs.BASIC_DATASETS,
         partial(graphs.load_pyg_graphs, train_share=0.1, validation_share=0.1),
+        graphs.evaluate,
     ),
-    "heterophilic": (graphs.HETEROPHILIC_DATASETS, graphs.load_pyg_graphs),
-    "links": (graphs.LINK_DATASETS, graphs.load_link_graphs),
-    "links, hard negatives": (
+    "heterophilic": (
+        graphs.HETEROPHILIC_DATASETS,
+        graphs.load_pyg_graphs,
+        graphs.evaluate,
+    ),
+    "links": (
         graphs.LINK_DATASETS,
-        partial(graphs.load_link_graphs, hard_negatives=True),
+        partial(graphs.load_link_graphs, **graphs.BENCHMARK_LINK_SPLIT),
+        graphs.evaluate,
+    ),
+    "ranking": (
+        ranking.RANKING_DATASETS,
+        ranking.load_ranking_graphs,
+        ranking.evaluate,
     ),
 }
 
@@ -40,14 +54,14 @@ def benchmark(
     datasets: list[str] | None = None,
     max_nodes: int | None = None,
 ) -> None:
-    """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES) and append the records to `records_path` with the training `step`.
+    """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
     Each suite takes the `datasets` that belong to it, or all of its datasets. Graphs
     with more classes than the model, or with more nodes than `max_nodes`, are skipped.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
-        all_names, load = SUITES[suite]
+        all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
         data = [
             d
@@ -57,7 +71,7 @@ def benchmark(
         ]
         logger.info(f"{suite}: {len(data)} splits")
         if data:
-            records = graphs.evaluate(model, data, device)
+            records = evaluate(model, data, device)
             log_evaluation(suite, "graph_fm", step, records, records_path)
 
 

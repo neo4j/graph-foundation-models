@@ -55,7 +55,8 @@ PYG_DATASETS = {
     "tolokers": partial(HeterophilousGraphDataset, PYG_DIR, "Tolokers"),
     "questions": partial(HeterophilousGraphDataset, PYG_DIR, "Questions"),
 }
-VALIDATION_DATASETS = ("cora", "amazon computers", "minesweeper")
+VALIDATION_DATASETS = ("cora", "amazon computers")
+VALIDATION_SPLIT_DATASETS = ("minesweeper",)
 BASIC_DATASETS = ("amazon-ratings", "pubmed", "questions", "wiki-cs")
 HETEROPHILIC_DATASETS = (
     "roman-empire",
@@ -66,19 +67,7 @@ HETEROPHILIC_DATASETS = (
 )
 VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
 VALIDATION_GRAPHLAND_DATASETS = ("tolokers-2", "artnet-views")
-LINK_DATASETS = (
-    "citeseer",
-    "pubmed",
-    "coauthor cs",
-    "coauthor physics",
-    "wiki-cs",
-    "actor",
-    "roman-empire",
-    "amazon-ratings",
-    "questions",
-    "artnet-exp",
-    "city-roads-M",
-)
+LINK_DATASETS = ("cora", "citeseer", "pubmed")
 PCA_DATASETS = ("amazon-ratings", "questions", "coauthor cs", "coauthor physics")
 PCA_DIMS = 64
 NUM_RANDOM_SPLITS = 10
@@ -101,6 +90,11 @@ PRIOR_GRAPHS_PER_NUM_NODES = 5
 LINK_HOLDOUT_SHARE = 0.1
 LINK_CONTEXT_SHARE = 0.5
 MAX_LINK_PAIRS = 4096
+BENCHMARK_LINK_SPLIT = {
+    "holdout_share": 0.15,
+    "context_share": 1 / 3,
+    "max_pairs": None,
+}
 
 Graph = tuple[
     str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int
@@ -254,7 +248,7 @@ def load_graphland_graphs(
 
     The validation nodes and the nodes without a label stay in the graph but are not
     scored. Numeric features are raw, with the missing values set to the most frequent value
-    by the loader, categorical features are codes, and the graph is undirected.
+    by the loader, categorical features are codes.
     Classification targets are classes, regression targets raw.
     """
     graphs = []
@@ -282,7 +276,7 @@ def _graphland_data(name: str) -> Data:
 
 
 def _pyg_data(name: str) -> Data:
-    """The PyG graph `name`, undirected. The high-dimensional features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA."""
+    """The PyG graph `name`. The high-dimensional features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA."""
     data = PYG_DATASETS[name]()[0]
     data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.y))
     if name in PCA_DATASETS:
@@ -297,14 +291,14 @@ def load_pyg_graphs(
     validation_share: float = 0.0,
     num_splits: int = NUM_RANDOM_SPLITS,
 ) -> list[Graph]:
-    """PyG graphs, undirected, with the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split)."""
+    """PyG graphs, with the first `num_splits` of the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split)."""
     graphs = []
     for name in names:
         data = _pyg_data(name)
         if train_share is None:
             splits = [
                 _mask_split(name, data, data.train_mask[:, i], data.test_mask[:, i])
-                for i in range(data.train_mask.shape[1])
+                for i in range(min(num_splits, data.train_mask.shape[1]))
             ]
         else:
             splits = [
@@ -315,16 +309,24 @@ def load_pyg_graphs(
     return graphs
 
 
-def _edge_split(name: str, data: Data, seed: int, hard_negatives: bool) -> Graph:
-    """The graph `data` as a link task: LINK_HOLDOUT_SHARE of its edges held out as pairs with as many non-edges, LINK_CONTEXT_SHARE of them as context pairs (see sample_link_pairs)."""
+def _edge_split(
+    name: str,
+    data: Data,
+    seed: int,
+    hard_negatives: bool,
+    holdout_share: float,
+    context_share: float,
+    max_pairs: int | None,
+) -> Graph:
+    """The graph `data` as a link task: `holdout_share` of its edges held out as pairs with as many non-edges, `context_share` of them as context pairs, at most `max_pairs` pairs (see sample_link_pairs)."""
     with torch.random.fork_rng():
         torch.manual_seed(seed)
         edge_index, pairs, y, num_train = sample_link_pairs(
             data.edge_index,
             len(data.x),
-            LINK_HOLDOUT_SHARE,
-            LINK_CONTEXT_SHARE,
-            MAX_LINK_PAIRS,
+            holdout_share,
+            context_share,
+            max_pairs,
             hard_negatives,
         )
     x = standardize(data.x, len(data.x))
@@ -335,14 +337,30 @@ def load_link_graphs(
     names: tuple[str, ...],
     num_splits: int = NUM_RANDOM_SPLITS,
     hard_negatives: bool = False,
+    holdout_share: float = LINK_HOLDOUT_SHARE,
+    context_share: float = LINK_CONTEXT_SHARE,
+    max_pairs: int | None = MAX_LINK_PAIRS,
 ) -> list[Graph]:
-    """PyG or GraphLand graphs, undirected, as link tasks with `num_splits` random edge splits, with uniform or hard negatives (see _edge_split)."""
+    """PyG or GraphLand graphs, as link tasks with `num_splits` random edge splits, with uniform or hard negatives (see _edge_split).
+
+    The defaults are the validation split; BENCHMARK_LINK_SPLIT is the 85%/5%/10%
+    train/validation/test edge split with the validation edges as context.
+    """
     graphs = []
     for name in names:
         data = _pyg_data(name) if name in PYG_DATASETS else _graphland_data(name)
         data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.x))
         graphs += [
-            _edge_split(name, data, seed, hard_negatives) for seed in range(num_splits)
+            _edge_split(
+                name,
+                data,
+                seed,
+                hard_negatives,
+                holdout_share,
+                context_share,
+                max_pairs,
+            )
+            for seed in range(num_splits)
         ]
     return graphs
 

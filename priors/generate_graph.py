@@ -466,7 +466,7 @@ def sample_link_pairs(
     num_nodes: int,
     holdout_share: float,
     context_share: float,
-    max_pairs: int,
+    max_pairs: int | None,
     hard_negatives: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Hold out `holdout_share` of the undirected edges as positive pairs, and sample as many non-edges as negative pairs.
@@ -480,7 +480,9 @@ def sample_link_pairs(
     nodes (see distance_two_negatives).
     """
     source, target = edge_index[:, edge_index[0] < edge_index[1]]
-    num_held = min(max(2, round(holdout_share * len(source))), max_pairs // 2)
+    num_held = max(2, round(holdout_share * len(source)))
+    if max_pairs is not None:
+        num_held = min(num_held, max_pairs // 2)
     order = torch.randperm(len(source))
     if hard_negatives:
         held = order[:num_held]

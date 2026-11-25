@@ -19,6 +19,7 @@ from evaluation.graphs import (
     VALIDATION_DATASETS,
     VALIDATION_GRAPHLAND_DATASETS,
     VALIDATION_LINK_DATASETS,
+    VALIDATION_SPLIT_DATASETS,
     baseline_records,
     evaluate,
     load_graphland_graphs,
@@ -355,7 +356,8 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     validation_sets = {
         "prior": load_prior_graphs(data_config, config_path.stem),
-        "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1),
+        "pyg": load_pyg_graphs(VALIDATION_DATASETS, train_share=0.5, num_splits=1)
+        + load_pyg_graphs(VALIDATION_SPLIT_DATASETS, num_splits=1),
         "graphland": load_graphland_graphs(VALIDATION_GRAPHLAND_DATASETS),
         "pyg links": load_link_graphs(VALIDATION_LINK_DATASETS, num_splits=1),
         "pyg links, hard negatives": load_link_graphs(
