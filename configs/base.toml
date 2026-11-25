@@ -94,6 +94,8 @@ link_prob = 0.3
 link_holdout_range = [0.05, 0.5]
 max_link_pairs = 4096
 hard_negatives_prob = 0.0
+edge_noise_range = [0.005, 0.2]
+link_edge_noise_range = [0.005, 0.1]
 
 [model]
 embed_dim = 128

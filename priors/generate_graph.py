@@ -42,6 +42,8 @@ def sample_graph_settings(
     link_holdout_range: list[float],
     max_link_pairs: int,
     hard_negatives_prob: float,
+    edge_noise_range: list[float],
+    link_edge_noise_range: list[float],
 ) -> dict[str, object]:
     """Sample the settings of one graph, from the [data.graph] settings of the config.
 
@@ -65,6 +67,8 @@ def sample_graph_settings(
     With `link_prob`, the graph is a link task (see sample_link_pairs): a share of its edges in
     `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs,
     and with `hard_negatives_prob` the negative pairs are at distance two instead of uniform.
+    The edges the model sees are perturbed (see perturb_edges) with a share in
+    `edge_noise_range`, or in `link_edge_noise_range` for a link task.
     """
     graph_type = random.choice(graph_types)
     coupling = random.choices(
@@ -84,6 +88,9 @@ def sample_graph_settings(
         settings["link_holdout"] = log_uniform(*link_holdout_range)
         settings["max_link_pairs"] = max_link_pairs
         settings["hard_negatives"] = random.random() < hard_negatives_prob
+    settings["edge_noise"] = log_uniform(
+        *(link_edge_noise_range if settings["link"] else edge_noise_range)
+    )
     if coupling == "nodes":
         sources = random.sample(
             covariate_sources, random.randint(1, len(covariate_sources))
@@ -510,6 +517,25 @@ def sample_link_pairs(
     return remaining, pairs, labels, 2 * num_context
 
 
+def perturb_edges(
+    edge_index: torch.Tensor,
+    true_edge_index: torch.Tensor,
+    num_nodes: int,
+    rate: float,
+) -> torch.Tensor:
+    """Remove a share `rate` of the undirected edges of `edge_index`, uniform, and add as many uniform non-edges of `true_edge_index`. Return the edges in both directions.
+
+    The additions are non-edges of the true graph, so that for a link task no held-out edge
+    is added back.
+    """
+    source, target = edge_index[:, edge_index[0] < edge_index[1]]
+    num_perturbed = round(rate * len(source))
+    kept = torch.randperm(len(source))[num_perturbed:]
+    added = negative_sampling(true_edge_index, num_nodes, num_perturbed)
+    perturbed = torch.cat([torch.stack([source[kept], target[kept]]), added], dim=1)
+    return to_undirected(perturbed, num_nodes=num_nodes)
+
+
 def generate_graph(
     node_generator: NodeGenerator,
     graph_config: dict[str, object],
@@ -531,6 +557,9 @@ def generate_graph(
     first, and the edge index has the remaining edges only (see sample_link_pairs). The
     context share of the pairs is drawn like the train share of the nodes.
     A graph with fewer than two edges stays a node task.
+    The edge index is perturbed last (see perturb_edges), after the SCM and after the link
+    split: the nodes come from the true topology and the pairs are labeled by it, and the
+    model sees a noisy view of it.
     The graph settings are sampled from [data.graph].
     The nodes come from `node_generator`. The coupling of the nodes and the topology is one of:
 
@@ -572,6 +601,7 @@ def generate_graph(
         edge_index = sample_topology(num_nodes, settings, covariates)
     x, y, _, num_train, node_settings = nodes
     pairs = None
+    true_edge_index = edge_index
     if settings["link"] and edge_index.shape[1] >= 4:
         edge_index, pairs, y, num_train = sample_link_pairs(
             edge_index,
@@ -581,6 +611,9 @@ def generate_graph(
             settings["max_link_pairs"],
             settings["hard_negatives"],
         )
+    edge_index = perturb_edges(
+        edge_index, true_edge_index, num_nodes, settings["edge_noise"]
+    )
     return (
         x,
         y,
