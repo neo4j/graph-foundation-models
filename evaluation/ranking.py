@@ -21,11 +21,18 @@ from torch_geometric.utils import negative_sampling, to_undirected
 
 from evaluation.graphs import MAX_LINK_PAIRS, PCA_DIMS, Graph, graph_record
 from evaluation.metrics import standardize
+from training import distributed
 
 
 RANKING_DIR = Path(__file__).parents[1] / "data" / "ranking"
-RANKING_DATASETS = ("cora", "citeseer", "pubmed", "CS", "products_home") # AnyGraph datasets
-PCA_DATASETS = ("CS",)
+RANKING_DATASETS = (
+    "cora",
+    "citeseer",
+    "pubmed",
+    "CS",
+    "products_home",
+)  # AnyGraph datasets
+PCA_DATASETS = ("citeseer", "CS")
 TOP_K = 20
 PAIR_CHUNK = 65_536
 SOURCE_CHUNK = 256
@@ -60,7 +67,7 @@ def load_ranking_graphs(
         valid = to_undirected(_read_edges(directory / "val_mat.pkl"), num_nodes=len(x))
         valid = valid[:, valid[0] < valid[1]]
         test = _read_edges(directory / "tst_mat.pkl")
-        with torch.random.fork_rng():
+        with distributed.fork_rng():
             torch.manual_seed(seed)
             positives = valid[:, torch.randperm(valid.shape[1])[: MAX_LINK_PAIRS // 2]]
             negatives = negative_sampling(
@@ -136,7 +143,7 @@ def evaluate(
     """
     model.eval()
     records = []
-    with torch.random.fork_rng(), torch.no_grad():
+    with distributed.fork_rng(), torch.no_grad():
         torch.manual_seed(seed)
         for graph in graphs:
             group, x, y, edge_index, pairs, num_train, num_test = graph

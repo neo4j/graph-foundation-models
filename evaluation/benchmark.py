@@ -2,6 +2,7 @@ import argparse
 import logging
 import sys
 import tomllib
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from evaluation import graphs, ranking
 from evaluation.metrics import log_evaluation, num_classes
 from model.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
+from training import distributed
 
 
 SUITES = {
@@ -45,6 +47,31 @@ SUITES = {
 logger = logging.getLogger(__name__)
 
 
+def load_splits(
+    load: Callable[[list[str]], list],
+    name: str,
+    max_classes: int,
+    max_nodes: int | None,
+) -> list:
+    """The splits of the dataset `name` from its loader `load` that the model can take: at most `max_classes` classes and `max_nodes` nodes.
+
+    A dataset whose files are missing, such as a ranking dataset that is not in place,
+    gives no splits, with a warning from the main process.
+    """
+    try:
+        data = load([name])
+    except FileNotFoundError as error:
+        if distributed.is_main():
+            logger.warning(f"{name}: {error}, skipped")
+        return []
+    return [
+        d
+        for d in data
+        if num_classes(d[2]) <= max_classes
+        and (max_nodes is None or len(d[1]) <= max_nodes)
+    ]
+
+
 def benchmark(
     model: nn.Module,
     device: torch.device,
@@ -57,28 +84,29 @@ def benchmark(
     """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
     Each suite takes the `datasets` that belong to it, or all of its datasets. Graphs
-    with more classes than the model, or with more nodes than `max_nodes`, are skipped,
-    and so is a dataset that runs out of GPU memory, with a warning.
+    with more classes than the model, or with more nodes than `max_nodes`, are skipped
+    (see load_splits), and so is a dataset that runs out of GPU memory, with a warning.
+    In a distributed run, the splits are shared over the processes, and the records are
+    gathered and logged on the main process.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
-        records = []
+        records, num_splits = [], 0
         for name in names:
-            data = [
-                d
-                for d in load([name])
-                if num_classes(d[2]) <= max_classes
-                and (max_nodes is None or len(d[1]) <= max_nodes)
-            ]
+            data = distributed.main_first(
+                partial(load_splits, load, name, max_classes, max_nodes)
+            )
             logger.info(f"{suite} {name}: {len(data)} splits")
             try:
-                records += evaluate(model, data, device)
+                records += evaluate(model, distributed.shard(data, num_splits), device)
             except torch.OutOfMemoryError:
                 logger.warning(f"{suite} {name}: out of GPU memory, skipped")
                 torch.cuda.empty_cache()
-        if records:
+            num_splits += len(data)
+        records = distributed.gather(records)
+        if records and distributed.is_main():
             log_evaluation(suite, "graph_fm", step, records, records_path)
 
 
@@ -114,10 +142,14 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    device = distributed.init()
     with open(BASE_CONFIG_PATH.parent / args.config, "rb") as f:
         config = tomllib.load(f)
-    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logging.basicConfig(
+        level=logging.INFO if distributed.is_main() else logging.WARNING,
+        format="%(message)s",
+        stream=sys.stdout,
+    )
     max_classes = config["data"]["nodes"]["max_classes"]
     model = GraphFM(max_classes=max_classes, **config["model"]).to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
@@ -129,3 +161,4 @@ if __name__ == "__main__":
         datasets=args.datasets,
         max_nodes=args.max_nodes,
     )
+    distributed.destroy()

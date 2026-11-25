@@ -1,4 +1,5 @@
 import logging
+import os
 import random
 import warnings
 from collections import defaultdict
@@ -10,6 +11,7 @@ import torch
 import torch.nn as nn
 from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
+from torch.utils.data import DataLoader, Dataset, Subset
 from torch_geometric.data import Data
 from torch_geometric.datasets import (
     Actor,
@@ -35,6 +37,7 @@ from evaluation.metrics import (
 )
 from priors.generate_graph import generate_graph, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
+from training import distributed
 
 
 logger = logging.getLogger(__name__)
@@ -71,7 +74,13 @@ HETEROPHILIC_DATASETS = (
 VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
 VALIDATION_GRAPHLAND_DATASETS = ("tolokers-2", "artnet-views")
 LINK_DATASETS = ("cora", "citeseer", "pubmed")
-PCA_DATASETS = ("amazon-ratings", "questions", "coauthor cs", "coauthor physics")
+PCA_DATASETS = (
+    "citeseer",
+    "amazon-ratings",
+    "questions",
+    "coauthor cs",
+    "coauthor physics",
+)
 PCA_DIMS = 64
 NUM_RANDOM_SPLITS = 10
 GRAPHLAND_DATASETS = (
@@ -90,6 +99,7 @@ PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
 PRIOR_TASKS = ("binary", "multiclass", "regression", "links", "hard links")
 PRIOR_NUM_NODES = (128, 512, 1024, 2048, 8192, 20480)
 PRIOR_GRAPHS_PER_NUM_NODES = 5
+PRIOR_WORKERS = 8
 LINK_HOLDOUT_SHARE = 0.1
 LINK_CONTEXT_SHARE = 0.5
 MAX_LINK_PAIRS = 4096
@@ -152,47 +162,84 @@ def _generate_graph(
             return x, y, edge_index, pairs, num_train, len(y) - num_train
 
 
+class PriorValidationGraphs(Dataset):
+    """The graphs of the prior validation set, as a map-style dataset so that DataLoader workers make them in parallel.
+
+    The graphs are in groups of few or many features (PRIOR_FEATURE_RANGES), binary,
+    multiclass, regression, link or hard-negative link targets (PRIOR_TASKS) and a number
+    of nodes in PRIOR_NUM_NODES. Each group has PRIOR_GRAPHS_PER_NUM_NODES graphs, with half
+    of the nodes as train nodes, or half of the pairs as context pairs. The groups by number
+    of nodes show how the model does on the sizes of each training stage and beyond them.
+    Graph i is made with the seed `seed` * len + i, so the set does not depend on the
+    number of workers or on the process that makes each graph.
+    """
+
+    def __init__(self, data_config: dict[str, dict[str, object]], seed: int):
+        self.data_config = data_config
+        self.seed = seed
+        self.items = [
+            (features, task, num_nodes)
+            for features in PRIOR_FEATURE_RANGES
+            for task in PRIOR_TASKS
+            for num_nodes in PRIOR_NUM_NODES
+            for _ in range(PRIOR_GRAPHS_PER_NUM_NODES)
+        ]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, index: int) -> Graph:
+        features, task, num_nodes = self.items[index]
+        seed = self.seed * len(self) + index
+        random.seed(seed)
+        np.random.seed(seed)  # noqa: NPY002
+        torch.manual_seed(seed)
+        min_features, max_features = PRIOR_FEATURE_RANGES[features]
+        node_generator = task_node_generator(
+            self.data_config,
+            task,
+            min_features=min_features,
+            max_features=max_features,
+            train_share_range=[0.5, 0.5],
+        )
+        graph = _generate_graph(
+            node_generator, self.data_config["graph"], num_nodes, task
+        )
+        return (f"{features}, {task}, {num_nodes} nodes", *graph)
+
+
 def make_prior_graphs(
     data_config: dict[str, dict[str, object]], seed: int = 0
 ) -> list[Graph]:
-    """Graphs from the prior in groups of few or many features (PRIOR_FEATURE_RANGES), binary, multiclass, regression, link or hard-negative link targets (PRIOR_TASKS) and a number of nodes in PRIOR_NUM_NODES.
+    """The graphs of PriorValidationGraphs, in index order, made by worker processes.
 
-    Each group has PRIOR_GRAPHS_PER_NUM_NODES graphs, with half of the nodes as train nodes,
-    or half of the pairs as context pairs. The groups by number of nodes show how the model
-    does on the sizes of each training stage and beyond them.
+    The graphs are shared over the processes of a distributed run, which all call this
+    together, and gathered. Each process has at most PRIOR_WORKERS workers, so that the
+    large graphs, which are made with dense matrices, fit in memory.
     """
-    random.seed(seed)
-    np.random.seed(seed)  # noqa: NPY002
-    torch.manual_seed(seed)
-    graphs = []
-    for features, (min_features, max_features) in PRIOR_FEATURE_RANGES.items():
-        for task in PRIOR_TASKS:
-            node_generator = task_node_generator(
-                data_config,
-                task,
-                min_features=min_features,
-                max_features=max_features,
-                train_share_range=[0.5, 0.5],
-            )
-            for num_nodes in PRIOR_NUM_NODES:
-                group = f"{features}, {task}, {num_nodes} nodes"
-                for _ in range(PRIOR_GRAPHS_PER_NUM_NODES):
-                    graph = _generate_graph(
-                        node_generator, data_config["graph"], num_nodes, task
-                    )
-                    graphs.append((group, *graph))
-    return graphs
+    dataset = PriorValidationGraphs(data_config, seed)
+    indices = distributed.shard(list(range(len(dataset))))
+    loader = DataLoader(
+        Subset(dataset, indices),
+        batch_size=None,
+        num_workers=min(PRIOR_WORKERS, os.cpu_count() // distributed.world_size()),
+    )
+    graphs = distributed.gather(list(zip(indices, loader, strict=True)))
+    return [graph for _, graph in sorted(graphs, key=lambda pair: pair[0])]
 
 
 def load_prior_graphs(
     data_config: dict[str, dict[str, object]], name: str
 ) -> list[Graph]:
-    """Load the fixed prior graphs of the config `name`, or make and save them if they do not exist yet."""
+    """Load the fixed prior graphs of the config `name`, or make and save them if they do not exist yet (see make_prior_graphs, which all processes of a distributed run call together)."""
     path = PRIOR_GRAPHS_DIR / f"{name}.pt"
-    if not path.exists():
+    if path.exists():
+        return torch.load(path)
+    graphs = make_prior_graphs(data_config)
+    if distributed.is_main():
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(make_prior_graphs(data_config), path)
-    return torch.load(path)
+        torch.save(graphs, path)
+    return graphs
 
 
 def ordered_graph(
@@ -322,7 +369,7 @@ def _edge_split(
     max_pairs: int | None,
 ) -> Graph:
     """The graph `data` as a link task: `holdout_share` of its edges held out as pairs with as many non-edges, `context_share` of them as context pairs, at most `max_pairs` pairs (see sample_link_pairs)."""
-    with torch.random.fork_rng():
+    with distributed.fork_rng():
         torch.manual_seed(seed)
         edge_index, pairs, y, num_train = sample_link_pairs(
             data.edge_index,
@@ -483,7 +530,7 @@ def evaluate(
     """
     model.eval()
     records = []
-    with torch.random.fork_rng():
+    with distributed.fork_rng():
         torch.manual_seed(seed)
         for graph in graphs:
             group, x, y, edge_index, pairs, num_train, num_test = graph
