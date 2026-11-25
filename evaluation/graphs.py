@@ -1,3 +1,4 @@
+import logging
 import random
 import warnings
 from collections import defaultdict
@@ -35,6 +36,8 @@ from evaluation.metrics import (
 from priors.generate_graph import generate_graph, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 
+
+logger = logging.getLogger(__name__)
 
 PRIOR_GRAPHS_DIR = Path(__file__).parents[1] / "data" / "validation" / "graph_prior"
 GRAPHLAND_DIR = Path(__file__).parents[1] / "data" / "graphland"
@@ -473,7 +476,7 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
 def evaluate(
     model: nn.Module, graphs: list[Graph], device: torch.device, seed: int = 0
 ) -> list[dict[str, object]]:
-    """The record of the model on each graph.
+    """The record of the model on each graph. A graph that runs out of GPU memory is skipped with a warning.
 
     The feature IDs are drawn with a fixed seed, so the results of different steps can be compared.
     The random state of training does not change.
@@ -483,12 +486,17 @@ def evaluate(
     with torch.random.fork_rng():
         torch.manual_seed(seed)
         for graph in graphs:
-            _, x, y, edge_index, pairs, num_train, num_test = graph
+            group, x, y, edge_index, pairs, num_train, num_test = graph
             if pairs is not None:
                 pairs = pairs.to(device)
-            logits = model(
-                x.to(device), y[:num_train].to(device), edge_index.to(device), pairs
-            )
+            try:
+                logits = model(
+                    x.to(device), y[:num_train].to(device), edge_index.to(device), pairs
+                )
+            except torch.OutOfMemoryError:
+                logger.warning(f"{group}: out of GPU memory, skipped")
+                torch.cuda.empty_cache()
+                continue
             metrics = model_metrics(
                 logits[:num_test], y[: num_train + num_test], num_train, model.bins
             )

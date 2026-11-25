@@ -441,13 +441,19 @@ def distance_two_negatives(
     edge_index: torch.Tensor, num_nodes: int, positives: torch.Tensor
 ) -> torch.Tensor:
     """A hard negative pair (2, num_positives) for each positive pair: one of its two nodes, at random, paired with a random node at distance two from it, a neighbor of a neighbor that is not a neighbor.
-    A node without such a node gets a random non-neighbor instead.
+    A node without such a node gets a random non-neighbor instead. A node adjacent to all
+    other nodes is not kept, the other node of the pair is; if both are, the pair gets a
+    random node.
     """
     num_positives = positives.shape[1]
     adjacency = torch.sparse_coo_tensor(
         edge_index, torch.ones(edge_index.shape[1]), (num_nodes, num_nodes)
     ).coalesce()
+    degrees = torch.bincount(edge_index[0], minlength=num_nodes)
     keep_source = torch.rand(num_positives) < 0.5
+    keep_source ^= (
+        degrees[torch.where(keep_source, positives[0], positives[1])] >= num_nodes - 1
+    )
     kept = torch.where(keep_source, positives[0], positives[1])
     rows = adjacency.index_select(0, kept)
     non_adjacent = rows.to_dense() == 0
@@ -455,6 +461,7 @@ def distance_two_negatives(
     candidates = (torch.sparse.mm(rows, adjacency).to_dense() > 0) & non_adjacent
     has_candidates = candidates.any(dim=1, keepdim=True)
     weights = torch.where(has_candidates, candidates, non_adjacent).float()
+    weights = torch.where(weights.any(dim=1, keepdim=True), weights, 1.0)
     others = torch.multinomial(weights, 1).squeeze(1)
     return torch.where(
         keep_source, torch.stack([kept, others]), torch.stack([others, kept])

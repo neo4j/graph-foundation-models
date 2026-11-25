@@ -220,7 +220,8 @@ class NeighborAttentionBlock(nn.Module):
     A node has one or more tokens, the first `num_cls_tokens` of which are its summary. The
     attention weights of a node pair come from the summaries of the two nodes, and all
     tokens of the source node are passed with these weights, or only its summary with
-    `cls_only`, so the memory is linear in the edges and in the tokens. The queries are
+    `cls_only`, so the memory is linear in the edges and in the tokens, and the FFN runs
+    in chunks of nodes. The queries are
     scaled by the degree of their node (see LengthScale). Both steps add their output to
     their input. As in AttentionBlock, the last linear layers of both steps start at zero,
     so the block starts as the identity. A node without neighbors gets no attention output.
@@ -295,7 +296,9 @@ class NeighborAttentionBlock(nn.Module):
             dim=-1,
         )
         tokens = tokens + self.out_projection(attended)
-        return tokens + self.feedforward(self.feedforward_norm(tokens))
+        return map_node_chunks(
+            lambda chunk: chunk + self.feedforward(self.feedforward_norm(chunk)), tokens
+        )
 
 
 NODE_ENCODER_LAYOUT = 3 * ("feature", "node", "neighbor")

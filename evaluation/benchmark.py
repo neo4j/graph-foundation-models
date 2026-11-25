@@ -57,21 +57,28 @@ def benchmark(
     """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
     Each suite takes the `datasets` that belong to it, or all of its datasets. Graphs
-    with more classes than the model, or with more nodes than `max_nodes`, are skipped.
+    with more classes than the model, or with more nodes than `max_nodes`, are skipped,
+    and so is a dataset that runs out of GPU memory, with a warning.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
-        data = [
-            d
-            for d in load(names)
-            if num_classes(d[2]) <= max_classes
-            and (max_nodes is None or len(d[1]) <= max_nodes)
-        ]
-        logger.info(f"{suite}: {len(data)} splits")
-        if data:
-            records = evaluate(model, data, device)
+        records = []
+        for name in names:
+            data = [
+                d
+                for d in load([name])
+                if num_classes(d[2]) <= max_classes
+                and (max_nodes is None or len(d[1]) <= max_nodes)
+            ]
+            logger.info(f"{suite} {name}: {len(data)} splits")
+            try:
+                records += evaluate(model, data, device)
+            except torch.OutOfMemoryError:
+                logger.warning(f"{suite} {name}: out of GPU memory, skipped")
+                torch.cuda.empty_cache()
+        if records:
             log_evaluation(suite, "graph_fm", step, records, records_path)
 
 
