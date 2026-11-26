@@ -6,7 +6,7 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from priors.dag import num_roots, sample_dag, sample_dag_settings
+from priors.dag import num_roots, sample_dag_with_edges
 from priors.utils import log_uniform, log_uniform_int, sample_tnlu, standardize
 
 
@@ -532,10 +532,7 @@ def sample_scm_settings(
     all variables after it. The causes have their own means and stds with `cause_stats_prob`, and all units
     have the same noise std with `shared_noise_prob`.
     """
-    dags = sample_dag_settings(**dag)
-    parents = sample_dag(dags)
-    while num_roots(parents) == len(parents):
-        parents = sample_dag(dags)
+    dags, parents = sample_dag_with_edges(**dag)
     variable_dims = _sample_variable_dims(
         parents,
         num_features,

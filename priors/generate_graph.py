@@ -526,12 +526,12 @@ def perturb_edges(
     """Remove a share `rate` of the undirected edges of `edge_index`, uniform, and add as many uniform non-edges of `true_edge_index`. Return the edges in both directions.
 
     The additions are non-edges of the true graph, so that for a link task no held-out edge
-    is added back.
+    is added back. With no addition, negative_sampling gives a float tensor, cast back.
     """
     source, target = edge_index[:, edge_index[0] < edge_index[1]]
     num_perturbed = round(rate * len(source))
     kept = torch.randperm(len(source))[num_perturbed:]
-    added = negative_sampling(true_edge_index, num_nodes, num_perturbed)
+    added = negative_sampling(true_edge_index, num_nodes, num_perturbed).long()
     perturbed = torch.cat([torch.stack([source[kept], target[kept]]), added], dim=1)
     return to_undirected(perturbed, num_nodes=num_nodes)
 

@@ -5,6 +5,9 @@ import torch
 from priors.utils import log_uniform_int, sample_tnlu
 
 
+MAX_DAG_SAMPLES = 1000
+
+
 def sample_dag_settings(
     dag_types: list[str],
     num_layers_tnlu: list[float],
@@ -180,3 +183,20 @@ def sample_dag(settings: list[dict[str, object]]) -> list[list[int]]:
     before it, and a variable is a root if it has no parents.
     """
     return _roots_first(_union([_sample_one_dag(s) for s in settings]))
+
+
+def sample_dag_with_edges(
+    **dag_config: object,
+) -> tuple[list[dict[str, object]], list[list[int]]]:
+    """The settings (see sample_dag_settings) and the parents (see sample_dag) of a DAG with at least one edge.
+
+    The DAG is sampled again from the same settings while it has no edge, at most
+    MAX_DAG_SAMPLES times, and then the settings are sampled again, because a Cauchy
+    offset far below zero gives an edge almost never.
+    """
+    while True:
+        settings = sample_dag_settings(**dag_config)
+        for _ in range(MAX_DAG_SAMPLES):
+            parents = sample_dag(settings)
+            if num_roots(parents) < len(parents):
+                return settings, parents

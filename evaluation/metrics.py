@@ -2,8 +2,10 @@ import json
 import logging
 import math
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 
+import numpy as np
 import torch
 from sklearn.base import BaseEstimator, clone
 from sklearn.dummy import DummyClassifier, DummyRegressor
@@ -74,6 +76,21 @@ def class_probabilities(logits: torch.Tensor, y_train: torch.Tensor) -> torch.Te
     return logits[:, : num_classes(y_train)].softmax(dim=1)
 
 
+def one_vs_one_roc_auc(labels: np.ndarray, scores: np.ndarray) -> float:
+    """The mean over the pairs of classes in `labels` of the mean ROC-AUC of the scores (num_test, num_classes) of the two classes on the test nodes of the pair: roc_auc_score with multi_class="ovo", also when a class has no test node."""
+    pair_scores = []
+    for a, b in combinations(np.unique(labels), 2):
+        pair = (labels == a) | (labels == b)
+        pair_scores.append(
+            (
+                roc_auc_score(labels[pair] == a, scores[pair, a])
+                + roc_auc_score(labels[pair] == b, scores[pair, b])
+            )
+            / 2
+        )
+    return float(np.mean(pair_scores))
+
+
 def classification_metrics(
     probs: torch.Tensor, y_train: torch.Tensor, y_test: torch.Tensor
 ) -> dict[str, float]:
@@ -81,22 +98,29 @@ def classification_metrics(
 
     The loss clips the probabilities at 1e-6, so that a few confident errors of a baseline do not
     make its loss infinite. The loss reduction is the loss of a class-frequency-weighted flat
-    baseline minus the loss of the model. For more than two classes, ROC-AUC is the macro mean over one-to-one.
+    baseline minus the loss of the model. For more than two classes, ROC-AUC is the macro mean over one-to-one
+    (see one_vs_one_roc_auc). ROC-AUC and AP need two classes in the test targets, and are left out otherwise.
     """
     loss = -probs[torch.arange(len(y_test)), y_test].clamp(min=1e-6).log().mean()
     class_shares = torch.bincount(y_train, minlength=probs.shape[1]) / len(y_train)
     baseline_loss = -class_shares[y_test].log().mean()
     binary = probs.shape[1] == 2
     labels = y_test.cpu().numpy()
-    scores = (probs[:, 1] if binary else probs).double().cpu().numpy()
+    scores = probs.double().cpu().numpy()
+    ranked = len(np.unique(labels)) > 1
     metrics = {
         "loss": loss.item(),
         "accuracy": (probs.argmax(dim=1) == y_test).float().mean().item(),
-        "roc_auc": roc_auc_score(labels, scores, multi_class="ovo"),
-        "loss_reduction": (baseline_loss - loss).item(),
     }
-    if binary:
-        metrics["ap"] = average_precision_score(labels, scores)
+    if ranked:
+        metrics["roc_auc"] = (
+            roc_auc_score(labels, scores[:, 1])
+            if binary
+            else one_vs_one_roc_auc(labels, scores)
+        )
+    metrics["loss_reduction"] = (baseline_loss - loss).item()
+    if binary and ranked:
+        metrics["ap"] = average_precision_score(labels, scores[:, 1])
     return metrics
 
 
