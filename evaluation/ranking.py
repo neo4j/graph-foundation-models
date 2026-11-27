@@ -154,7 +154,9 @@ def evaluate(
                 pairs[:, :num_train],
                 pairs[:, num_train:],
             )
-            nodes = model.encode_nodes(x, y_context[:0], edge_index)
+            nodes = model.aggregate(
+                model.encode_nodes(x, y_context[:0], edge_index), num_nodes, edge_index
+            )
             recalls, ndcgs = [], []
             for sources in test[0].unique().split(SOURCE_CHUNK):
                 candidates = torch.stack(

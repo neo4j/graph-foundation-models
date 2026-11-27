@@ -1,5 +1,5 @@
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn as nn
@@ -301,12 +301,11 @@ class NeighborAttentionBlock(nn.Module):
         )
 
 
-NODE_ENCODER_LAYOUT = 3 * ("feature", "node", "neighbor")
-ICL_NEIGHBOR_BLOCKS = False
+ENCODER_ROUND = ("feature", "node", "cls_neighbor")
 
 
 class NodeEncoder(nn.Module):
-    """Turn the cell embeddings into node embeddings with the blocks of NODE_ENCODER_LAYOUT, in order.
+    """Turn the cell embeddings into node embeddings with `num_rounds` rounds of the blocks of ENCODER_ROUND, in order.
 
     Each node gets learnable [CLS] tokens before its cells, and each feature gets a random
     ID to avoid feature collapse. A FeatureBlock runs over the nodes of each feature, a
@@ -319,7 +318,12 @@ class NodeEncoder(nn.Module):
     """
 
     def __init__(
-        self, embed_dim: int, num_heads: int, num_inducing: int, num_cls_tokens: int
+        self,
+        embed_dim: int,
+        num_heads: int,
+        num_inducing: int,
+        num_cls_tokens: int,
+        num_rounds: int,
     ):
         super().__init__()
         self.feature_id_projection = nn.Linear(embed_dim // 4, embed_dim)
@@ -328,7 +332,7 @@ class NodeEncoder(nn.Module):
         )
         self.blocks = nn.ModuleList(
             self.build_block(name, embed_dim, num_heads, num_inducing, num_cls_tokens)
-            for name in NODE_ENCODER_LAYOUT
+            for name in num_rounds * ENCODER_ROUND
         )
         self.norm = nn.RMSNorm(embed_dim)
         self.checkpoint_blocks = False
@@ -341,7 +345,7 @@ class NodeEncoder(nn.Module):
         num_inducing: int,
         num_cls_tokens: int,
     ) -> nn.Module:
-        """The block of NODE_ENCODER_LAYOUT named `name`."""
+        """The block of ENCODER_ROUND named `name`."""
         if name == "feature":
             return FeatureBlock(embed_dim, num_heads, num_inducing, num_cls_tokens)
         if name == "node":
@@ -386,9 +390,10 @@ class InContextLearner(nn.Module):
     """Train items get the embedding of their target, then transformer blocks run over all items, the nodes or the node pairs of a graph.
 
     All items attend only to the train items, with length scaling, so test items do not
-    affect each other. With ICL_NEIGHBOR_BLOCKS, a neighbor attention block follows each transformer block
-    when the items are nodes. An MLP maps the normalized test items to logits over the
-    classes and over the regression bins, and the task selects one of the two.
+    affect each other through the transformer blocks. Neighbor attention blocks can run
+    between the transformer blocks when the items are nodes (see forward). An MLP maps the
+    normalized test items to logits over the classes and over the regression bins, and
+    the task selects one of the two.
     """
 
     def __init__(
@@ -406,10 +411,6 @@ class InContextLearner(nn.Module):
             AttentionBlock(embed_dim, num_heads, length_scaling=True)
             for _ in range(num_blocks)
         )
-        self.neighbor_blocks = nn.ModuleList(
-            NeighborAttentionBlock(embed_dim, num_heads)
-            for _ in range(num_blocks if ICL_NEIGHBOR_BLOCKS else 0)
-        )
         self.norm = nn.RMSNorm(embed_dim)
         self.head = nn.Sequential(
             nn.Linear(embed_dim, 2 * embed_dim),
@@ -422,24 +423,28 @@ class InContextLearner(nn.Module):
         items: torch.Tensor,
         y_train: torch.Tensor,
         edge_index: torch.Tensor | None = None,
+        neighbor_blocks: Sequence[nn.Module] = (),
     ) -> torch.Tensor:
         """Predict the test items from the item embeddings (num_items, embed_dim), where the first items are the train items with targets `y_train` (num_train,).
 
-        `edge_index` (2, num_edges) are the edges between the items when the items are
-        nodes, for the neighbor blocks. Return the logits of the test items over the classes
-        (num_test, max_classes), or over the bins (num_test, num_bins) for a regression
-        target.
+        When the items are nodes with edges `edge_index` (2, num_edges), the
+        `neighbor_blocks` (NeighborAttentionBlock) update the items over the edges, spaced
+        evenly between the transformer blocks. Return the logits of the test items over the
+        classes (num_test, max_classes), or over the bins (num_test, num_bins) for a
+        regression target.
         """
         num_train = len(y_train)
         items = torch.cat(
             [items[:num_train] + self.target_embedding(y_train), items[num_train:]]
         )
-        for i, block in enumerate(self.blocks):
+        spacing = len(self.blocks) // (len(neighbor_blocks) + 1)
+        positions = {
+            spacing * (i + 1): block for i, block in enumerate(neighbor_blocks)
+        }
+        for i, block in enumerate(self.blocks, 1):
             items = block(items[None], items[None, :num_train])[0]
-            if edge_index is not None and self.neighbor_blocks:
-                items = self.neighbor_blocks[i](items[:, None], num_train, edge_index)[
-                    :, 0
-                ]
+            if i in positions:
+                items = positions[i](items[:, None], num_train, edge_index)[:, 0]
         logits = self.head(self.norm(items[num_train:]))
         if y_train.is_floating_point():
             return logits[:, self.max_classes :]
@@ -473,10 +478,12 @@ class GraphFM(nn.Module):
     """Graph foundation model that predicts the targets of the test nodes, or of the test node pairs, from the train ones in context.
 
     The cells of the node features are embedded (CellEmbedding) and encoded into node
-    embeddings (NodeEncoder), which neighbor attention blocks then update over the edges.
-    For a link task, a PairEncoder turns the node embeddings into pair embeddings. An
-    InContextLearner predicts the targets, which are classes or a standardized regression
-    target predicted over `bins`.
+    embeddings (NodeEncoder). An InContextLearner predicts the targets, which are classes
+    or a standardized regression target predicted over `bins`. Neighbor attention blocks
+    update the node embeddings over the edges: for a node task inside the
+    InContextLearner, between its transformer blocks, and for a link task before a
+    PairEncoder turns the node embeddings into pair embeddings, which the same
+    InContextLearner predicts.
     """
 
     def __init__(
@@ -488,6 +495,7 @@ class GraphFM(nn.Module):
         num_encoder_heads: int = 4,
         num_inducing: int = 128,
         num_cls_tokens: int = 4,
+        num_encoder_rounds: int = 3,
         num_neighbor_blocks: int = 2,
         num_icl_blocks: int = 12,
     ):
@@ -495,7 +503,11 @@ class GraphFM(nn.Module):
         self.bins = RegressionBins(num_bins)
         self.cell_embedding = CellEmbedding(embed_dim, max_classes)
         self.node_encoder = NodeEncoder(
-            embed_dim, num_encoder_heads, num_inducing, num_cls_tokens
+            embed_dim,
+            num_encoder_heads,
+            num_inducing,
+            num_cls_tokens,
+            num_encoder_rounds,
         )
         self.neighbor_blocks = nn.ModuleList(
             NeighborAttentionBlock(num_cls_tokens * embed_dim, num_heads)
@@ -513,14 +525,19 @@ class GraphFM(nn.Module):
     def encode_nodes(
         self, x: torch.Tensor, node_targets: torch.Tensor, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """The node embeddings (num_nodes, embed_dim) of the graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges).
+        """The node embeddings (num_nodes, embed_dim) of the graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges), before the neighbor blocks.
 
         The first nodes are the train nodes, with `node_targets` (num_train,). With no
         targets, as in a link task, all nodes are observed.
         """
         num_observed = len(node_targets) or len(x)
         embeddings = self.cell_embedding(x, node_targets)
-        nodes = self.node_encoder(embeddings, num_observed, edge_index)
+        return self.node_encoder(embeddings, num_observed, edge_index)
+
+    def aggregate(
+        self, nodes: torch.Tensor, num_observed: int, edge_index: torch.Tensor
+    ) -> torch.Tensor:
+        """Update the node embeddings `nodes` (num_nodes, embed_dim) over the edges `edge_index` (2, num_edges) with the neighbor blocks."""
         for block in self.neighbor_blocks:
             nodes = block(nodes[:, None], num_observed, edge_index)[:, 0]
         return nodes
@@ -549,6 +566,9 @@ class GraphFM(nn.Module):
         """
         if pairs is None:
             nodes = self.encode_nodes(x, y_train, edge_index)
-            return self.in_context_learner(nodes, y_train, edge_index)
+            return self.in_context_learner(
+                nodes, y_train, edge_index, self.neighbor_blocks
+            )
         nodes = self.encode_nodes(x, y_train[:0], edge_index)
+        nodes = self.aggregate(nodes, len(x), edge_index)
         return self.pair_logits(nodes, y_train, pairs)

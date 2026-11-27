@@ -171,7 +171,8 @@ def sample_dc_sbm(
     `partner` the block that a random permutation maps it to, which can be itself, so some
     blocks link mostly to another block. A share `mixing` of the edges is between a block and
     its other blocks, and the rest between a block and its partner, as the mixing parameter of
-    Lancichinetti et al. (2008); with one non-empty block, all edges are inside it. The
+    Lancichinetti et al. (2008); when only one of the two kinds of node pairs exists, as
+    with one non-empty block, all edges are of that kind. The
     probability of an edge is also proportional to the degree weights of its two nodes (see
     _sample_degree_weights), and the probabilities are scaled to give `avg_degree` on average.
     Without `degree_shape`, it is a plain SBM.
@@ -185,10 +186,12 @@ def sample_dc_sbm(
     relative_probs = (weights[:, None] * weights[None, :]).fill_diagonal_(0)
     dense = affinity[blocks][:, blocks]
     dense_probs, sparse_probs = relative_probs * dense, relative_probs * ~dense
-    edge_probs = dense_probs / dense_probs.sum()
-    if sparse_probs.any():
+    if dense_probs.any() and sparse_probs.any():
+        dense_probs = dense_probs / dense_probs.sum()
         sparse_probs = sparse_probs / sparse_probs.sum()
-        edge_probs = (1 - mixing) * edge_probs + mixing * sparse_probs
+        edge_probs = (1 - mixing) * dense_probs + mixing * sparse_probs
+    else:
+        edge_probs = relative_probs / relative_probs.sum()
     edge_probs = edge_probs * avg_degree * num_nodes
     edge_index = torch.bernoulli(edge_probs.clamp(max=1.0).triu(diagonal=1)).nonzero().T
     return to_undirected(edge_index, num_nodes=num_nodes)

@@ -103,6 +103,7 @@ num_heads = 8
 num_encoder_heads = 4
 num_inducing = 128
 num_cls_tokens = 4
+num_encoder_rounds = 3
 num_neighbor_blocks = 2
 num_icl_blocks = 12
 num_bins = 1000
