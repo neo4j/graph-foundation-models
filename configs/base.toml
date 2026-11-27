@@ -121,6 +121,7 @@ num_workers = 12
 batch_size = 64
 eval_interval = 250
 log_interval = 100
+checkpoint_interval = 5000
 checkpoint_encoder = false
 
 # Stage 2 trains after stage 1 with a fresh optimizer. Its settings replace the settings

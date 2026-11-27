@@ -141,16 +141,23 @@ def _generate_graph(
     num_nodes: int,
     task: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int]:
-    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs). The negatives of "hard links" are at distance two."""
+    """A graph with `num_nodes` nodes and targets of the `task` in PRIOR_TASKS: features, standardized targets, edge index, pairs, num_train and num_test (all other nodes or pairs). The negatives of "hard links" are at distance two.
+
+    A graph whose generation fails is logged and skipped, as in training.
+    """
     is_link_task = task in ("links", "hard links")
     graph_config = graph_config | {
         "link_prob": float(is_link_task),
         "hard_share_range": [float(task == "hard links")] * 2,
     }
     while True:
-        x, y, edge_index, pairs, num_train, _ = generate_graph(
-            node_generator, graph_config, num_nodes
-        )
+        try:
+            x, y, edge_index, pairs, num_train, _ = generate_graph(
+                node_generator, graph_config, num_nodes
+            )
+        except Exception:
+            logger.exception("skipped a validation graph that failed to generate")
+            continue
         if pairs is not None if is_link_task else is_task(y, task):
             y = standardize_targets(y, num_train)
             return x, y, edge_index, pairs, num_train, len(y) - num_train
