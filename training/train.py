@@ -378,7 +378,7 @@ def load_real_validation_sets() -> dict[str, list]:
         "graphland": load_graphland_graphs(VALIDATION_GRAPHLAND_DATASETS),
         "pyg links": load_link_graphs(VALIDATION_LINK_DATASETS, num_splits=1),
         "pyg links, hard negatives": load_link_graphs(
-            VALIDATION_LINK_DATASETS, num_splits=1, hard_negatives=True
+            VALIDATION_LINK_DATASETS, num_splits=1, hard_share=1.0
         ),
     }
 

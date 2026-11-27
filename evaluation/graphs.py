@@ -74,13 +74,7 @@ HETEROPHILIC_DATASETS = (
 VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
 VALIDATION_GRAPHLAND_DATASETS = ("tolokers-2", "artnet-views")
 LINK_DATASETS = ("cora", "citeseer", "pubmed")
-PCA_DATASETS = (
-    "citeseer",
-    "amazon-ratings",
-    "questions",
-    "coauthor cs",
-    "coauthor physics",
-)
+MAX_FEATURES = 200
 PCA_DIMS = 64
 NUM_RANDOM_SPLITS = 10
 GRAPHLAND_DATASETS = (
@@ -151,7 +145,7 @@ def _generate_graph(
     is_link_task = task in ("links", "hard links")
     graph_config = graph_config | {
         "link_prob": float(is_link_task),
-        "hard_negatives_prob": float(task == "hard links"),
+        "hard_share_range": [float(task == "hard links")] * 2,
     }
     while True:
         x, y, edge_index, pairs, num_train, _ = generate_graph(
@@ -247,12 +241,12 @@ def ordered_graph(
 ) -> Graph:
     """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
 
-    The edge index follows the order. The features and a regression target are standardized
-    with the train nodes.
+    The edge index follows the order. The features are reduced (see reduce_features) and
+    standardized, and a regression target is standardized, with the train nodes.
     """
     new_ids = torch.empty_like(order)
     new_ids[order] = torch.arange(len(order))
-    x = standardize(data.x[order], num_train)
+    x = standardize(reduce_features(data.x[order], num_train), num_train)
     y = standardize_targets(data.y[order], num_train)
     return name, x, y, new_ids[data.edge_index], None, num_train, num_test
 
@@ -326,13 +320,23 @@ def _graphland_data(name: str) -> Data:
 
 
 def _pyg_data(name: str) -> Data:
-    """The PyG graph `name`. The high-dimensional features of PCA_DATASETS are reduced to PCA_DIMS dimensions by PCA."""
+    """The PyG graph `name` with undirected edges."""
     data = PYG_DATASETS[name]()[0]
     data.edge_index = to_undirected(data.edge_index, num_nodes=len(data.y))
-    if name in PCA_DATASETS:
-        pca = PCA(PCA_DIMS, random_state=0)
-        data.x = torch.from_numpy(pca.fit_transform(data.x.numpy())).float()
     return data
+
+
+def reduce_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
+    """The node features `x` (num_nodes, num_features) reduced to PCA_DIMS dimensions when there are more than MAX_FEATURES, twice as many as the prior has at most.
+
+    The randomized PCA is fit on the first `num_train` nodes, the train nodes, so that no
+    statistic of the other nodes enters the features.
+    """
+    if x.shape[1] <= MAX_FEATURES:
+        return x
+    pca = PCA(PCA_DIMS, svd_solver="randomized", random_state=0)
+    pca.fit(x[:num_train].numpy())
+    return torch.from_numpy(pca.transform(x.numpy())).float()
 
 
 def load_pyg_graphs(
@@ -363,12 +367,12 @@ def _edge_split(
     name: str,
     data: Data,
     seed: int,
-    hard_negatives: bool,
+    hard_share: float,
     holdout_share: float,
     context_share: float,
     max_pairs: int | None,
 ) -> Graph:
-    """The graph `data` as a link task: `holdout_share` of its edges held out as pairs with as many non-edges, `context_share` of them as context pairs, at most `max_pairs` pairs (see sample_link_pairs)."""
+    """The graph `data` as a link task: `holdout_share` of its edges held out as pairs with as many non-edges, a share `hard_share` of them hard, `context_share` of the pairs as context pairs, at most `max_pairs` pairs (see sample_link_pairs)."""
     with distributed.fork_rng():
         torch.manual_seed(seed)
         edge_index, pairs, y, num_train = sample_link_pairs(
@@ -377,21 +381,21 @@ def _edge_split(
             holdout_share,
             context_share,
             max_pairs,
-            hard_negatives,
+            hard_share,
         )
-    x = standardize(data.x, len(data.x))
+    x = standardize(reduce_features(data.x, len(data.x)), len(data.x))
     return name, x, y, edge_index, pairs, num_train, len(y) - num_train
 
 
 def load_link_graphs(
     names: tuple[str, ...],
     num_splits: int = NUM_RANDOM_SPLITS,
-    hard_negatives: bool = False,
+    hard_share: float = 0.0,
     holdout_share: float = LINK_HOLDOUT_SHARE,
     context_share: float = LINK_CONTEXT_SHARE,
     max_pairs: int | None = MAX_LINK_PAIRS,
 ) -> list[Graph]:
-    """PyG or GraphLand graphs, as link tasks with `num_splits` random edge splits, with uniform or hard negatives (see _edge_split).
+    """PyG or GraphLand graphs, as link tasks with `num_splits` random edge splits, with a share `hard_share` of hard negatives (see _edge_split).
 
     The defaults are the validation split; BENCHMARK_LINK_SPLIT is the 85%/5%/10%
     train/validation/test edge split with the validation edges as context.
@@ -405,7 +409,7 @@ def load_link_graphs(
                 name,
                 data,
                 seed,
-                hard_negatives,
+                hard_share,
                 holdout_share,
                 context_share,
                 max_pairs,

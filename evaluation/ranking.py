@@ -1,8 +1,8 @@
 """Link prediction as ranking: for each source node of a test edge, all nodes are ranked and the test targets are looked for in the top TOP_K.
 
 A dataset is a directory of RANKING_DIR with pickled scipy matrices `trn_mat.pkl`,
-`val_mat.pkl` and `tst_mat.pkl` and the node features `feats.pkl`; the features of
-PCA_DATASETS are reduced to PCA_DIMS dimensions. The encoder sees the train edges, which
+`val_mat.pkl` and `tst_mat.pkl` and the node features `feats.pkl`, reduced with
+reduce_features on all nodes, which are all observed. The encoder sees the train edges, which
 are not candidates; the node itself is. The test matrix lists each held-out edge once, as
 a source and its target, and Recall@K and NDCG@K are averaged over the source nodes. The
 context pairs are at most MAX_LINK_PAIRS // 2 validation edges with as many uniform
@@ -16,10 +16,9 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.decomposition import PCA
 from torch_geometric.utils import negative_sampling, to_undirected
 
-from evaluation.graphs import MAX_LINK_PAIRS, PCA_DIMS, Graph, graph_record
+from evaluation.graphs import MAX_LINK_PAIRS, Graph, graph_record, reduce_features
 from evaluation.metrics import standardize
 from training import distributed
 
@@ -32,7 +31,6 @@ RANKING_DATASETS = (
     "CS",
     "products_home",
 )  # AnyGraph datasets
-PCA_DATASETS = ("citeseer", "CS")
 TOP_K = 20
 PAIR_CHUNK = 65_536
 SOURCE_CHUNK = 256
@@ -59,8 +57,7 @@ def load_ranking_graphs(
     for name in names:
         directory = RANKING_DIR / name
         x = _read_features(directory / "feats.pkl")
-        if name in PCA_DATASETS:
-            x = torch.from_numpy(PCA(PCA_DIMS, random_state=0).fit_transform(x)).float()
+        x = reduce_features(x, len(x))
         edge_index = to_undirected(
             _read_edges(directory / "trn_mat.pkl"), num_nodes=len(x)
         )

@@ -41,7 +41,7 @@ def sample_graph_settings(
     link_prob: float,
     link_holdout_range: list[float],
     max_link_pairs: int,
-    hard_negatives_prob: float,
+    hard_share_range: list[float],
     edge_noise_range: list[float],
     link_edge_noise_range: list[float],
 ) -> dict[str, object]:
@@ -66,7 +66,8 @@ def sample_graph_settings(
     probability in `triad_prob_range` and, with covariates, a lengthscale in `lengthscale_range`.
     With `link_prob`, the graph is a link task (see sample_link_pairs): a share of its edges in
     `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs,
-    and with `hard_negatives_prob` the negative pairs are at distance two instead of uniform.
+    and a share of the negative pairs in `hard_share_range`, triangular with its mode in the
+    middle, is at distance two instead of uniform.
     The edges the model sees are perturbed (see perturb_edges) with a share in
     `edge_noise_range`, or in `link_edge_noise_range` for a link task.
     """
@@ -87,7 +88,7 @@ def sample_graph_settings(
     if settings["link"]:
         settings["link_holdout"] = log_uniform(*link_holdout_range)
         settings["max_link_pairs"] = max_link_pairs
-        settings["hard_negatives"] = random.random() < hard_negatives_prob
+        settings["hard_share"] = random.triangular(*hard_share_range)
     settings["edge_noise"] = log_uniform(
         *(link_edge_noise_range if settings["link"] else edge_noise_range)
     )
@@ -484,7 +485,7 @@ def sample_link_pairs(
     holdout_share: float,
     context_share: float,
     max_pairs: int | None,
-    hard_negatives: bool = False,
+    hard_share: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Hold out `holdout_share` of the undirected edges as positive pairs, and sample as many non-edges as negative pairs.
 
@@ -493,23 +494,26 @@ def sample_link_pairs(
     `context_share` of the pairs, which come first. The pairs alternate edge and non-edge, so
     the context pairs and the test pairs both have both labels. At most `max_pairs` pairs are
     made, and fewer when the graph has fewer edges or non-edges. The negatives are uniform
-    non-edges, or with `hard_negatives` one per positive at distance two from one of its
-    nodes (see distance_two_negatives).
+    non-edges, except a share `hard_share` of them, for random positives, which are at
+    distance two from one of the nodes of their positive (see distance_two_negatives).
     """
     source, target = edge_index[:, edge_index[0] < edge_index[1]]
     num_held = max(2, round(holdout_share * len(source)))
     if max_pairs is not None:
         num_held = min(num_held, max_pairs // 2)
     order = torch.randperm(len(source))
-    if hard_negatives:
-        held = order[:num_held]
-        positives = torch.stack([source[held], target[held]])
-        negatives = distance_two_negatives(edge_index, num_nodes, positives)
-    else:
-        negatives = negative_sampling(edge_index, num_nodes, num_held)
-        num_held = min(num_held, negatives.shape[1])
-        held = order[:num_held]
-        positives = torch.stack([source[held], target[held]])
+    num_hard = round(hard_share * num_held)
+    uniform = negative_sampling(edge_index, num_nodes, num_held - num_hard).long()
+    num_held = num_hard + uniform.shape[1]
+    held = order[:num_held]
+    positives = torch.stack([source[held], target[held]])
+    assignment = torch.randperm(num_held)
+    hard_ids, uniform_ids = assignment[:num_hard], assignment[num_hard:]
+    negatives = torch.empty_like(positives)
+    negatives[:, hard_ids] = distance_two_negatives(
+        edge_index, num_nodes, positives[:, hard_ids]
+    )
+    negatives[:, uniform_ids] = uniform
     kept = order[num_held:]
     pairs = torch.stack([positives, negatives], dim=2).flatten(1)
     labels = torch.tensor([1, 0]).repeat(num_held)
@@ -612,7 +616,7 @@ def generate_graph(
             settings["link_holdout"],
             log_uniform(*node_generator.train_share_range),
             settings["max_link_pairs"],
-            settings["hard_negatives"],
+            settings["hard_share"],
         )
     edge_index = perturb_edges(
         edge_index, true_edge_index, num_nodes, settings["edge_noise"]

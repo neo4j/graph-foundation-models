@@ -70,7 +70,7 @@ reverse_prob = 0.5
 union_prob = 0.1
 union_num_dags_range = [2, 4]
 
-# Each *_range is [low, high]. Float ranges are log-uniform, integer ranges are uniform.
+# Each *_range is [low, high]. Float ranges are log-uniform, integer ranges are uniform, hard_share_range is triangular.
 [data.graph]
 graph_types = ["dc_sbm", "geometric", "growth"]
 avg_degree_range = [3.0, 30.0]
@@ -93,7 +93,7 @@ lengthscale_range = [0.1, 1.0]
 link_prob = 0.3
 link_holdout_range = [0.05, 0.5]
 max_link_pairs = 4096
-hard_negatives_prob = 0.0
+hard_share_range = [0.0, 1.0]
 edge_noise_range = [0.005, 0.2]
 link_edge_noise_range = [0.005, 0.1]
 
