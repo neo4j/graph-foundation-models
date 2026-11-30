@@ -1,7 +1,6 @@
 import math
 import random
 from collections.abc import Callable
-from functools import partial
 
 import torch
 from torch_geometric.utils import negative_sampling, remove_self_loops, to_undirected
@@ -11,7 +10,7 @@ from priors.generate_nodes import (
     Sources,
     load_data_config,
 )
-from priors.utils import log_uniform, standardize
+from priors.utils import log_uniform, log_uniform_int, standardize
 
 
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
@@ -28,8 +27,10 @@ def sample_graph_settings(
     degree_shape_range: list[float],
     coupling_probs: dict[str, float],
     covariate_sources: list[str],
-    neighbor_weight_range: list[float],
+    neighbor_weight_groups_range: list[int],
+    neighbor_weight_concentration: float,
     neighbor_share_range: list[float],
+    target_neighbor_share_range: list[float],
     neighbor_steps_range: list[int],
     aggregators: list[str],
     block_size_range: list[float],
@@ -56,9 +57,11 @@ def sample_graph_settings(
     The coupling of the topology and the nodes is one of `coupling_probs`, or none with the remaining probability.
     With coupling "nodes", the topology depends on a random non-empty set of the `covariate_sources` of the nodes, with
     shares from a flat Dirichlet. With coupling "topology" or "causes", the values of the
-    nodes aggregate those of the neighbors (see aggregate_neighbors), with a mean node weight in
-    `neighbor_weight_range`, a share of the variables in `neighbor_share_range`, at most a
-    number of rounds in `neighbor_steps_range` and shares of the `aggregators` from a flat Dirichlet.
+    nodes aggregate those of the neighbors (see sample_neighbor_aggregation), with node weights
+    in a number of groups in `neighbor_weight_groups_range`, log-uniform, from
+    Beta(`neighbor_weight_concentration`), a share of the variables in `neighbor_share_range`,
+    a share of the variable of the target in `target_neighbor_share_range`, at most a number of
+    rounds in `neighbor_steps_range` and shares of the `aggregators` from a flat Dirichlet.
 
     A DC-SBM has a mean block size in `block_size_range`, a block size concentration
     in `block_size_concentration_range`, a mixing share in `mixing_range` and, with
@@ -101,8 +104,12 @@ def sample_graph_settings(
         shares = torch.distributions.Dirichlet(torch.ones(len(sources))).sample()
         settings["covariate_shares"] = dict(zip(sources, shares.tolist(), strict=True))
     if coupling in ("topology", "causes"):
-        settings["neighbor_weight"] = log_uniform(*neighbor_weight_range)
+        settings["neighbor_weight_groups"] = log_uniform_int(
+            *neighbor_weight_groups_range
+        )
+        settings["neighbor_weight_concentration"] = neighbor_weight_concentration
         settings["neighbor_share"] = log_uniform(*neighbor_share_range)
+        settings["target_neighbor_share"] = log_uniform(*target_neighbor_share_range)
         settings["neighbor_steps"] = random.randint(*neighbor_steps_range)
         shares = torch.distributions.Dirichlet(torch.ones(len(aggregators))).sample()
         settings["aggregator_shares"] = dict(
@@ -501,20 +508,34 @@ def aggregate_neighbors(
 
 def sample_neighbor_aggregation(
     edge_index: torch.Tensor, num_nodes: int, settings: dict[str, object]
-) -> Callable[[torch.Tensor], torch.Tensor]:
+) -> Callable[[torch.Tensor, bool], torch.Tensor]:
     """The function that aggregates the values of the neighbors of each node in the SCM (see aggregate_neighbors), with the given graph settings.
 
-    Each node gets its own weight, uniform in [0, 2 * neighbor_weight] and at most 1.
+    The nodes are in `neighbor_weight_groups` random groups, each with its own weight from
+    Beta(c, c) with c = `neighbor_weight_concentration`. So one group gives all nodes the
+    same weight, many groups give each node its own, and a concentration below 1 favors
+    weights near 0 (no aggregation) and near 1 (neighbors only). The variable of the target
+    is aggregated with its own share, so the target can stay a function of the node alone
+    while the features aggregate, or the reverse.
     """
-    neighbor_weights = torch.rand(num_nodes) * 2 * settings["neighbor_weight"]
-    return partial(
-        aggregate_neighbors,
-        edge_index=edge_index,
-        aggregator_shares=settings["aggregator_shares"],
-        neighbor_weights=neighbor_weights.clamp(max=1.0),
-        neighbor_share=settings["neighbor_share"],
-        neighbor_steps=settings["neighbor_steps"],
+    concentration = settings["neighbor_weight_concentration"]
+    group_weights = torch.distributions.Beta(concentration, concentration).sample(
+        (settings["neighbor_weight_groups"],)
     )
+    neighbor_weights = group_weights[torch.randint(len(group_weights), (num_nodes,))]
+
+    def aggregate(values: torch.Tensor, is_target: bool) -> torch.Tensor:
+        """The aggregated `values` of a variable, the one of the target with `is_target`."""
+        return aggregate_neighbors(
+            values,
+            edge_index,
+            settings["aggregator_shares"],
+            neighbor_weights,
+            settings["target_neighbor_share" if is_target else "neighbor_share"],
+            settings["neighbor_steps"],
+        )
+
+    return aggregate
 
 
 def distance_two_negatives(

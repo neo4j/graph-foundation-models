@@ -105,7 +105,7 @@ class NodeGenerator:
 
     def generate(
         self,
-        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        aggregate: Callable[[torch.Tensor, bool], torch.Tensor] | None = None,
         num_nodes: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Sources, int, dict[str, object]]:
         """Generate the nodes of one graph from one new SCM: features (num_nodes, num_features), targets (num_nodes,),
@@ -183,7 +183,7 @@ class NodeGenerator:
         causes: torch.Tensor,
         settings: dict[str, object],
         num_train: int,
-        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        aggregate: Callable[[torch.Tensor, bool], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Sources, int, dict[str, object]] | None:
         """The nodes of the `scm` on the `causes` (see sample_model): features (num_nodes, num_features), targets (num_nodes,),
         latent sources, num_train and the `settings`, or None if the nodes are not valid.

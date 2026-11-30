@@ -327,7 +327,7 @@ class SCM(torch.nn.Module):
     def forward(
         self,
         causes: torch.Tensor,
-        aggregate: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        aggregate: Callable[[torch.Tensor, bool], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """The values of the units of all variables, roots first, side by side, and the output
         of each converter: the target values, the classes or the categories of each node.
@@ -336,14 +336,19 @@ class SCM(torch.nn.Module):
         variable in `self.variables`, as indices over all variables, roots included.
 
         With `aggregate`, the nodes are those of a graph. It maps the values of a variable, of
-        shape (num_nodes, num_units), to a mix of the values of each node and the aggregated
-        values of its neighbors, of the same shape, or returns them unchanged. It is applied to
-        each variable, the roots included, before its converters and its children read it.
+        shape (num_nodes, num_units), and whether the variable is the one of the target, to a
+        mix of the values of each node and the aggregated values of its neighbors, of the same
+        shape, or returns them unchanged. It is applied to each variable, the roots included,
+        before its converters and its children read it.
         """
         num_roots = len(self.root_dims)
+        target_variables = {c["variable"] for c in self.converters if c["target"]}
         values = list(causes.clone().split(self.root_dims, dim=1))
         if aggregate is not None:
-            values = [aggregate(value) for value in values]
+            values = [
+                aggregate(value, i in target_variables)
+                for i, value in enumerate(values)
+            ]
         outputs = [None] * len(self.converters)
         for k, converter in enumerate(self.converters):
             if converter["variable"] < num_roots:
@@ -353,7 +358,7 @@ class SCM(torch.nn.Module):
         ):
             value = variable(torch.cat([values[j] for j in parents], dim=1))
             if aggregate is not None:
-                value = aggregate(value)
+                value = aggregate(value, num_roots + i in target_variables)
             for k, converter in enumerate(self.converters):
                 if converter["variable"] == num_roots + i:
                     outputs[k] = self._convert(converter, value)
