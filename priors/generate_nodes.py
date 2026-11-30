@@ -58,6 +58,7 @@ class NodeGenerator:
         label_noise_prob: float,
         max_label_noise: float,
         categorical_features_prob: float,
+        categorical_share_concentration: float,
         num_categories_gamma: list[float],
         category_ordered_prob: float,
         category_covariate_prob: float,
@@ -85,6 +86,7 @@ class NodeGenerator:
         self.label_noise_prob = label_noise_prob
         self.max_label_noise = max_label_noise
         self.categorical_features_prob = categorical_features_prob
+        self.categorical_share_concentration = categorical_share_concentration
         self.num_categories_gamma = num_categories_gamma
         self.category_ordered_prob = category_ordered_prob
         self.category_covariate_prob = category_covariate_prob
@@ -160,6 +162,7 @@ class NodeGenerator:
                 num_features,
                 num_nodes,
                 self.categorical_features_prob,
+                self.categorical_share_concentration,
                 self.num_categories_gamma,
             )
         ]
@@ -440,11 +443,17 @@ def _sigmoid_transform(column: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(column * log_uniform(0.5, 5.0))
 
 
+def _count_transform(column: torch.Tensor) -> torch.Tensor:
+    """A Poisson count with rate exp(column), a count that grows with the value."""
+    return torch.poisson(column.exp())
+
+
 FEATURE_TRANSFORMS = {
     "exp": _exp_transform,
     "log": _log_transform,
     "power": _power_transform,
     "sigmoid": _sigmoid_transform,
+    "count": _count_transform,
 }
 
 
@@ -488,19 +497,23 @@ def _sample_feature_categories(
     num_features: int,
     num_nodes: int,
     categorical_features_prob: float,
+    categorical_share_concentration: float,
     num_categories_gamma: list[float],
 ) -> list[int]:
     """The number of categories of each categorical feature.
 
     With probability `categorical_features_prob`, each of the `num_features` features is
-    categorical with a probability that is uniform in [0, 1], and has
+    categorical with a probability from Beta(c, c), c = `categorical_share_concentration`,
+    so a concentration below 1 favors graphs with few or with all categorical features, and has
     max(2, round(Gamma(*num_categories_gamma))) categories, at most half of `num_nodes`, so
     that a converter has at most `num_nodes` groups (see sample_class_groups), as a real
     feature has at most one category per node. Otherwise, no feature is categorical.
     """
     if random.random() >= categorical_features_prob:
         return []
-    column_prob = random.random()
+    column_prob = random.betavariate(
+        categorical_share_concentration, categorical_share_concentration
+    )
     return [
         min(num_nodes // 2, max(2, round(random.gammavariate(*num_categories_gamma))))
         for _ in range(num_features)

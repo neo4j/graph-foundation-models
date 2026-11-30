@@ -41,6 +41,7 @@ def sample_graph_settings(
     rewire_prob_range: list[float],
     triad_prob_range: list[float],
     lengthscale_range: list[float],
+    memberships_range: list[float],
     link_prob: float,
     link_holdout_range: list[float],
     max_link_pairs: int,
@@ -50,7 +51,8 @@ def sample_graph_settings(
 ) -> dict[str, object]:
     """Sample the settings of one graph, from the [data.graph] settings of the config.
 
-    The graph is a DC-SBM, a geometric graph or a grown graph, uniform over `graph_types`.
+    The graph is a DC-SBM, a geometric graph, a grown graph or an affiliation graph, uniform
+    over `graph_types`.
     All *_range settings are log-uniform, except the integer ones, which are uniform.
     With `degree_corrected_prob`, the graph has degree weights with a shape in
     `degree_shape_range` (see _sample_degree_weights), so a few nodes are hubs.
@@ -69,6 +71,8 @@ def sample_graph_settings(
     graph without covariates has uniform points in a number of dimensions in `num_dims_range`,
     and a rewiring probability in `rewire_prob_range`. A grown graph has a triad closure
     probability in `triad_prob_range` and, with covariates, a lengthscale in `lengthscale_range`.
+    An affiliation graph has a mean number of groups per node in `memberships_range` and the
+    same lengthscale.
     With `link_prob`, the graph is a link task (see sample_link_pairs): a share of its edges in
     `link_holdout_range` is held out as pairs to predict, with at most `max_link_pairs` pairs,
     and a share of the negative pairs in `hard_share_range`, triangular with its mode in the
@@ -127,6 +131,9 @@ def sample_graph_settings(
         settings["rewire_prob"] = log_uniform(*rewire_prob_range)
     if graph_type == "growth":
         settings["triad_prob"] = log_uniform(*triad_prob_range)
+    if graph_type == "affiliation":
+        settings["memberships"] = log_uniform(*memberships_range)
+    if graph_type in ("growth", "affiliation"):
         settings["lengthscale"] = log_uniform(*lengthscale_range)
     return settings
 
@@ -357,6 +364,67 @@ def sample_growth(
     return to_undirected(edge_index, num_nodes=num_nodes)
 
 
+def sample_affiliation(
+    num_nodes: int,
+    avg_degree: float,
+    degree_shape: float | None,
+    memberships: float,
+    covariates: torch.Tensor | None,
+    lengthscale: float,
+) -> torch.Tensor:
+    """Sample an undirected graph as the projection of a bipartite graph of nodes and groups: two nodes are linked when they share a group, as authors share papers.
+
+    Each node is in one group plus a Poisson number of groups, with mean `memberships` - 1
+    times its degree weight (see _sample_degree_weights), with `memberships` at most
+    avg_degree. The groups have avg_degree / memberships + 1 members on average, so the
+    average degree is about `avg_degree` when the groups do not overlap, and a node in
+    several groups links them, as in a co-authorship graph. A node draws its groups
+    without replacement with probabilities proportional to the degree weights of the groups,
+    so with a shape a few groups are large, and, with `covariates`
+    (num_nodes, num_covariates), to exp(-d^2 / (2 lengthscale^2)), with d the distance between
+    its covariates and those of a random node, the center of the group, so the groups are
+    homophilous. A group links each member to at most avg_degree random other members, as a
+    dataset thresholds a large group, and when the groups still give more than
+    avg_degree * num_nodes / 2 pairs, a uniform share of the pairs is kept. The nodes are
+    drawn DISTANCE_BLOCK at a time, and duplicate links are merged.
+    """
+    memberships = min(memberships, avg_degree)
+    group_size = avg_degree / memberships + 1
+    num_groups = max(1, round(num_nodes * memberships / group_size))
+    group_logits = _sample_degree_weights(num_groups, degree_shape).log()
+    node_weights = _sample_degree_weights(num_nodes, degree_shape)
+    counts = 1 + torch.poisson((memberships - 1) * node_weights).long()
+    counts = counts.clamp(max=num_groups)
+    if covariates is not None:
+        centers = covariates[torch.randint(num_nodes, (num_groups,))]
+    members, groups = [], []
+    for nodes in torch.arange(num_nodes).split(DISTANCE_BLOCK):
+        logits = group_logits.expand(len(nodes), -1)
+        if covariates is not None:
+            squared_distances = torch.cdist(covariates[nodes], centers).square()
+            logits = logits - squared_distances / (2 * lengthscale**2)
+        probabilities = logits.softmax(dim=1).clamp(min=1e-9)
+        drawn = torch.multinomial(
+            probabilities, int(counts[nodes].max()), replacement=False
+        )
+        kept = torch.arange(drawn.shape[1]) < counts[nodes, None]
+        members.append(nodes[:, None].expand_as(drawn)[kept])
+        groups.append(drawn[kept])
+    order = torch.cat(groups).argsort()
+    members, groups = torch.cat(members)[order], torch.cat(groups)[order]
+    sizes = torch.bincount(groups, minlength=num_groups)
+    keep_probs = (avg_degree / (sizes - 1).clamp(min=1)).clamp(max=1.0)
+    num_pairs = (keep_probs * sizes * (sizes - 1) / 2).sum().item()
+    keep_probs = keep_probs * min(1.0, avg_degree * num_nodes / 2 / num_pairs)
+    edges = []
+    for offset in range(1, int(sizes.max())):
+        same = groups[offset:] == groups[:-offset]
+        pairs = torch.stack([members[:-offset][same], members[offset:][same]])
+        kept = torch.rand(pairs.shape[1]) < keep_probs[groups[offset:][same]]
+        edges.append(pairs[:, kept])
+    return to_undirected(torch.cat(edges, dim=1), num_nodes=num_nodes)
+
+
 def sample_weighted_columns(
     values: torch.Tensor, features: torch.Tensor
 ) -> torch.Tensor:
@@ -419,8 +487,9 @@ def sample_topology(
     """Sample a graph with the given settings. Return its edge index of shape (2, num_edges).
 
     A DC-SBM has num_nodes / block_size blocks, at least 2, from the node `covariates` if there
-    are any. A geometric graph uses the covariates as its points, and a grown graph links
-    similar nodes. Wide covariates are reduced first (see reduce_covariates).
+    are any. A geometric graph uses the covariates as its points, a grown graph links similar
+    nodes and an affiliation graph groups similar nodes. Wide covariates are reduced first (see
+    reduce_covariates).
     """
     if covariates is not None:
         covariates = reduce_covariates(covariates)
@@ -449,6 +518,15 @@ def sample_topology(
             settings["avg_degree"],
             settings["degree_shape"],
             settings["rewire_prob"],
+        )
+    if settings["graph_type"] == "affiliation":
+        return sample_affiliation(
+            num_nodes,
+            settings["avg_degree"],
+            settings["degree_shape"],
+            settings["memberships"],
+            covariates,
+            settings["lengthscale"],
         )
     return sample_growth(
         num_nodes,
