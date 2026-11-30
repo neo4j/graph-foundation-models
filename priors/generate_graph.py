@@ -17,6 +17,8 @@ from priors.utils import log_uniform, standardize
 FEATURE_WEIGHT_RANGE = (0.1, 10.0)
 KNN_DEGREE_FACTOR = 1.2
 KNN_TIE_NOISE = 1e-2
+MAX_COVARIATE_DIMS = 64
+DISTANCE_BLOCK = 1024
 
 
 def sample_graph_settings(
@@ -177,6 +179,9 @@ def sample_dc_sbm(
     probability of an edge is also proportional to the degree weights of its two nodes (see
     _sample_degree_weights), and the probabilities are scaled to give `avg_degree` on average.
     Without `degree_shape`, it is a plain SBM.
+    The edges are sampled per pair of blocks, in time linear in the number of edges: their
+    number is Poisson with the expected number of edges between the two blocks, and each end
+    is a node of its block drawn by degree weight. Self loops and duplicate edges are dropped.
     """
     num_nodes, num_blocks = len(blocks), int(blocks.max()) + 1
     affinity = torch.eye(num_blocks, dtype=torch.bool)
@@ -184,18 +189,59 @@ def sample_dc_sbm(
         affinity = affinity[torch.randperm(num_blocks)]
         affinity = affinity | affinity.T
     weights = _sample_degree_weights(num_nodes, degree_shape)
-    relative_probs = (weights[:, None] * weights[None, :]).fill_diagonal_(0)
-    dense = affinity[blocks][:, blocks]
-    dense_probs, sparse_probs = relative_probs * dense, relative_probs * ~dense
-    if dense_probs.any() and sparse_probs.any():
-        dense_probs = dense_probs / dense_probs.sum()
-        sparse_probs = sparse_probs / sparse_probs.sum()
-        edge_probs = (1 - mixing) * dense_probs + mixing * sparse_probs
+    block_weights = torch.zeros(num_blocks).index_add_(0, blocks, weights)
+    pair_weights = block_weights[:, None] * block_weights[None, :]
+    pair_weights -= (
+        torch.zeros(num_blocks).index_add_(0, blocks, weights.square()).diag()
+    )
+    dense_weights, sparse_weights = pair_weights * affinity, pair_weights * ~affinity
+    if dense_weights.any() and sparse_weights.any():
+        dense_weights = dense_weights / dense_weights.sum()
+        sparse_weights = sparse_weights / sparse_weights.sum()
+        expected = (1 - mixing) * dense_weights + mixing * sparse_weights
     else:
-        edge_probs = relative_probs / relative_probs.sum()
-    edge_probs = edge_probs * avg_degree * num_nodes
-    edge_index = torch.bernoulli(edge_probs.clamp(max=1.0).triu(diagonal=1)).nonzero().T
+        expected = pair_weights / pair_weights.sum()
+    expected = (expected * avg_degree * num_nodes).triu() * (
+        1 - torch.eye(num_blocks) / 2
+    )
+    counts = torch.poisson(expected).long()
+    pairs = counts.nonzero()
+    counts = counts[pairs[:, 0], pairs[:, 1]]
+    order = blocks.argsort()
+    starts = torch.searchsorted(blocks[order], torch.arange(num_blocks + 1))
+    cumulative = torch.cat([torch.zeros(1), weights[order].cumsum(dim=0)])
+
+    def draw_nodes(node_blocks: torch.Tensor) -> torch.Tensor:
+        low, high = cumulative[starts[node_blocks]], cumulative[starts[node_blocks + 1]]
+        values = low + torch.rand(len(node_blocks)) * (high - low)
+        positions = torch.searchsorted(cumulative, values, right=True) - 1
+        return order[positions.clamp(starts[node_blocks], starts[node_blocks + 1] - 1)]
+
+    source = draw_nodes(pairs[:, 0].repeat_interleave(counts))
+    target = draw_nodes(pairs[:, 1].repeat_interleave(counts))
+    edge_index = remove_self_loops(torch.stack([source, target]))[0]
     return to_undirected(edge_index, num_nodes=num_nodes)
+
+
+def _nearest_nodes(
+    points: torch.Tensor, num_neighbors: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The `num_neighbors[i]` nearest other points of each point i, as a source and a target index.
+
+    The distances are computed DISTANCE_BLOCK points at a time, so the memory stays small.
+    """
+    num_nodes = len(points)
+    sources, targets = [], []
+    for start in range(0, num_nodes, DISTANCE_BLOCK):
+        nodes = torch.arange(start, min(start + DISTANCE_BLOCK, num_nodes))
+        distances = torch.cdist(points[nodes], points)
+        distances[nodes - start, nodes] = math.inf
+        k = min(int(num_neighbors[nodes].max()), num_nodes - 1)
+        nearest = distances.topk(k, largest=False).indices
+        kept = torch.arange(k) < num_neighbors[nodes, None]
+        sources.append(nodes[:, None].expand_as(nearest)[kept])
+        targets.append(nearest[kept])
+    return torch.cat(sources), torch.cat(targets)
 
 
 def sample_geometric(
@@ -227,11 +273,7 @@ def sample_geometric(
         .clamp(1, num_nodes - 1)
     )
     points = points + KNN_TIE_NOISE * points.std() * torch.randn_like(points)
-    distances = torch.cdist(points, points).fill_diagonal_(math.inf)
-    nearest = distances.topk(int(num_neighbors.max()), largest=False).indices
-    kept = torch.arange(nearest.shape[1]) < num_neighbors[:, None]
-    source = torch.arange(num_nodes)[:, None].expand_as(nearest)[kept]
-    target = nearest[kept]
+    source, target = _nearest_nodes(points, num_neighbors)
     rewired = torch.rand(len(target)) < rewire_prob
     target[rewired] = torch.randint(num_nodes, (int(rewired.sum()),))
     edge_index = remove_self_loops(torch.stack([source, target]))[0]
@@ -260,12 +302,15 @@ def sample_growth(
     covariates and those of the new node, so a new node links to similar nodes. The nodes
     arrive in a random order, so the node ids do not give the order of arrival. The nodes are
     chosen with the Gumbel-top-k trick, which samples without replacement in one step.
+    The squared distances come from the inner products of the covariates, computed
+    DISTANCE_BLOCK new nodes at a time.
     """
     m = max(1, round(avg_degree / 2))
     attractiveness = (degree_shape - 2) * m if degree_shape is not None else None
     order = torch.randperm(num_nodes)
     if covariates is not None:
         covariates = covariates[order]
+        squared_norms = covariates.square().sum(dim=1)
     neighbors = [set(range(m + 1)) - {i} for i in range(m + 1)]
     neighbors += [set() for _ in range(num_nodes - m - 1)]
     degree = torch.full((num_nodes,), float(m))
@@ -275,8 +320,16 @@ def sample_growth(
         if attractiveness is not None:
             logits = (degree[:v] + attractiveness).log()
         if covariates is not None:
-            squared_distances = (covariates[:v] - covariates[v]).square().sum(dim=1)
-            logits = logits - squared_distances / (2 * lengthscale**2)
+            row = (v - m - 1) % DISTANCE_BLOCK
+            if row == 0:
+                block = (
+                    covariates[v : v + DISTANCE_BLOCK]
+                    @ covariates[: v + DISTANCE_BLOCK].T
+                )
+            squared_distances = (
+                squared_norms[:v] + squared_norms[v] - 2 * block[row, :v]
+            )
+            logits = logits - squared_distances.clamp(min=0) / (2 * lengthscale**2)
         gumbel = -torch.empty(v).exponential_().log()
         candidates = iter((logits + gumbel).topk(min(v, 2 * m)).indices.tolist())
         last = None
@@ -339,6 +392,20 @@ def sample_covariates(sources: Sources, shares: dict[str, float]) -> torch.Tenso
     return torch.cat(parts, dim=1)
 
 
+def reduce_covariates(covariates: torch.Tensor) -> torch.Tensor:
+    """The `covariates` (num_nodes, num_covariates) projected on their top MAX_COVARIATE_DIMS principal components when they have more columns.
+
+    The projection keeps most of the variance, so the distances between nodes change little,
+    and the topology samplers, whose cost grows with the number of columns, stay fast.
+    """
+    if covariates.shape[1] <= MAX_COVARIATE_DIMS:
+        return covariates
+    centered = covariates - covariates.mean(dim=0)
+    num_components = min(MAX_COVARIATE_DIMS, len(covariates))
+    _, _, components = torch.pca_lowrank(centered, num_components, center=False)
+    return centered @ components
+
+
 def sample_topology(
     num_nodes: int, settings: dict[str, object], covariates: torch.Tensor | None
 ) -> torch.Tensor:
@@ -346,8 +413,10 @@ def sample_topology(
 
     A DC-SBM has num_nodes / block_size blocks, at least 2, from the node `covariates` if there
     are any. A geometric graph uses the covariates as its points, and a grown graph links
-    similar nodes.
+    similar nodes. Wide covariates are reduced first (see reduce_covariates).
     """
+    if covariates is not None:
+        covariates = reduce_covariates(covariates)
     if settings["graph_type"] == "dc_sbm":
         blocks = sample_blocks(
             num_nodes,

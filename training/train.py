@@ -1,5 +1,7 @@
 import argparse
 import logging
+import multiprocessing
+import random
 import shutil
 import sys
 import time
@@ -9,10 +11,10 @@ from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, IterableDataset
 
 from evaluation.benchmark import benchmark
 from evaluation.graphs import (
@@ -47,23 +49,25 @@ PREFETCH_GRAPHS = 16
 logger = logging.getLogger(__name__)
 
 
-class PriorGraphs(IterableDataset):
-    """An endless stream of graphs from the prior, so that DataLoader workers generate them in parallel.
+def generate_graphs(
+    node_generator: NodeGenerator,
+    graph_config: dict[str, object],
+    seed: int,
+    queue: multiprocessing.Queue,
+) -> None:
+    """Generate graphs from the prior without end, seeded with `seed`, and put them in `queue`.
 
-    The DataLoader seeds the random, torch and numpy generators of each worker. A graph
-    whose generation fails is logged and skipped.
+    The worker uses one thread. A graph whose generation fails is logged and skipped.
     """
-
-    def __init__(self, node_generator: NodeGenerator, graph_config: dict[str, object]):
-        self.node_generator = node_generator
-        self.graph_config = graph_config
-
-    def __iter__(self):
-        while True:
-            try:
-                yield generate_graph(self.node_generator, self.graph_config)
-            except Exception:
-                logger.exception("skipped a graph that failed to generate")
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed % 2**32)  # noqa: NPY002
+    while True:
+        try:
+            queue.put(generate_graph(node_generator, graph_config))
+        except Exception:
+            logger.exception("skipped a graph that failed to generate")
 
 
 def prior_graphs(
@@ -77,22 +81,28 @@ def prior_graphs(
 
     The workers are seeded from `seed`, the step `start_step` the training starts from and
     the rank of this process, so that each process of a distributed run, each stage and
-    each resumed run gets its own graphs. The graphs come from the workers in turn, so each
-    worker keeps PREFETCH_GRAPHS graphs ahead, so that one slow graph does not stall the
-    training.
+    each resumed run gets its own graphs. The graphs come in the order the workers finish
+    them, up to PREFETCH_GRAPHS per worker ahead, so that one slow graph does not stall the
+    training. The workers stop when the iterator is closed.
     """
-    generator = torch.Generator().manual_seed(
-        (seed + start_step) * distributed.world_size() + distributed.rank()
-    )
-    loader = DataLoader(
-        PriorGraphs(node_generator, graph_config),
-        batch_size=None,
-        num_workers=num_workers,
-        prefetch_factor=PREFETCH_GRAPHS,
-        persistent_workers=True,
-        generator=generator,
-    )
-    return iter(loader)
+    seed = (seed + start_step) * distributed.world_size() + distributed.rank()
+    queue = multiprocessing.Queue(PREFETCH_GRAPHS * num_workers)
+    workers = [
+        multiprocessing.Process(
+            target=generate_graphs,
+            args=(node_generator, graph_config, seed * num_workers + worker, queue),
+            daemon=True,
+        )
+        for worker in range(num_workers)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        while True:
+            yield queue.get()
+    finally:
+        for worker in workers:
+            worker.terminate()
 
 
 def graph_task(y: torch.Tensor, pairs: torch.Tensor | None) -> str:

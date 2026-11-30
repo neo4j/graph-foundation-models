@@ -18,6 +18,7 @@ PARENT_COMBINES = {
     "logsumexp": torch.logsumexp,
 }
 MAX_QUADRATIC_INPUTS = 20
+TREE_UNIT_CHUNK = 16
 NUM_GP_FREQUENCIES = 256
 ACTIVATIONS = {
     "sin": torch.sin,
@@ -43,6 +44,8 @@ def random_trees(
     inputs with nonzero weights (on any input if it has none). A threshold is the value of a
     random node. The leaf values are N(0, 1), and the sum over the trees is divided by
     sqrt(num_trees), so the values have unit variance.
+    The splits are evaluated TREE_UNIT_CHUNK units at a time on the rows of the transposed
+    inputs, so the memory stays small.
     """
     num_units = len(weight)
     split_inputs = torch.multinomial(
@@ -50,12 +53,17 @@ def random_trees(
     )
     split_inputs = split_inputs.view(num_units, num_trees, depth)
     thresholds = x[torch.randint(len(x), split_inputs.shape), split_inputs]
-    leaves = ((x[:, split_inputs] > thresholds) * 2 ** torch.arange(depth)).sum(dim=-1)
     leaf_values = torch.randn(num_units, num_trees, 2**depth)
-    values = leaf_values[
-        torch.arange(num_units)[:, None], torch.arange(num_trees), leaves
-    ]
-    return values.sum(dim=-1) / math.sqrt(num_trees)
+    columns = x.T.contiguous()
+    powers = 2 ** torch.arange(depth)
+    values = torch.empty(num_units, len(x))
+    for start in range(0, num_units, TREE_UNIT_CHUNK):
+        units = slice(start, start + TREE_UNIT_CHUNK)
+        rows = columns.index_select(0, split_inputs[units].flatten())
+        splits = rows.view(-1, num_trees, depth, len(x)) > thresholds[units][..., None]
+        leaves = (splits * powers[:, None]).sum(dim=2)
+        values[units] = leaf_values[units].gather(2, leaves).sum(dim=1)
+    return values.T / math.sqrt(num_trees)
 
 
 def random_quadratic(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
@@ -70,7 +78,8 @@ def random_quadratic(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     x = x[:, torch.randperm(x.shape[1])[:MAX_QUADRATIC_INPUTS]]
     m = x.shape[1]
     coefficients = torch.randn(values.shape[1], m, m) / m
-    return values + ((x @ coefficients) * x).sum(dim=-1).T
+    products = (x[:, :, None] * x[:, None, :]).flatten(1)
+    return values + products @ coefficients.flatten(1).T
 
 
 def random_gp(x: torch.Tensor, num_units: int, lengthscale: float) -> torch.Tensor:
