@@ -2,11 +2,12 @@
 
 A dataset is a directory of RANKING_DIR with pickled scipy matrices `trn_mat.pkl`,
 `val_mat.pkl` and `tst_mat.pkl` and the node features `feats.pkl`, reduced with
-reduce_features on all nodes, which are all observed. The encoder sees the train edges, which
-are not candidates; the node itself is. The test matrix lists each held-out edge once, as
-a source and its target, and Recall@K and NDCG@K are averaged over the source nodes. The
-context pairs are at most MAX_LINK_PAIRS // 2 validation edges with as many uniform
-non-edges.
+reduce_features on all nodes, which are all observed.
+Imported splits are on directed graphs, so a test entry often has its reverse in the train or
+validation matrix. The graph is made undirected and the test entries whose edge is a train
+or validation edge are dropped. Recall@K and NDCG@K are averaged over the source nodes of the test
+entries that are left. The context pairs are at most MAX_LINK_PAIRS // 2 validation edges
+with as many uniform non-edges.
 """
 
 import math
@@ -52,7 +53,7 @@ def _read_features(path: Path) -> torch.Tensor:
 def load_ranking_graphs(
     names: tuple[str, ...] = RANKING_DATASETS, seed: int = 0
 ) -> list[Graph]:
-    """The datasets `names` as link tasks: the context pairs first, then the test edges as stored (see the module docstring)."""
+    """The datasets `names` as link tasks: the context pairs first, then the test entries that are not train or validation edges (see the module docstring)."""
     graphs = []
     for name in names:
         directory = RANKING_DIR / name
@@ -62,8 +63,11 @@ def load_ranking_graphs(
             _read_edges(directory / "trn_mat.pkl"), num_nodes=len(x)
         )
         valid = to_undirected(_read_edges(directory / "val_mat.pkl"), num_nodes=len(x))
-        valid = valid[:, valid[0] < valid[1]]
         test = _read_edges(directory / "tst_mat.pkl")
+        known = torch.cat([edge_index, valid], dim=1)
+        leaked = torch.isin(test[0] * len(x) + test[1], known[0] * len(x) + known[1])
+        test = test[:, ~leaked]
+        valid = valid[:, valid[0] < valid[1]]
         with distributed.fork_rng():
             torch.manual_seed(seed)
             positives = valid[:, torch.randperm(valid.shape[1])[: MAX_LINK_PAIRS // 2]]
