@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -41,7 +41,11 @@ from evaluation.metrics import (
     standardize_targets,
 )
 from model.graph_fm import GraphFM, RegressionBins
-from priors.generate_graph import generate_step_graph, sample_step_settings
+from priors.generate_graph import (
+    generate_step_graph,
+    sample_batch_settings,
+    sample_step_settings,
+)
 from priors.generate_nodes import NodeGenerator
 from training import distributed
 
@@ -74,7 +78,7 @@ def generate_step_graph_again(
     graph_config: dict[str, object],
     settings: dict[str, object],
 ) -> tuple:
-    """A graph of the step `settings` (see generate_step_graph), drawn again after a failure or after generation_timeout seconds, both logged, as is a graph that takes more than SLOW_GRAPH_SECONDS."""
+    """A graph of the micro-batch `settings` (see generate_step_graph), drawn again after a failure or after generation_timeout seconds, both logged, as is a graph that takes more than SLOW_GRAPH_SECONDS."""
     start = time.perf_counter()
     while True:
         signal.alarm(generation_timeout(settings["num_nodes"]))
@@ -96,45 +100,58 @@ def generate_graphs(
     data_config: dict[str, dict[str, object]],
     seed: int,
     schedule_seed: int,
+    rank: int,
     next_unit: multiprocessing.Value,
     consumed_step: multiprocessing.Value,
     start_step: int,
     last_step: int,
     graphs_per_step: int,
+    memory_gib: float,
     queue: multiprocessing.Queue,
 ) -> None:
-    """Generate graphs of the training steps after `start_step` up to `last_step` of one process, `graphs_per_step` per step, seeded with `seed`, and put each in `queue` as (step, graph).
+    """Generate graphs of the training steps after `start_step` up to `last_step` of one process, `graphs_per_step` per step, seeded with `seed`, and put each in `queue` as (step, index, graph).
 
     The worker takes the next graph to make from the shared counter `next_unit`, which
     numbers the graphs of the steps in order, so that a slow graph delays no other graph,
     and waits while that graph is more than LOOKAHEAD_STEPS steps after the step
-    `consumed_step` the training reached. The graphs of a step share the settings of
-    sample_step_settings, drawn from `schedule_seed` plus the step, so that all processes
-    and workers agree on them (see generate_step_graph_again). The worker uses one thread.
-    The tensors go through the queue as numpy arrays, by value. After the last graph, the
-    worker waits to be stopped.
+    `consumed_step` the training reached. The graphs of a step share their numbers of
+    nodes and features, drawn from `schedule_seed` and the step, so that all processes
+    agree on them, and the graphs of each micro-batch of the step (see micro_batch_size,
+    with `memory_gib`) share their task, train share and average degree, drawn from
+    `schedule_seed`, the `rank` of the process, the step and the micro-batch (see
+    sample_batch_settings). The worker uses one thread. The tensors go through the queue as
+    numpy arrays, by value. After the last graph, the worker waits to be stopped.
     """
     torch.set_num_threads(1)
     signal.signal(signal.SIGALRM, raise_timeout)
     torch.manual_seed(seed)
     random.seed(seed)
     np.random.seed(seed % 2**32)  # noqa: NPY002
+    nodes_config, graph_config = data_config["nodes"], data_config["graph"]
     while True:
         with next_unit.get_lock():
             unit = next_unit.value
             next_unit.value += 1
-        step = start_step + 1 + unit // graphs_per_step
+        step, index = divmod(unit, graphs_per_step)
+        step += start_step + 1
         if step > last_step:
             break
         while step > consumed_step.value + LOOKAHEAD_STEPS:
             time.sleep(0.05)
-        settings = sample_step_settings(
-            data_config["nodes"], data_config["graph"], schedule_seed + step
+        step_settings = sample_step_settings(nodes_config, f"{schedule_seed} {step}")
+        batch = index // micro_batch_size(
+            step_settings["num_nodes"], step_settings["num_features"], memory_gib
         )
-        graph = generate_step_graph_again(
-            node_generator, data_config["graph"], settings
+        settings = sample_batch_settings(
+            nodes_config,
+            graph_config,
+            step_settings,
+            f"{schedule_seed} {rank} {step} {batch}",
         )
-        queue.put((step, [t.numpy() if torch.is_tensor(t) else t for t in graph]))
+        graph = generate_step_graph_again(node_generator, graph_config, settings)
+        queue.put(
+            (step, index, [t.numpy() if torch.is_tensor(t) else t for t in graph])
+        )
     signal.pause()
 
 
@@ -146,19 +163,23 @@ def prior_graphs(
     start_step: int,
     last_step: int,
     graphs_per_step: int,
+    memory_gib: float,
 ) -> Iterator[list]:
-    """An iterator over the graphs of this process for each training step after `start_step` up to `last_step`, `graphs_per_step` per step, generated by `num_workers` processes up to LOOKAHEAD_STEPS steps ahead.
+    """An iterator over the graphs of this process for each training step after `start_step` up to `last_step`, `graphs_per_step` per step in the order of their micro-batches, generated by `num_workers` processes up to LOOKAHEAD_STEPS steps ahead.
 
     The workers are seeded from `seed`, the step `start_step` the training starts from and
     the rank of this process, so that each process of a distributed run, each stage and
-    each resumed run gets its own graphs. The settings that the graphs of a step share come
-    from `seed` and the step alone (see generate_graphs). A thread collects the graphs as
-    the workers finish them, so that no worker waits for the training. The workers are
-    spawned, not forked, as a fork of a process that holds a CUDA context and NCCL threads
-    can deadlock, and stop when the iterator is closed.
+    each resumed run gets its own graphs. The numbers of nodes and features of a step come
+    from `seed` and the step alone, and the task, train share and average degree of a
+    micro-batch (see micro_batch_size, with `memory_gib`) from the rank and the micro-batch
+    too (see generate_graphs). A thread collects the graphs as the workers finish them, so that no
+    worker waits for the training. The workers are spawned, not forked, as a fork of a
+    process that holds a CUDA context and NCCL threads can deadlock, and stop when the
+    iterator is closed.
     """
-    schedule_seed = seed * 2**31
-    seed = (seed + start_step) * distributed.world_size() + distributed.rank()
+    rank = distributed.rank()
+    schedule_seed = seed
+    seed = (seed + start_step) * distributed.world_size() + rank
     context = multiprocessing.get_context("spawn")
     queue = context.Queue()
     next_unit = context.Value("q", 0)
@@ -171,11 +192,13 @@ def prior_graphs(
                 data_config,
                 seed * num_workers + worker,
                 schedule_seed,
+                rank,
                 next_unit,
                 consumed_step,
                 start_step,
                 last_step,
                 graphs_per_step,
+                memory_gib,
                 queue,
             ),
             daemon=True,
@@ -184,29 +207,27 @@ def prior_graphs(
     ]
     for worker in workers:
         worker.start()
-    ready = defaultdict(list)
+    ready = defaultdict(dict)
     arrivals = threading.Condition()
 
     def collect() -> None:
         while True:
-            step, graph = queue.get()
+            step, index, graph = queue.get()
             with arrivals:
-                ready[step].append(
-                    [
-                        torch.from_numpy(t) if isinstance(t, np.ndarray) else t
-                        for t in graph
-                    ]
-                )
+                ready[step][index] = [
+                    torch.from_numpy(t) if isinstance(t, np.ndarray) else t
+                    for t in graph
+                ]
                 arrivals.notify()
 
     threading.Thread(target=collect, daemon=True).start()
     try:
         for step in range(start_step + 1, last_step + 1):
             with arrivals:
-                arrivals.wait_for(lambda step=step: len(ready[step]) >= graphs_per_step)
+                arrivals.wait_for(lambda step=step: len(ready[step]) == graphs_per_step)
                 graphs = ready.pop(step)
             consumed_step.value = step
-            yield graphs
+            yield [graphs[index] for index in range(graphs_per_step)]
     finally:
         for worker in workers:
             worker.terminate()
@@ -289,12 +310,43 @@ def flat_gradient(model: nn.Module) -> torch.Tensor:
     return torch.cat([gradient.flatten() for gradient in gradients(model)])
 
 
+def set_gradient(model: nn.Module, flat: torch.Tensor) -> None:
+    """Set the gradient of each parameter of the model from `flat`, all gradients in one vector (see flat_gradient)."""
+    parameters = list(model.parameters())
+    sizes = [p.numel() for p in parameters]
+    for p, gradient in zip(parameters, flat.split(sizes), strict=True):
+        p.grad = gradient.view_as(p)
+
+
 def prediction_loss(
     logits: torch.Tensor, y_test: torch.Tensor, bins: RegressionBins
 ) -> torch.Tensor:
     """Mean cross-entropy of the logits (..., num_classes) of the test nodes, or test pairs, over their classes, or over the bins of their regression targets `y_test` (...)."""
     targets = bins.index(y_test) if y_test.is_floating_point() else y_test
     return F.cross_entropy(logits.flatten(0, -2), targets.flatten())
+
+
+def micro_batch_gradient(
+    model: nn.Module, micro_batch: list, batch_size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int] | None:
+    """Add to the gradients of the model those of the mean loss of the graphs of `micro_batch` (see collate) times their share of the `batch_size` graphs of the step.
+
+    The loss of each graph is the mean cross-entropy of its test targets, which depends on the
+    task (see prediction_loss). Regression targets are standardized with the train nodes, as
+    in the validation sets. Return the logits, detached, the targets, the pairs and the number
+    of train targets of the micro-batch, for its metrics, or None, with no gradient, when the
+    loss is not finite, which is logged.
+    """
+    x, y, edge_index, pairs, num_train = collate(micro_batch, device)
+    logits = model(x, y[:, :num_train], edge_index, pairs)
+    loss = prediction_loss(logits, y[:, num_train:], model.bins)
+    if not loss.isfinite():
+        logger.warning(
+            f"skipped a micro-batch with loss {loss.item()}: {micro_batch[0][5]}"
+        )
+        return None
+    (loss * len(micro_batch) / batch_size).backward()
+    return logits.detach(), y, pairs, num_train
 
 
 def train_step(
@@ -309,67 +361,69 @@ def train_step(
 ) -> tuple[list[dict[str, float]], dict[str, float], list[tuple[int, float]], float]:
     """One optimizer step on the next graphs of this process from `graphs` (see prior_graphs), its share of the `batch_size` graphs of the step over all processes, in micro-batches of as many graphs as fit in `memory_gib` (see micro_batch_size).
 
-    The loss of each graph is the mean cross-entropy of its test targets, which depends on the
-    task (see prediction_loss). Regression targets are standardized with the train nodes, as
-    in the validation sets. The gradients of the micro-batches are accumulated, and then the
-    gradients are summed over the processes (see distributed.all_reduce_gradients), so the
-    step is the mean of the graph losses over the batch. The gradient norm is clipped to `max_grad_norm`.
-    A micro-batch whose loss is not finite, or that runs out of GPU memory, is logged and skipped.
+    The gradient of each micro-batch is computed on its own (see micro_batch_gradient), and
+    the gradients are summed over the micro-batches and over the processes, so the step is
+    the mean of the graph losses over the batch. A micro-batch that runs out of GPU memory
+    is logged and tried again in two halves, down to one graph, which is skipped. The
+    gradient norm is clipped to `max_grad_norm`, and the step is logged and skipped when the
+    norm is not finite, so that the parameters stay finite.
     Return the metrics of the graphs of this process by task and the size and gradient norm
     of each micro-batch of this process, both empty without `with_metrics`, as they cost
     about a tenth of the step, the gradient norms before clipping, and the seconds spent
     waiting for the graphs by the process that waited the longest, as all processes wait for it.
     """
     model.train()
-    optimizer.zero_grad()
     metrics, micro_grad_norms = defaultdict(list), []
-    previous_gradient = 0
+    gradient = torch.zeros(sum(p.numel() for p in model.parameters()), device=device)
     start = time.perf_counter()
     step_graphs = next(graphs)
     generation_seconds = time.perf_counter() - start
     size = micro_batch_size(*step_graphs[0][0].shape, memory_gib)
-    for first in range(0, len(step_graphs), size):
-        micro_batch = step_graphs[first : first + size]
-        x, y, edge_index, pairs, num_train = collate(micro_batch, device)
-        settings = micro_batch[0][5]
+    pending = deque(
+        step_graphs[first : first + size] for first in range(0, len(step_graphs), size)
+    )
+    while pending:
+        micro_batch = pending.popleft()
+        optimizer.zero_grad()
         try:
-            logits = model(x, y[:, :num_train], edge_index, pairs)
-            loss = prediction_loss(logits, y[:, num_train:], model.bins)
-            if not loss.isfinite():
-                logger.warning(
-                    f"skipped a micro-batch with loss {loss.item()}: {settings}"
-                )
-                continue
-            (loss * len(micro_batch) / batch_size).backward()
+            outputs = micro_batch_gradient(model, micro_batch, batch_size, device)
         except torch.OutOfMemoryError:
+            half = len(micro_batch) // 2
             logger.warning(
-                f"skipped a micro-batch of {len(micro_batch)} graphs that ran out of GPU memory: {settings}"
+                f"a micro-batch of {len(micro_batch)} graphs ran out of GPU memory, "
+                f"{'trying two halves' if half else 'skipped'}: {micro_batch[0][5]}"
             )
             torch.cuda.empty_cache()
+            if half:
+                pending.extendleft([micro_batch[half:], micro_batch[:half]])
             continue
+        if outputs is None:
+            continue
+        micro_gradient = flat_gradient(model)
+        gradient += micro_gradient
         if not with_metrics:
             continue
+        logits, y, pairs, num_train = outputs
         task = graph_task(y, pairs)
-        for graph_logits, graph_y in zip(logits.detach(), y, strict=True):
+        for graph_logits, graph_y in zip(logits, y, strict=True):
             metrics[task].append(
                 model_metrics(graph_logits, graph_y, num_train, model.bins)
             )
-        gradient = flat_gradient(model)
         micro_grad_norms.append(
             (
                 len(micro_batch),
-                (batch_size / len(micro_batch) * (gradient - previous_gradient))
-                .norm()
-                .item(),
+                (batch_size / len(micro_batch) * micro_gradient).norm().item(),
             )
         )
-        previous_gradient = gradient
-    distributed.all_reduce_gradients(model)
+    set_gradient(model, distributed.all_reduce(gradient))
     grad_norms = submodule_gradient_norms(model)
     grad_norms["grad_norm"] = nn.utils.clip_grad_norm_(
         model.parameters(), max_grad_norm
     ).item()
-    optimizer.step()
+    if math.isfinite(grad_norms["grad_norm"]):
+        optimizer.step()
+    else:
+        logger.warning(f"skipped a step with gradient norm {grad_norms['grad_norm']}")
     generation_seconds = distributed.max_over_processes(generation_seconds)
     return metrics, grad_norms, micro_grad_norms, generation_seconds
 
@@ -514,6 +568,7 @@ def train_stage(
         last_step,
         train_config["batch_size"] // world_size
         + (rank < train_config["batch_size"] % world_size),
+        train_config["micro_batch_gib"],
     )
     checkpoint_path = run_dir / "checkpoint.pt"
     records_path = run_dir / "eval.jsonl"

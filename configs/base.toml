@@ -131,8 +131,9 @@ checkpoint_encoder = false
 
 # Stage 2 trains after stage 1 with a fresh optimizer. Its settings replace the settings
 # of the same names in [data.nodes], [optimizer] and [train]. The graphs of a training step
-# share their number of nodes, log-uniform in [min_nodes, max_nodes], their number of
-# features and their train share, so that the step batches them (see train.train_step).
+# share their number of nodes, log-uniform in [min_nodes, max_nodes] and their number of
+# features for batching, and the graphs of each of its micro-batches share
+# their task, train share and average degree.
 [stage2.nodes]
 min_nodes = 256
 max_nodes = 20480

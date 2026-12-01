@@ -916,57 +916,63 @@ def generate_graph(
 
 
 def sample_step_settings(
-    nodes_config: dict[str, object], graph_config: dict[str, object], seed: int
+    nodes_config: dict[str, object], seed: int
 ) -> dict[str, object]:
-    """The settings shared by all graphs of one training step, drawn from `seed`, so that the step batches its graphs.
+    """The settings shared by all graphs of one training step, drawn from `seed`, so that the step batches its graphs: the number of nodes, log-uniform in [min_nodes, max_nodes], and the number of features, uniform in [min_features, max_features] of `nodes_config`, as for one graph (see NodeGenerator)."""
+    rng = random.Random(seed)
+    low, high = nodes_config["min_nodes"], nodes_config["max_nodes"]
+    return {
+        "num_nodes": round(math.exp(rng.uniform(math.log(low), math.log(high)))),
+        "num_features": rng.randint(
+            nodes_config["min_features"], nodes_config["max_features"]
+        ),
+    }
 
-    The number of nodes is log-uniform in [min_nodes, max_nodes] and the number of features
-    uniform in [min_features, max_features] of `nodes_config`, as for one graph (see
-    NodeGenerator), the train share is log-uniform in its train_share_range, and the task is
-    "links" with link_prob of `graph_config`, else "regression" with regression_prob, else
-    "classification". A link step holds out a number of edges that is its link_holdout share
-    of the edges of a graph with the step's number of nodes and a log-uniform average degree
-    in avg_degree_range, at most half of max_link_pairs and at most half of the edges of
-    the sparsest graph, and its train share of them are context positives (see
-    link_pair_counts); the numbers are in "link_counts". The number of train nodes, or of
-    context pairs, is in "num_train".
+
+def sample_batch_settings(
+    nodes_config: dict[str, object],
+    graph_config: dict[str, object],
+    step_settings: dict[str, object],
+    seed: int,
+) -> dict[str, object]:
+    """The settings shared by the graphs of one micro-batch of a step with `step_settings` (see sample_step_settings), drawn from `seed`, with the step settings.
+
+    The train share is log-uniform in train_share_range of `nodes_config`, the average
+    degree is log-uniform in avg_degree_range of `graph_config`, and the task is "links"
+    with link_prob of `graph_config`, else "regression" with regression_prob, else
+    "classification". A link micro-batch holds out a log-uniform link_holdout share of the
+    edges of a graph with the step's number of nodes and the average degree, at most half
+    of max_link_pairs, and its train share of them are context positives (see
+    link_pair_counts); the numbers are in "link_counts". As the graphs of the micro-batch
+    all have the average degree, each has about that share of its edges held out.
     """
     rng = random.Random(seed)
 
     def log_uniform(low: float, high: float) -> float:
         return math.exp(rng.uniform(math.log(low), math.log(high)))
 
-    num_nodes = round(log_uniform(nodes_config["min_nodes"], nodes_config["max_nodes"]))
     train_share = log_uniform(*nodes_config["train_share_range"])
+    avg_degree = log_uniform(*graph_config["avg_degree_range"])
     if rng.random() < graph_config["link_prob"]:
         task = "links"
     elif rng.random() < nodes_config["regression_prob"]:
         task = "regression"
     else:
         task = "classification"
-    settings = {
-        "num_nodes": num_nodes,
-        "num_features": rng.randint(
-            nodes_config["min_features"], nodes_config["max_features"]
-        ),
-        "train_share": train_share,
-        "task": task,
-        "link_counts": None,
-        "num_train": round(num_nodes * train_share),
-    }
+    link_counts = None
     if task == "links":
-        min_degree, max_degree = graph_config["avg_degree_range"]
-        num_edges = round(num_nodes * log_uniform(min_degree, max_degree) / 2)
-        num_held, num_context = link_pair_counts(
-            num_edges,
+        link_counts = link_pair_counts(
+            round(step_settings["num_nodes"] * avg_degree / 2),
             log_uniform(*graph_config["link_holdout_range"]),
             train_share,
             graph_config["max_link_pairs"],
         )
-        num_held = min(num_held, math.floor(num_nodes * min_degree / 4))
-        settings["link_counts"] = (num_held, min(num_context, num_held - 1))
-        settings["num_train"] = 2 * settings["link_counts"][1]
-    return settings
+    return step_settings | {
+        "train_share": train_share,
+        "avg_degree": avg_degree,
+        "task": task,
+        "link_counts": link_counts,
+    }
 
 
 def generate_step_graph(
@@ -981,7 +987,7 @@ def generate_step_graph(
     int,
     dict[str, object],
 ]:
-    """Generate one graph with the `settings` of its training step (see sample_step_settings): its number of nodes and features, train share, task and link counts.
+    """Generate one graph with the `settings` of its micro-batch (see sample_batch_settings): its number of nodes and features, train share, average degree, task and link counts.
 
     The graph is drawn with FEATURE_MARGIN more features than the step's number, since
     constant features are dropped (see NodeGenerator.make_nodes), and its shuffled
@@ -992,7 +998,10 @@ def generate_step_graph(
     generator.min_features = generator.max_features = num_features + FEATURE_MARGIN
     generator.train_share_range = [settings["train_share"]] * 2
     generator.regression_prob = float(settings["task"] == "regression")
-    graph_config = graph_config | {"link_prob": float(settings["task"] == "links")}
+    graph_config = graph_config | {
+        "link_prob": float(settings["task"] == "links"),
+        "avg_degree_range": [settings["avg_degree"]] * 2,
+    }
     x, *rest = generate_graph(
         generator, graph_config, settings["num_nodes"], settings["link_counts"]
     )

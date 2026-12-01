@@ -13,8 +13,8 @@ def init() -> torch.device:
     """Join the process group of a torchrun launch and return the device of this process.
 
     Each process takes the GPU of its local rank, modulo the number of GPUs, as its current
-    device, and binds the process group to it. With more processes than GPUs, several
-    processes share each GPU, which runs their kernels side by side under the CUDA
+    device, and binds the process group to it. With more processes than GPUs on the
+    machine, several processes share each GPU, which runs their kernels side by side under the CUDA
     Multi-Process Service (set NCCL_MULTI_RANK_GPU_ENABLE=1 for NCCL to accept that), and
     each process may reserve its share of the GPU memory, less a margin for the CUDA
     contexts, so that its allocator frees its cached blocks instead of starving the others.
@@ -27,7 +27,7 @@ def init() -> torch.device:
         "cuda", int(os.environ["LOCAL_RANK"]) % torch.cuda.device_count()
     )
     torch.cuda.set_device(device)
-    ranks_per_device = int(os.environ["WORLD_SIZE"]) // torch.cuda.device_count()
+    ranks_per_device = int(os.environ["LOCAL_WORLD_SIZE"]) // torch.cuda.device_count()
     if ranks_per_device > 1:
         torch.cuda.set_per_process_memory_fraction(0.95 / ranks_per_device)
     dist.init_process_group("nccl", timeout=timedelta(minutes=30), device_id=device)
@@ -117,21 +117,11 @@ def max_over_processes(value: float) -> float:
     return tensor.item()
 
 
-def all_reduce_gradients(model: nn.Module) -> None:
-    """Replace the gradient of each parameter by its sum over all processes. A parameter without a gradient counts as zero."""
-    if not dist.is_initialized():
-        return
-    parameters = list(model.parameters())
-    flat = torch.cat(
-        [
-            torch.zeros_like(p).flatten() if p.grad is None else p.grad.flatten()
-            for p in parameters
-        ]
-    )
-    dist.all_reduce(flat)
-    sizes = [p.numel() for p in parameters]
-    for p, gradient in zip(parameters, flat.split(sizes), strict=True):
-        p.grad = gradient.view_as(p)
+def all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+    """Sum `tensor` over all processes, in place, and return it."""
+    if dist.is_initialized():
+        dist.all_reduce(tensor)
+    return tensor
 
 
 @torch.no_grad()
