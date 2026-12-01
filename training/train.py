@@ -1,8 +1,10 @@
 import argparse
+import faulthandler
 import logging
 import multiprocessing
 import random
 import shutil
+import signal
 import sys
 import time
 import tomllib
@@ -45,6 +47,7 @@ from training import distributed
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
 RUNS_DIR = Path(__file__).parents[1] / "outputs" / "runs"
 PREFETCH_GRAPHS = 16
+METRICS_INTERVAL = 10
 
 logger = logging.getLogger(__name__)
 
@@ -83,12 +86,14 @@ def prior_graphs(
     the rank of this process, so that each process of a distributed run, each stage and
     each resumed run gets its own graphs. The graphs come in the order the workers finish
     them, up to PREFETCH_GRAPHS per worker ahead, so that one slow graph does not stall the
-    training. The workers stop when the iterator is closed.
+    training. The workers are spawned, not forked, as a fork of a process that holds a CUDA
+    context and NCCL threads can deadlock. They stop when the iterator is closed.
     """
     seed = (seed + start_step) * distributed.world_size() + distributed.rank()
-    queue = multiprocessing.Queue(PREFETCH_GRAPHS * num_workers)
+    context = multiprocessing.get_context("spawn")
+    queue = context.Queue(PREFETCH_GRAPHS * num_workers)
     workers = [
-        multiprocessing.Process(
+        context.Process(
             target=generate_graphs,
             args=(node_generator, graph_config, seed * num_workers + worker, queue),
             daemon=True,
@@ -163,6 +168,7 @@ def train_step(
     batch_size: int,
     max_grad_norm: float,
     device: torch.device,
+    with_metrics: bool,
 ) -> tuple[list[dict[str, float]], dict[str, float], list[float], float]:
     """Do one optimizer step on the next `batch_size` graphs of `graphs` (see prior_graphs).
 
@@ -173,9 +179,10 @@ def train_step(
     gradients are summed over the processes (see distributed.all_reduce_gradients), so the
     step is the same as on one process.
     A graph whose loss is not finite, or that runs out of GPU memory, is logged and skipped.
-    Return the metrics of the graphs of this process by task, the gradient norms before
-    clipping, the gradient norm of each graph of this process, and the seconds spent waiting
-    for the graphs by the process that waited the longest, as all processes wait for it.
+    Return the metrics of the graphs of this process by task and the gradient norm of each
+    graph of this process, both empty without `with_metrics`, as they cost about a tenth of
+    the step, the gradient norms before clipping, and the seconds spent waiting for the
+    graphs by the process that waited the longest, as all processes wait for it.
     """
     model.train()
     optimizer.zero_grad()
@@ -200,6 +207,8 @@ def train_step(
         except torch.OutOfMemoryError:
             logger.warning(f"skipped a graph that ran out of GPU memory: {settings}")
             torch.cuda.empty_cache()
+            continue
+        if not with_metrics:
             continue
         metrics[graph_task(y, pairs)].append(
             model_metrics(logits.detach(), y, num_train, model.bins)
@@ -363,6 +372,7 @@ def train_stage(
             train_config["batch_size"],
             optimizer_config["max_grad_norm"],
             device,
+            step % METRICS_INTERVAL == 0 or step % train_config["log_interval"] == 0,
         )
         metrics = distributed.gather_lists(metrics)
         graph_grad_norms = distributed.gather(graph_grad_norms)
@@ -441,6 +451,7 @@ def load_real_validation_sets() -> dict[str, list]:
 
 
 if __name__ == "__main__":
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--config",

@@ -18,6 +18,9 @@ KNN_DEGREE_FACTOR = 1.2
 KNN_TIE_NOISE = 1e-2
 MAX_COVARIATE_DIMS = 64
 DISTANCE_BLOCK = 1024
+CANDIDATE_GROUPS = 1024
+SMALL_GROUP = 64
+MAX_REDRAWS = 20
 
 
 def sample_graph_settings(
@@ -383,10 +386,10 @@ def sample_affiliation(
     so with a shape a few groups are large, and, with `covariates`
     (num_nodes, num_covariates), to exp(-d^2 / (2 lengthscale^2)), with d the distance between
     its covariates and those of a random node, the center of the group, so the groups are
-    homophilous. A group links each member to at most avg_degree random other members, as a
-    dataset thresholds a large group, and when the groups still give more than
-    avg_degree * num_nodes / 2 pairs, a uniform share of the pairs is kept. The nodes are
-    drawn DISTANCE_BLOCK at a time, and duplicate links are merged.
+    homophilous (see _draw_shared_groups and _draw_nearby_groups). A group links each
+    member to at most avg_degree random other members, as a dataset thresholds a large
+    group, and when the groups still give more than avg_degree * num_nodes / 2 pairs, a
+    uniform share of the pairs is kept (see _group_pairs). Duplicate links are merged.
     """
     memberships = min(memberships, avg_degree)
     group_size = avg_degree / memberships + 1
@@ -395,34 +398,118 @@ def sample_affiliation(
     node_weights = _sample_degree_weights(num_nodes, degree_shape)
     counts = 1 + torch.poisson((memberships - 1) * node_weights).long()
     counts = counts.clamp(max=num_groups)
-    if covariates is not None:
-        centers = covariates[torch.randint(num_nodes, (num_groups,))]
-    members, groups = [], []
-    for nodes in torch.arange(num_nodes).split(DISTANCE_BLOCK):
-        logits = group_logits.expand(len(nodes), -1)
-        if covariates is not None:
-            squared_distances = torch.cdist(covariates[nodes], centers).square()
-            logits = logits - squared_distances / (2 * lengthscale**2)
-        probabilities = logits.softmax(dim=1).clamp(min=1e-9)
-        drawn = torch.multinomial(
-            probabilities, int(counts[nodes].max()), replacement=False
+    if covariates is None:
+        members, groups = _draw_shared_groups(group_logits, counts)
+    else:
+        members, groups = _draw_nearby_groups(
+            group_logits, counts, covariates, lengthscale
         )
-        kept = torch.arange(drawn.shape[1]) < counts[nodes, None]
-        members.append(nodes[:, None].expand_as(drawn)[kept])
-        groups.append(drawn[kept])
-    order = torch.cat(groups).argsort()
-    members, groups = torch.cat(members)[order], torch.cat(groups)[order]
+    order = groups.argsort()
+    members, groups = members[order], groups[order]
     sizes = torch.bincount(groups, minlength=num_groups)
     keep_probs = (avg_degree / (sizes - 1).clamp(min=1)).clamp(max=1.0)
     num_pairs = (keep_probs * sizes * (sizes - 1) / 2).sum().item()
     keep_probs = keep_probs * min(1.0, avg_degree * num_nodes / 2 / num_pairs)
+    edge_index = _group_pairs(members, groups, sizes, keep_probs)
+    return to_undirected(edge_index, num_nodes=num_nodes)
+
+
+def _draw_shared_groups(
+    group_logits: torch.Tensor, counts: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each node draws its count of distinct groups with probabilities proportional to exp(`group_logits`), the same for all nodes.
+
+    The draws are with replacement, in time linear in their number, and a node that drew a
+    group twice draws again, up to MAX_REDRAWS times, which gives the draws without
+    replacement, as the groups are many and no group holds most of the probability.
+    Return the node and the group of each membership.
+    """
+    probabilities = group_logits.softmax(dim=0)
+    nodes = torch.arange(len(counts)).repeat_interleave(counts)
+    groups = torch.multinomial(probabilities, len(nodes), replacement=True)
+    for _ in range(MAX_REDRAWS):
+        keys = nodes * len(probabilities) + groups
+        order = keys.argsort()
+        duplicate = torch.zeros(len(keys), dtype=torch.bool)
+        duplicate[order[1:]] = keys[order[1:]] == keys[order[:-1]]
+        if not duplicate.any():
+            return nodes, groups
+        groups[duplicate] = torch.multinomial(
+            probabilities, int(duplicate.sum()), replacement=True
+        )
+    return nodes[~duplicate], groups[~duplicate]
+
+
+def _draw_nearby_groups(
+    group_logits: torch.Tensor,
+    counts: torch.Tensor,
+    covariates: torch.Tensor,
+    lengthscale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each node draws its count of distinct groups with probabilities proportional to exp(`group_logits` - d^2 / (2 `lengthscale`^2)), with d its distance to the center of the group, a random node.
+
+    The logits of a block of DISTANCE_BLOCK nodes are one matrix product, as the squared
+    norms of the nodes do not change their draws. Each node draws among its
+    CANDIDATE_GROUPS best groups, which hold nearly all of its probability, as the kernel
+    falls off fast over so many groups, by the Gumbel-top-k trick: the top of the logits
+    plus Gumbel noise is a draw without replacement. Return the node and the group of each
+    membership.
+    """
+    centers = covariates[torch.randint(len(covariates), (len(group_logits),))]
+    scale = 1 / (2 * lengthscale**2)
+    biases = group_logits - scale * centers.square().sum(dim=1)
+    keys = 2 * scale * centers.T
+    members, groups = [], []
+    for nodes in torch.arange(len(counts)).split(DISTANCE_BLOCK):
+        logits = torch.addmm(biases, covariates[nodes], keys)
+        num_drawn = int(counts[nodes].max())
+        num_candidates = min(len(group_logits), max(CANDIDATE_GROUPS, num_drawn))
+        candidate_logits, candidates = logits.topk(num_candidates, dim=1)
+        uniform = torch.rand_like(candidate_logits).clamp(min=1e-20)
+        drawn = (
+            (candidate_logits - (-uniform.log()).log()).topk(num_drawn, dim=1).indices
+        )
+        kept = torch.arange(num_drawn) < counts[nodes, None]
+        members.append(nodes[:, None].expand_as(drawn)[kept])
+        groups.append(candidates.gather(1, drawn)[kept])
+    return torch.cat(members), torch.cat(groups)
+
+
+def _group_pairs(
+    members: torch.Tensor,
+    groups: torch.Tensor,
+    sizes: torch.Tensor,
+    keep_probs: torch.Tensor,
+) -> torch.Tensor:
+    """The kept pairs (2, num_pairs) of members of the same group, from the memberships sorted by group.
+
+    The groups of at most SMALL_GROUP members list all their pairs, and each pair is kept
+    with the probability of its group. A larger group has too many pairs to list, so it
+    draws a Poisson number of random member pairs with the same mean, which are distinct
+    but for a few duplicates and self pairs, which are dropped.
+    """
+    small = sizes[groups] <= SMALL_GROUP
+    small_members, small_groups = members[small], groups[small]
     edges = []
-    for offset in range(1, int(sizes.max())):
-        same = groups[offset:] == groups[:-offset]
-        pairs = torch.stack([members[:-offset][same], members[offset:][same]])
-        kept = torch.rand(pairs.shape[1]) < keep_probs[groups[offset:][same]]
+    for offset in range(1, min(SMALL_GROUP, int(sizes.max()))):
+        same = small_groups[offset:] == small_groups[:-offset]
+        pairs = torch.stack(
+            [small_members[:-offset][same], small_members[offset:][same]]
+        )
+        kept = torch.rand(pairs.shape[1]) < keep_probs[small_groups[offset:][same]]
         edges.append(pairs[:, kept])
-    return to_undirected(torch.cat(edges, dim=1), num_nodes=num_nodes)
+    starts = sizes.cumsum(dim=0) - sizes
+    large = (sizes > SMALL_GROUP).nonzero().flatten()
+    expected = keep_probs[large] * sizes[large] * (sizes[large] - 1) / 2
+    group = large.repeat_interleave(torch.poisson(expected).long())
+    ends = torch.stack(
+        [
+            starts[group] + (torch.rand(len(group)) * sizes[group]).long()
+            for _ in range(2)
+        ]
+    )
+    edges.append(members[ends[:, ends[0] != ends[1]]])
+    return torch.cat(edges, dim=1)
 
 
 def sample_weighted_columns(

@@ -92,6 +92,8 @@ NUM_NEIGHBOR_HOPS = 2
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
 PRIOR_TASKS = ("binary", "multiclass", "regression", "links", "hard links")
 PRIOR_NUM_NODES = (128, 512, 1024, 2048, 8192, 20480)
+PRIOR_TRAIN_SHARE = 0.5
+PRIOR_TRAIN_SHARES = {PRIOR_TRAIN_SHARE: PRIOR_NUM_NODES, 0.1: (8192, 20480)}
 PRIOR_GRAPHS_PER_NUM_NODES = 5
 PRIOR_WORKERS = 8
 LINK_HOLDOUT_SHARE = 0.1
@@ -167,10 +169,12 @@ class PriorValidationGraphs(Dataset):
     """The graphs of the prior validation set, as a map-style dataset so that DataLoader workers make them in parallel.
 
     The graphs are in groups of few or many features (PRIOR_FEATURE_RANGES), binary,
-    multiclass, regression, link or hard-negative link targets (PRIOR_TASKS) and a number
-    of nodes in PRIOR_NUM_NODES. Each group has PRIOR_GRAPHS_PER_NUM_NODES graphs, with half
-    of the nodes as train nodes, or half of the pairs as context pairs. The groups by number
-    of nodes show how the model does on the sizes of each training stage and beyond them.
+    multiclass, regression, link or hard-negative link targets (PRIOR_TASKS), a number
+    of nodes in PRIOR_NUM_NODES and a share of train nodes, or of context pairs, in
+    PRIOR_TRAIN_SHARES: half for all sizes, and a tenth for the large sizes, where half
+    the nodes are so many labels that most tasks are solved. Each group has
+    PRIOR_GRAPHS_PER_NUM_NODES graphs. The groups by number of nodes show how the model
+    does on the sizes of each training stage and beyond them.
     Graph i is made with the seed `seed` * len + i, so the set does not depend on the
     number of workers or on the process that makes each graph.
     """
@@ -179,10 +183,11 @@ class PriorValidationGraphs(Dataset):
         self.data_config = data_config
         self.seed = seed
         self.items = [
-            (features, task, num_nodes)
+            (features, task, num_nodes, train_share)
             for features in PRIOR_FEATURE_RANGES
             for task in PRIOR_TASKS
-            for num_nodes in PRIOR_NUM_NODES
+            for train_share, sizes in PRIOR_TRAIN_SHARES.items()
+            for num_nodes in sizes
             for _ in range(PRIOR_GRAPHS_PER_NUM_NODES)
         ]
 
@@ -190,7 +195,7 @@ class PriorValidationGraphs(Dataset):
         return len(self.items)
 
     def __getitem__(self, index: int) -> Graph:
-        features, task, num_nodes = self.items[index]
+        features, task, num_nodes, train_share = self.items[index]
         seed = self.seed * len(self) + index
         random.seed(seed)
         np.random.seed(seed)  # noqa: NPY002
@@ -201,12 +206,15 @@ class PriorValidationGraphs(Dataset):
             task,
             min_features=min_features,
             max_features=max_features,
-            train_share_range=[0.5, 0.5],
+            train_share_range=[train_share, train_share],
         )
         graph = _generate_graph(
             node_generator, self.data_config["graph"], num_nodes, task
         )
-        return (f"{features}, {task}, {num_nodes} nodes", *graph)
+        group = f"{features}, {task}, {num_nodes} nodes"
+        if train_share != PRIOR_TRAIN_SHARE:
+            group += f", {train_share:.0%} train"
+        return (group, *graph)
 
 
 def make_prior_graphs(
