@@ -1,5 +1,6 @@
 import argparse
 import faulthandler
+import json
 import logging
 import math
 import multiprocessing
@@ -19,6 +20,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils import parameters_to_vector
 
 from evaluation.benchmark import benchmark
 from evaluation.graphs import (
@@ -48,6 +50,7 @@ from priors.generate_graph import (
 )
 from priors.generate_nodes import NodeGenerator
 from training import distributed
+from training.muon import Muon
 
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
@@ -59,6 +62,7 @@ GRAPH_TIMEOUT_NODES = 2048
 CELL_GIB = 45 / 2**20
 NODE_GIB = 0.85 / 2**10
 METRICS_INTERVAL = 10
+POWER_ITERATIONS = 20
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +278,84 @@ def graph_task(y: torch.Tensor, pairs: torch.Tensor | None) -> str:
     return "regression" if y.is_floating_point() else "classification"
 
 
+def hidden_weights(model: nn.Module) -> list[nn.Parameter]:
+    """The weights of the linear layers of the model that read a hidden vector: those with more than one input, except the output layer of the head."""
+    output_layer = model.in_context_learner.head[-1]
+    return [
+        module.weight
+        for module in model.modules()
+        if isinstance(module, nn.Linear)
+        and module.in_features > 1
+        and module is not output_layer
+    ]
+
+
+def build_optimizers(
+    model: nn.Module, optimizer_config: dict[str, object]
+) -> list[torch.optim.Optimizer]:
+    """The optimizers of the model with the learning_rate and weight_decay of `optimizer_config`: AdamW for all parameters, or with `muon`, Muon for the hidden weights (see hidden_weights) and AdamW for the other parameters.
+
+    Muon (see training.muon) scales its update to the RMS of an AdamW update, 
+    so both share the learning rate. With Muon, weight decay applies to matrices
+    only, not to biases and scale coefficients.
+    """
+    lr, weight_decay = (
+        optimizer_config["learning_rate"],
+        optimizer_config["weight_decay"],
+    )
+    if not optimizer_config["muon"]:
+        return [torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)]
+    hidden = hidden_weights(model)
+    hidden_ids = {id(p) for p in hidden}
+    others = [p for p in model.parameters() if id(p) not in hidden_ids]
+    groups = [
+        {"params": [p for p in others if p.dim() == 2], "weight_decay": weight_decay},
+        {"params": [p for p in others if p.dim() != 2], "weight_decay": 0.0},
+    ]
+    return [
+        Muon(hidden, lr=lr, weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw"),
+        torch.optim.AdamW(groups, lr=lr),
+    ]
+
+
+@torch.no_grad()
+def flat_parameters(optimizer: torch.optim.Optimizer) -> torch.Tensor:
+    """The parameters of the optimizer in one vector, a copy."""
+    return parameters_to_vector(
+        p for group in optimizer.param_groups for p in group["params"]
+    )
+
+
+def update_stats(
+    optimizers: list[torch.optim.Optimizer], previous: list[torch.Tensor]
+) -> dict[str, float]:
+    """The RMS of the update of the parameters of each optimizer from their `previous` values, and the RMS of the parameters, by the name of the optimizer."""
+    stats = {}
+    for optimizer, before in zip(optimizers, previous, strict=True):
+        name = type(optimizer).__name__.lower()
+        after = flat_parameters(optimizer)
+        stats[f"update_rms_{name}"] = (after - before).pow(2).mean().sqrt().item()
+        stats[f"weight_rms_{name}"] = after.pow(2).mean().sqrt().item()
+    return stats
+
+
+@torch.no_grad()
+def spectral_norms(weights: list[torch.Tensor]) -> dict[str, float]:
+    """The largest and the mean spectral norm, the largest singular value, over `weights`, each estimated by POWER_ITERATIONS power iterations from a fixed random vector, so a lower bound within a few percent."""
+    norms = []
+    for weight in weights:
+        generator = torch.Generator(device=weight.device).manual_seed(0)
+        v = torch.randn(weight.shape[1], device=weight.device, generator=generator)
+        for _ in range(POWER_ITERATIONS):
+            v = F.normalize(weight.T @ (weight @ v), dim=0)
+        norms.append((weight @ v).norm())
+    norms = torch.stack(norms)
+    return {
+        "weight_spectral_max": norms.max().item(),
+        "weight_spectral_mean": norms.mean().item(),
+    }
+
+
 def build_scheduler(
     optimizer: torch.optim.Optimizer, num_steps: int, warmup_share: float
 ) -> torch.optim.lr_scheduler.LRScheduler:
@@ -351,15 +433,21 @@ def micro_batch_gradient(
 
 def train_step(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizers: list[torch.optim.Optimizer],
     graphs: Iterator[list],
     batch_size: int,
     memory_gib: float,
     max_grad_norm: float,
     device: torch.device,
     with_metrics: bool,
-) -> tuple[list[dict[str, float]], dict[str, float], list[tuple[int, float]], float]:
-    """One optimizer step on the next graphs of this process from `graphs` (see prior_graphs), its share of the `batch_size` graphs of the step over all processes, in micro-batches of as many graphs as fit in `memory_gib` (see micro_batch_size).
+) -> tuple[
+    list[dict[str, float]],
+    dict[str, float],
+    list[tuple[int, float]],
+    dict[str, float],
+    float,
+]:
+    """One step of the `optimizers` (see build_optimizers) on the next graphs of this process from `graphs` (see prior_graphs), its share of the `batch_size` graphs of the step over all processes, in micro-batches of as many graphs as fit in `memory_gib` (see micro_batch_size).
 
     The gradient of each micro-batch is computed on its own (see micro_batch_gradient), and
     the gradients are summed over the micro-batches and over the processes, so the step is
@@ -369,8 +457,9 @@ def train_step(
     norm is not finite, so that the parameters stay finite.
     Return the metrics of the graphs of this process by task and the size and gradient norm
     of each micro-batch of this process, both empty without `with_metrics`, as they cost
-    about a tenth of the step, the gradient norms before clipping, and the seconds spent
-    waiting for the graphs by the process that waited the longest, as all processes wait for it.
+    about a tenth of the step, the gradient norms before clipping, the update and weight
+    statistics (see update_stats), and the seconds spent waiting for the graphs by the
+    process that waited the longest, as all processes wait for it.
     """
     model.train()
     metrics, micro_grad_norms = defaultdict(list), []
@@ -384,7 +473,8 @@ def train_step(
     )
     while pending:
         micro_batch = pending.popleft()
-        optimizer.zero_grad()
+        for optimizer in optimizers:
+            optimizer.zero_grad()
         try:
             outputs = micro_batch_gradient(model, micro_batch, batch_size, device)
         except torch.OutOfMemoryError:
@@ -420,12 +510,15 @@ def train_step(
     grad_norms["grad_norm"] = nn.utils.clip_grad_norm_(
         model.parameters(), max_grad_norm
     ).item()
+    previous = [flat_parameters(optimizer) for optimizer in optimizers]
     if math.isfinite(grad_norms["grad_norm"]):
-        optimizer.step()
+        for optimizer in optimizers:
+            optimizer.step()
     else:
         logger.warning(f"skipped a step with gradient norm {grad_norms['grad_norm']}")
+    updates = update_stats(optimizers, previous)
     generation_seconds = distributed.max_over_processes(generation_seconds)
-    return metrics, grad_norms, micro_grad_norms, generation_seconds
+    return metrics, grad_norms, micro_grad_norms, updates, generation_seconds
 
 
 def summarize_gradients(
@@ -494,12 +587,12 @@ def stage2_config(config: dict[str, object]) -> dict[str, object]:
 def save_checkpoint(
     path: Path,
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    optimizers: list[torch.optim.Optimizer],
+    schedulers: list[torch.optim.lr_scheduler.LRScheduler],
     step: int,
     stage: int,
 ) -> None:
-    """Save the states of the model, the optimizer and the scheduler with the `step` and the `stage` index at `path`, on the main process.
+    """Save the states of the model, the optimizers and the schedulers with the `step` and the `stage` index at `path`, on the main process.
 
     The checkpoint is written to a temporary file first and then moved into place, so that
     a crash during the save leaves the previous checkpoint.
@@ -507,8 +600,8 @@ def save_checkpoint(
     if distributed.is_main():
         checkpoint = {
             "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
+            "optimizers": [optimizer.state_dict() for optimizer in optimizers],
+            "schedulers": [scheduler.state_dict() for scheduler in schedulers],
             "step": step,
             "stage": stage,
         }
@@ -527,16 +620,18 @@ def train_stage(
     stage: int,
     checkpoint: dict[str, object] | None = None,
 ) -> int:
-    """Train the model on the prior of the `config` for its [train] num_steps, with a fresh optimizer and schedule from its [optimizer] settings.
+    """Train the model on the prior of the `config` for its [train] num_steps, with fresh optimizers and schedules from its [optimizer] settings (see build_optimizers).
 
     The steps count on from `first_step`, so the logs and records of successive stages
     follow each other. With a `checkpoint` of this stage (see save_checkpoint), the
-    optimizer and the scheduler take its states and the training continues from its step.
+    optimizers and the schedulers take its states and the training continues from its step.
     The prior workers are seeded with `seed` (see prior_graphs). Every eval_interval steps,
     the model is evaluated on the validation sets, shared over the processes, the processes
     are put back in sync (see distributed.sync_parameters) and the model is saved. Every
     checkpoint_interval steps, and at the end of the stage, a checkpoint is saved. The train
-    metrics and micro-batch gradient norms are gathered over the processes. Return the last step.
+    metrics and micro-batch gradient norms are gathered over the processes. Every
+    log_interval steps, the mean train metrics, gradient, update, weight and timing
+    statistics are logged and appended to train.jsonl. Return the last step.
     """
     data_config, optimizer_config, train_config = (
         config["data"],
@@ -544,18 +639,19 @@ def train_stage(
         config["train"],
     )
     model.node_encoder.checkpoint_blocks = train_config["checkpoint_encoder"]
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=optimizer_config["learning_rate"],
-        weight_decay=optimizer_config["weight_decay"],
-    )
-    scheduler = build_scheduler(
-        optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
-    )
+    optimizers = build_optimizers(model, optimizer_config)
+    schedulers = [
+        build_scheduler(
+            optimizer, train_config["num_steps"], optimizer_config["warmup_share"]
+        )
+        for optimizer in optimizers
+    ]
     start_step = first_step
     if checkpoint is not None:
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        scheduler.load_state_dict(checkpoint["scheduler"])
+        for optimizer, state in zip(optimizers, checkpoint["optimizers"], strict=True):
+            optimizer.load_state_dict(state)
+        for scheduler, state in zip(schedulers, checkpoint["schedulers"], strict=True):
+            scheduler.load_state_dict(state)
         start_step = checkpoint["step"]
     last_step = first_step + train_config["num_steps"]
     world_size, rank = distributed.world_size(), distributed.rank()
@@ -573,17 +669,17 @@ def train_stage(
     checkpoint_path = run_dir / "checkpoint.pt"
     records_path = run_dir / "eval.jsonl"
     interval_metrics = defaultdict(list)
-    interval_grad_norms, interval_micro_grad_norms = [], []
+    interval_grad_norms, interval_micro_grad_norms, interval_updates = [], [], []
     interval_seconds, interval_generation_seconds = 0.0, 0.0
     torch.cuda.reset_peak_memory_stats()
 
     step = start_step
     for step in range(start_step + 1, last_step + 1):
-        lr = scheduler.get_last_lr()[0]
+        lr = schedulers[0].get_last_lr()[0]
         start = time.perf_counter()
-        metrics, grad_norms, micro_grad_norms, generation_seconds = train_step(
+        metrics, grad_norms, micro_grad_norms, updates, generation_seconds = train_step(
             model,
-            optimizer,
+            optimizers,
             train_graphs,
             train_config["batch_size"],
             train_config["micro_batch_gib"],
@@ -593,7 +689,8 @@ def train_stage(
         )
         metrics = distributed.gather_lists(metrics)
         micro_grad_norms = distributed.gather(micro_grad_norms)
-        scheduler.step()
+        for scheduler in schedulers:
+            scheduler.step()
         seconds = time.perf_counter() - start
         logger.info(
             f"step {step}  {format_task_metrics(metrics)}  lr {lr:.2e}  "
@@ -603,29 +700,47 @@ def train_stage(
             interval_metrics[task] += task_metrics
         interval_grad_norms.append(grad_norms)
         interval_micro_grad_norms += micro_grad_norms
+        interval_updates.append(updates)
         interval_seconds += seconds
         interval_generation_seconds += generation_seconds
         if step % train_config["log_interval"] == 0:
-            logger.info(f"steps {step - train_config['log_interval'] + 1}-{step}")
-            for task, task_metrics in interval_metrics.items():
-                logger.info(
-                    f"  train {task}: {format_metrics(mean_metrics(task_metrics))}"
-                )
-            logger.info(
-                f"  gradients: {format_metrics(summarize_gradients(interval_grad_norms, optimizer_config['max_grad_norm']))}"
-            )
-            logger.info(
-                f"  gradient noise: {format_metrics(gradient_noise(interval_grad_norms, interval_micro_grad_norms, train_config['batch_size']))}"
-            )
-            timing = {
-                "seconds_per_step": interval_seconds / train_config["log_interval"],
-                "prior_seconds_per_step": interval_generation_seconds
-                / train_config["log_interval"],
-                "gpu_gib_max": torch.cuda.max_memory_allocated() / 2**30,
+            summary = {
+                "step": step,
+                "train": {
+                    task: mean_metrics(task_metrics)
+                    for task, task_metrics in interval_metrics.items()
+                },
+                "gradients": summarize_gradients(
+                    interval_grad_norms, optimizer_config["max_grad_norm"]
+                ),
+                "gradient noise": gradient_noise(
+                    interval_grad_norms,
+                    interval_micro_grad_norms,
+                    train_config["batch_size"],
+                ),
+                "updates": mean_metrics(interval_updates),
+                "weights": spectral_norms(hidden_weights(model)),
+                "timing": {
+                    "seconds_per_step": interval_seconds / train_config["log_interval"],
+                    "prior_seconds_per_step": interval_generation_seconds
+                    / train_config["log_interval"],
+                    "gpu_gib_max": torch.cuda.max_memory_allocated() / 2**30,
+                },
             }
-            logger.info(f"  timing: {format_metrics(timing)}")
+            logger.info(f"steps {step - train_config['log_interval'] + 1}-{step}")
+            for task, task_metrics in summary["train"].items():
+                logger.info(f"  train {task}: {format_metrics(task_metrics)}")
+            for name in ("gradients", "gradient noise", "updates", "weights", "timing"):
+                logger.info(f"  {name}: {format_metrics(summary[name])}")
+            if distributed.is_main():
+                with open(run_dir / "train.jsonl", "a") as file:
+                    file.write(json.dumps(summary) + "\n")
             interval_metrics = defaultdict(list)
-            interval_grad_norms, interval_micro_grad_norms = [], []
+            interval_grad_norms, interval_micro_grad_norms, interval_updates = (
+                [],
+                [],
+                [],
+            )
             interval_seconds, interval_generation_seconds = 0.0, 0.0
             torch.cuda.reset_peak_memory_stats()
         if step % train_config["eval_interval"] == 0:
@@ -640,8 +755,8 @@ def train_stage(
             if distributed.is_main():
                 torch.save(model.state_dict(), run_dir / "graph_fm_latest.pt")
         if step % train_config["checkpoint_interval"] == 0:
-            save_checkpoint(checkpoint_path, model, optimizer, scheduler, step, stage)
-    save_checkpoint(checkpoint_path, model, optimizer, scheduler, step, stage)
+            save_checkpoint(checkpoint_path, model, optimizers, schedulers, step, stage)
+    save_checkpoint(checkpoint_path, model, optimizers, schedulers, step, stage)
     return step
 
 

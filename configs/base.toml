@@ -113,10 +113,11 @@ num_icl_blocks = 12
 num_bins = 1000
 
 [optimizer]
-learning_rate = 2e-4
-weight_decay = 0.0
+muon = true
+learning_rate = 4e-4
+weight_decay = 0.01
 warmup_share = 0.02
-max_grad_norm = 1.0
+max_grad_norm = 10.0
 
 [train]
 seed = 0
