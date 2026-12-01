@@ -31,9 +31,9 @@ class TargetEmbedding(nn.Module):
         self.value_embedding = nn.Linear(1, embed_dim)
 
     def forward(self, y_train: torch.Tensor) -> torch.Tensor:
-        """Embed the targets `y_train` (num_train,) into (num_train, embed_dim)."""
+        """Embed the targets `y_train` (...) into (..., embed_dim)."""
         if y_train.is_floating_point():
-            return self.value_embedding(y_train[:, None])
+            return self.value_embedding(y_train[..., None])
         return self.class_embedding(y_train)
 
 
@@ -78,16 +78,16 @@ class CellEmbedding(nn.Module):
         self.target_embedding = TargetEmbedding(embed_dim, max_classes)
 
     def forward(self, x: torch.Tensor, y_train: torch.Tensor) -> torch.Tensor:
-        """Embed the cells of the node features `x` (num_nodes, num_features), where the first nodes are the train nodes with targets `y_train` (num_train,).
+        """Embed the cells of the node features `x` (num_graphs, num_nodes, num_features), where the first nodes of each graph are its train nodes with targets `y_train` (num_graphs, num_train).
 
-        Return the cell embeddings, of shape (num_nodes, num_features, embed_dim).
+        Return the cell embeddings, of shape (num_graphs, num_nodes, num_features, embed_dim).
         """
         embeddings = self.value_embedding(x.nan_to_num()[..., None])
         embeddings = torch.where(
             x.isnan()[..., None], self.missing_embedding, embeddings
         )
-        num_train = len(y_train)
-        embeddings[:num_train] += self.target_embedding(y_train)[:, None]
+        num_train = y_train.shape[1]
+        embeddings[:, :num_train] += self.target_embedding(y_train)[:, :, None]
         return embeddings
 
 
@@ -194,10 +194,14 @@ class FeatureBlock(nn.Module):
     def forward(
         self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """Update the cells of the node tokens (num_nodes, num_cls_tokens + num_features, embed_dim), whose first `num_train` nodes are train nodes."""
-        cls_tokens, cells = tokens.tensor_split([self.num_cls_tokens], dim=1)
-        cells = self.block(cells.transpose(0, 1), num_train).transpose(0, 1)
-        return torch.cat([cls_tokens, cells], dim=1)
+        """Update the cells of the node tokens (num_graphs, num_nodes, num_cls_tokens + num_features, embed_dim), whose first `num_train` nodes of each graph are train nodes."""
+        cls_tokens, cells = tokens.tensor_split([self.num_cls_tokens], dim=2)
+        num_graphs, num_nodes, num_features, embed_dim = cells.shape
+        sets = cells.transpose(1, 2).reshape(-1, num_nodes, embed_dim)
+        cells = self.block(sets, num_train).view(
+            num_graphs, num_features, num_nodes, embed_dim
+        )
+        return torch.cat([cls_tokens, cells.transpose(1, 2)], dim=2)
 
 
 class NodeBlock(nn.Module):
@@ -210,8 +214,11 @@ class NodeBlock(nn.Module):
     def forward(
         self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """Update the node tokens (num_nodes, num_tokens, embed_dim)."""
-        return map_node_chunks(lambda chunk: self.block(chunk, chunk), tokens)
+        """Update the node tokens (num_graphs, num_nodes, num_tokens, embed_dim)."""
+        nodes = tokens.flatten(0, 1)
+        return map_node_chunks(lambda chunk: self.block(chunk, chunk), nodes).view(
+            tokens.shape
+        )
 
 
 class NeighborAttentionBlock(nn.Module):
@@ -256,14 +263,17 @@ class NeighborAttentionBlock(nn.Module):
     def forward(
         self, tokens: torch.Tensor, num_train: int, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """Update the node tokens (num_nodes, num_tokens, embed_dim) by attention of each target node to its source nodes in `edge_index` (2, num_edges).
+        """Update the node tokens (num_graphs, num_nodes, num_tokens, embed_dim) by attention of each target node to its source nodes in `edge_index` (2, num_edges), which numbers the nodes of all graphs in order.
 
         Return the updated node tokens, of the same shape.
         """
-        if not self.cls_only:
-            return self.attend(tokens, edge_index)
-        cls_tokens, cells = tokens.tensor_split([self.num_cls_tokens], dim=1)
-        return torch.cat([self.attend(cls_tokens, edge_index), cells], dim=1)
+        nodes = tokens.flatten(0, 1)
+        if self.cls_only:
+            cls_tokens, cells = nodes.tensor_split([self.num_cls_tokens], dim=1)
+            nodes = torch.cat([self.attend(cls_tokens, edge_index), cells], dim=1)
+        else:
+            nodes = self.attend(nodes, edge_index)
+        return nodes.view(tokens.shape)
 
     def attend(self, tokens: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
         """Update all the node tokens (num_nodes, num_tokens, embed_dim) over the edges `edge_index` (2, num_edges)."""
@@ -355,27 +365,28 @@ class NodeEncoder(nn.Module):
         )
 
     def add_feature_ids(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Add a feature ID to all cell embeddings (num_nodes, num_features, embed_dim) of each feature.
+        """Add a feature ID to all cell embeddings (num_graphs, num_nodes, num_features, embed_dim) of each feature of each graph.
 
         The IDs are drawn again at each forward pass, no feature order dependency.
         A learnable projection maps them into the embedding space.
         """
         feature_ids = torch.randn(
-            embeddings.shape[1],
+            embeddings.shape[0],
+            embeddings.shape[2],
             self.feature_id_projection.in_features,
             device=embeddings.device,
         )
-        return embeddings + self.feature_id_projection(feature_ids)
+        return embeddings + self.feature_id_projection(feature_ids)[:, None]
 
     def forward(
         self, embeddings: torch.Tensor, num_train: int, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """Turn the cell embeddings (num_nodes, num_features, embed_dim), whose first `num_train` nodes are train nodes, into node embeddings with the edges `edge_index` (2, num_edges).
+        """Turn the cell embeddings (num_graphs, num_nodes, num_features, embed_dim), whose first `num_train` nodes of each graph are train nodes, into node embeddings with the edges `edge_index` (2, num_edges) over the nodes of all graphs in order.
 
-        Return the node embeddings, of shape (num_nodes, num_cls_tokens * embed_dim).
+        Return the node embeddings, of shape (num_graphs, num_nodes, num_cls_tokens * embed_dim).
         """
-        cls_tokens = self.cls_tokens.expand(len(embeddings), -1, -1)
-        tokens = torch.cat([cls_tokens, self.add_feature_ids(embeddings)], dim=1)
+        cls_tokens = self.cls_tokens.expand(*embeddings.shape[:2], -1, -1)
+        tokens = torch.cat([cls_tokens, self.add_feature_ids(embeddings)], dim=2)
         for block in self.blocks:
             if self.checkpoint_blocks and torch.is_grad_enabled():
                 tokens = checkpoint(
@@ -383,7 +394,7 @@ class NodeEncoder(nn.Module):
                 )
             else:
                 tokens = block(tokens, num_train, edge_index)
-        return self.norm(tokens[:, : len(self.cls_tokens)]).flatten(1)
+        return self.norm(tokens[:, :, : len(self.cls_tokens)]).flatten(2)
 
 
 class InContextLearner(nn.Module):
@@ -425,30 +436,34 @@ class InContextLearner(nn.Module):
         edge_index: torch.Tensor | None = None,
         neighbor_blocks: Sequence[nn.Module] = (),
     ) -> torch.Tensor:
-        """Predict the test items from the item embeddings (num_items, embed_dim), where the first items are the train items with targets `y_train` (num_train,).
+        """Predict the test items from the item embeddings (num_graphs, num_items, embed_dim), where the first items of each graph are its train items with targets `y_train` (num_graphs, num_train).
 
-        When the items are nodes with edges `edge_index` (2, num_edges), the
-        `neighbor_blocks` (NeighborAttentionBlock) update the items over the edges, spaced
-        evenly between the transformer blocks. Return the logits of the test items over the
-        classes (num_test, max_classes), or over the bins (num_test, num_bins) for a
-        regression target.
+        When the items are nodes with edges `edge_index` (2, num_edges) over the nodes of all
+        graphs in order, the `neighbor_blocks` (NeighborAttentionBlock) update the items over
+        the edges, spaced evenly between the transformer blocks. Return the logits of the test
+        items over the classes (num_graphs, num_test, max_classes), or over the bins
+        (num_graphs, num_test, num_bins) for a regression target.
         """
-        num_train = len(y_train)
+        num_train = y_train.shape[1]
         items = torch.cat(
-            [items[:num_train] + self.target_embedding(y_train), items[num_train:]]
+            [
+                items[:, :num_train] + self.target_embedding(y_train),
+                items[:, num_train:],
+            ],
+            dim=1,
         )
         spacing = len(self.blocks) // (len(neighbor_blocks) + 1)
         positions = {
             spacing * (i + 1): block for i, block in enumerate(neighbor_blocks)
         }
         for i, block in enumerate(self.blocks, 1):
-            items = block(items[None], items[None, :num_train])[0]
+            items = block(items, items[:, :num_train])
             if i in positions:
-                items = positions[i](items[:, None], num_train, edge_index)[:, 0]
-        logits = self.head(self.norm(items[num_train:]))
+                items = positions[i](items[:, :, None], num_train, edge_index)[:, :, 0]
+        logits = self.head(self.norm(items[:, num_train:]))
         if y_train.is_floating_point():
-            return logits[:, self.max_classes :]
-        return logits[:, : self.max_classes]
+            return logits[..., self.max_classes :]
+        return logits[..., : self.max_classes]
 
 
 class PairEncoder(nn.Module):
@@ -464,14 +479,13 @@ class PairEncoder(nn.Module):
         self.projection = nn.Linear(2 * embed_dim, embed_dim)
 
     def forward(self, nodes: torch.Tensor, pairs: torch.Tensor) -> torch.Tensor:
-        """Embed the `pairs` (2, num_pairs) of nodes with embeddings `nodes` (num_nodes, embed_dim).
+        """Embed the `pairs` (num_graphs, 2, num_pairs) of nodes of each graph with embeddings `nodes` (num_graphs, num_nodes, embed_dim).
 
-        Return the pair embeddings (num_pairs, embed_dim).
+        Return the pair embeddings (num_graphs, num_pairs, embed_dim).
         """
-        u, v = pairs
-        return self.projection(
-            torch.cat([nodes[u] * nodes[v], nodes[u] + nodes[v]], dim=1)
-        )
+        graphs = torch.arange(len(nodes), device=nodes.device)[:, None]
+        u, v = nodes[graphs, pairs[:, 0]], nodes[graphs, pairs[:, 1]]
+        return self.projection(torch.cat([u * v, u + v], dim=-1))
 
 
 class GraphFM(nn.Module):
@@ -525,27 +539,27 @@ class GraphFM(nn.Module):
     def encode_nodes(
         self, x: torch.Tensor, node_targets: torch.Tensor, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """The node embeddings (num_nodes, embed_dim) of the graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges), before the neighbor blocks.
+        """The node embeddings (num_graphs, num_nodes, embed_dim) of the graphs with node features `x` (num_graphs, num_nodes, num_features) and edges `edge_index` (2, num_edges), before the neighbor blocks.
 
-        The first nodes are the train nodes, with `node_targets` (num_train,). With no
-        targets, as in a link task, all nodes are observed.
+        The first nodes of each graph are its train nodes, with `node_targets`
+        (num_graphs, num_train). With no targets, as in a link task, all nodes are observed.
         """
-        num_observed = len(node_targets) or len(x)
+        num_observed = node_targets.shape[1] or x.shape[1]
         embeddings = self.cell_embedding(x, node_targets)
         return self.node_encoder(embeddings, num_observed, edge_index)
 
     def aggregate(
         self, nodes: torch.Tensor, num_observed: int, edge_index: torch.Tensor
     ) -> torch.Tensor:
-        """Update the node embeddings `nodes` (num_nodes, embed_dim) over the edges `edge_index` (2, num_edges) with the neighbor blocks."""
+        """Update the node embeddings `nodes` (num_graphs, num_nodes, embed_dim) over the edges `edge_index` (2, num_edges) with the neighbor blocks."""
         for block in self.neighbor_blocks:
-            nodes = block(nodes[:, None], num_observed, edge_index)[:, 0]
+            nodes = block(nodes[:, :, None], num_observed, edge_index)[:, :, 0]
         return nodes
 
     def pair_logits(
         self, nodes: torch.Tensor, y_train: torch.Tensor, pairs: torch.Tensor
     ) -> torch.Tensor:
-        """The logits over the two classes of the `pairs` (2, num_pairs) of nodes with embeddings `nodes`, after the first context pairs with labels `y_train` (num_train,), 1 for an edge."""
+        """The logits over the two classes of the `pairs` (num_graphs, 2, num_pairs) of nodes with embeddings `nodes` (num_graphs, num_nodes, embed_dim), after the first context pairs of each graph with labels `y_train` (num_graphs, num_train), 1 for an edge."""
         return self.in_context_learner(self.pair_encoder(nodes, pairs), y_train)
 
     def forward(
@@ -555,20 +569,25 @@ class GraphFM(nn.Module):
         edge_index: torch.Tensor,
         pairs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run the model on a graph with node features `x` (num_nodes, num_features) and edges `edge_index` (2, num_edges).
+        """Run the model on graphs of the same numbers of nodes and features, with node features `x` (num_graphs, num_nodes, num_features) and edges `edge_index` (2, num_edges) that number the nodes of all graphs in order.
 
-        For a node task, the first nodes are the train nodes, with targets `y_train`
-        (num_train,), and the logits of the test nodes are returned, over the classes or over
-        the regression bins (see InContextLearner). For a link task, `pairs` (2, num_pairs)
-        are node pairs, the first of which are the context pairs with labels `y_train`
-        (num_train,), 1 for an edge. No node has a target, all nodes are observed, and the
-        logits of the other pairs over the classes are returned.
+        For a node task, the first nodes of each graph are its train nodes, with targets
+        `y_train` (num_graphs, num_train), and the logits of the test nodes are returned, over
+        the classes or over the regression bins (see InContextLearner). For a link task,
+        `pairs` (num_graphs, 2, num_pairs) are node pairs of each graph, the first of which
+        are the context pairs with labels `y_train` (num_graphs, num_train), 1 for an edge. No
+        node has a target, all nodes are observed, and the logits of the other pairs over the
+        classes are returned.
+        One graph can be given without the graph dimension, and its logits come without it.
         """
+        if x.dim() == 2:
+            pairs = None if pairs is None else pairs[None]
+            return self(x[None], y_train[None], edge_index, pairs)[0]
         if pairs is None:
             nodes = self.encode_nodes(x, y_train, edge_index)
             return self.in_context_learner(
                 nodes, y_train, edge_index, self.neighbor_blocks
             )
-        nodes = self.encode_nodes(x, y_train[:0], edge_index)
-        nodes = self.aggregate(nodes, len(x), edge_index)
+        nodes = self.encode_nodes(x, y_train[:, :0], edge_index)
+        nodes = self.aggregate(nodes, x.shape[1], edge_index)
         return self.pair_logits(nodes, y_train, pairs)

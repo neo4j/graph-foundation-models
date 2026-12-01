@@ -100,10 +100,11 @@ def pair_scores(
     context: torch.Tensor,
     pairs: torch.Tensor,
 ) -> torch.Tensor:
-    """The link scores (num_pairs,) of the `pairs` (2, num_pairs), the log-odds of an edge given the `context` pairs (2, num_context) with labels `y_context`, in chunks of PAIR_CHUNK pairs."""
+    """The link scores (num_pairs,) of the `pairs` (2, num_pairs) of the one graph with node embeddings `nodes` (1, num_nodes, embed_dim), the log-odds of an edge given the `context` pairs (2, num_context) with labels `y_context`, in chunks of PAIR_CHUNK pairs."""
     scores = []
     for chunk in pairs.split(PAIR_CHUNK, dim=1):
-        logits = model.pair_logits(nodes, y_context, torch.cat([context, chunk], dim=1))
+        chunk_pairs = torch.cat([context, chunk], dim=1)[None]
+        logits = model.pair_logits(nodes, y_context[None], chunk_pairs)[0]
         scores.append(logits[:, 1] - logits[:, 0])
     return torch.cat(scores)
 
@@ -156,7 +157,9 @@ def evaluate(
                 pairs[:, num_train:],
             )
             nodes = model.aggregate(
-                model.encode_nodes(x, y_context[:0], edge_index), num_nodes, edge_index
+                model.encode_nodes(x[None], y_context[None, :0], edge_index),
+                num_nodes,
+                edge_index,
             )
             recalls, ndcgs = [], []
             for sources in test[0].unique().split(SOURCE_CHUNK):

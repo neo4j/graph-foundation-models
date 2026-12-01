@@ -15,9 +15,9 @@ def init() -> torch.device:
     Each process takes the GPU of its local rank, modulo the number of GPUs, as its current
     device, and binds the process group to it. With more processes than GPUs, several
     processes share each GPU, which runs their kernels side by side under the CUDA
-    Multi-Process Service (set NCCL_MULTI_RANK_GPU_ENABLE=1 for NCCL to accept that). Each
-    process may reserve its share of the GPU memory, less a margin for the CUDA contexts, so
-    that its allocator frees its cached blocks instead of starving the other processes.
+    Multi-Process Service (set NCCL_MULTI_RANK_GPU_ENABLE=1 for NCCL to accept that), and
+    each process may reserve its share of the GPU memory, less a margin for the CUDA
+    contexts, so that its allocator frees its cached blocks instead of starving the others.
     Without torchrun, there is one process on the GPU, or on the CPU without one. The timeout
     covers the data that the main process downloads or makes while the other processes wait.
     """
@@ -27,10 +27,9 @@ def init() -> torch.device:
         "cuda", int(os.environ["LOCAL_RANK"]) % torch.cuda.device_count()
     )
     torch.cuda.set_device(device)
-    ranks_per_device = max(
-        1, int(os.environ["WORLD_SIZE"]) // torch.cuda.device_count()
-    )
-    torch.cuda.set_per_process_memory_fraction(0.95 / ranks_per_device)
+    ranks_per_device = int(os.environ["WORLD_SIZE"]) // torch.cuda.device_count()
+    if ranks_per_device > 1:
+        torch.cuda.set_per_process_memory_fraction(0.95 / ranks_per_device)
     dist.init_process_group("nccl", timeout=timedelta(minutes=30), device_id=device)
     return device
 

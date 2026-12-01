@@ -1,3 +1,4 @@
+import copy
 import math
 import random
 from collections.abc import Callable
@@ -21,6 +22,7 @@ DISTANCE_BLOCK = 1024
 CANDIDATE_GROUPS = 1024
 SMALL_GROUP = 64
 MAX_REDRAWS = 20
+FEATURE_MARGIN = 4
 
 
 def sample_graph_settings(
@@ -734,32 +736,46 @@ def distance_two_negatives(
     )
 
 
+def sample_negatives(
+    edge_index: torch.Tensor, num_nodes: int, num_negatives: int
+) -> torch.Tensor:
+    """Exactly `num_negatives` distinct uniform non-edges (2, num_negatives), drawn in up to MAX_REDRAWS rounds.
+
+    Raise ValueError when the graph does not give that many non-edges.
+    """
+    negatives = torch.empty(2, 0, dtype=torch.long)
+    for _ in range(MAX_REDRAWS):
+        drawn = negative_sampling(edge_index, num_nodes, num_negatives).long()
+        negatives = torch.cat([negatives, drawn], dim=1).unique(dim=1)
+        if negatives.shape[1] >= num_negatives:
+            return negatives[:, torch.randperm(negatives.shape[1])[:num_negatives]]
+    raise ValueError(f"fewer than {num_negatives} non-edges")
+
+
 def sample_link_pairs(
     edge_index: torch.Tensor,
     num_nodes: int,
-    holdout_share: float,
-    context_share: float,
-    max_pairs: int | None,
+    num_held: int,
+    num_context: int,
     hard_share: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Hold out `holdout_share` of the undirected edges as positive pairs, and sample as many non-edges as negative pairs.
+    """Hold out `num_held` undirected edges as positive pairs, and sample as many non-edges as negative pairs.
 
-    Return the remaining edges (2, num_remaining) in both directions, the pairs (2, num_pairs),
-    their labels (num_pairs,) with 1 for an edge, and the number of context pairs, about
-    `context_share` of the pairs, which come first. The pairs alternate edge and non-edge, so
-    the context pairs and the test pairs both have both labels. At most `max_pairs` pairs are
-    made, and fewer when the graph has fewer edges or non-edges. The negatives are uniform
+    Return the remaining edges (2, num_remaining) in both directions, the pairs
+    (2, 2 * num_held), their labels (2 * num_held,) with 1 for an edge, and the number of
+    context pairs, 2 * `num_context`, which come first. The pairs alternate edge and non-edge,
+    so the context pairs and the test pairs both have both labels. The negatives are uniform
     non-edges, except a share `hard_share` of them, for random positives, which are at
     distance two from one of the nodes of their positive (see distance_two_negatives).
+    Raise ValueError when the graph has no more than `num_held` undirected edges, or not
+    enough non-edges.
     """
     source, target = edge_index[:, edge_index[0] < edge_index[1]]
-    num_held = max(2, round(holdout_share * len(source)))
-    if max_pairs is not None:
-        num_held = min(num_held, max_pairs // 2)
+    if len(source) <= num_held:
+        raise ValueError(f"no more than {num_held} undirected edges")
     order = torch.randperm(len(source))
     num_hard = round(hard_share * num_held)
-    uniform = negative_sampling(edge_index, num_nodes, num_held - num_hard).long()
-    num_held = num_hard + uniform.shape[1]
+    uniform = sample_negatives(edge_index, num_nodes, num_held - num_hard)
     held = order[:num_held]
     positives = torch.stack([source[held], target[held]])
     assignment = torch.randperm(num_held)
@@ -775,8 +791,17 @@ def sample_link_pairs(
     remaining = to_undirected(
         torch.stack([source[kept], target[kept]]), num_nodes=num_nodes
     )
-    num_context = min(max(1, round(context_share * num_held)), num_held - 1)
     return remaining, pairs, labels, 2 * num_context
+
+
+def link_pair_counts(
+    num_edges: int, holdout_share: float, context_share: float, max_pairs: int | None
+) -> tuple[int, int]:
+    """The number of held-out edges of a link task, `holdout_share` of its `num_edges` undirected edges but at most half of `max_pairs`, if any, and the number of context positives, `context_share` of them (see sample_link_pairs)."""
+    num_held = max(2, round(holdout_share * num_edges))
+    if max_pairs is not None:
+        num_held = min(num_held, max_pairs // 2)
+    return num_held, min(max(1, round(context_share * num_held)), num_held - 1)
 
 
 def perturb_edges(
@@ -802,6 +827,7 @@ def generate_graph(
     node_generator: NodeGenerator,
     graph_config: dict[str, object],
     num_nodes: int | None = None,
+    link_counts: tuple[int, int] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -817,8 +843,9 @@ def generate_graph(
     targets are dropped: `pairs` (2, num_pairs) are node pairs, the targets (num_pairs,) are 1
     for an edge and 0 for a non-edge, `num_train` is the number of context pairs, which come
     first, and the edge index has the remaining edges only (see sample_link_pairs). The
-    context share of the pairs is drawn like the train share of the nodes.
-    A graph with fewer than two edges stays a node task.
+    context share of the pairs is drawn like the train share of the nodes, or the numbers of
+    held-out edges and of context positives are given as `link_counts` (see link_pair_counts).
+    A link task on a graph with too few edges or non-edges raises ValueError.
     The edge index is perturbed last (see perturb_edges), after the SCM and after the link
     split: the nodes come from the true topology and the pairs are labeled by it, and the
     model sees a noisy view of it.
@@ -864,14 +891,16 @@ def generate_graph(
     x, y, _, num_train, node_settings = nodes
     pairs = None
     true_edge_index = edge_index
-    if settings["link"] and edge_index.shape[1] >= 4:
+    if settings["link"]:
+        if link_counts is None:
+            link_counts = link_pair_counts(
+                int((edge_index[0] < edge_index[1]).sum()),
+                settings["link_holdout"],
+                log_uniform(*node_generator.train_share_range),
+                settings["max_link_pairs"],
+            )
         edge_index, pairs, y, num_train = sample_link_pairs(
-            edge_index,
-            num_nodes,
-            settings["link_holdout"],
-            log_uniform(*node_generator.train_share_range),
-            settings["max_link_pairs"],
-            settings["hard_share"],
+            edge_index, num_nodes, *link_counts, settings["hard_share"]
         )
     edge_index = perturb_edges(
         edge_index, true_edge_index, num_nodes, settings["edge_noise"]
@@ -884,6 +913,92 @@ def generate_graph(
         num_train,
         {"nodes": node_settings, "graph": settings},
     )
+
+
+def sample_step_settings(
+    nodes_config: dict[str, object], graph_config: dict[str, object], seed: int
+) -> dict[str, object]:
+    """The settings shared by all graphs of one training step, drawn from `seed`, so that the step batches its graphs.
+
+    The number of nodes is log-uniform in [min_nodes, max_nodes] and the number of features
+    uniform in [min_features, max_features] of `nodes_config`, as for one graph (see
+    NodeGenerator), the train share is log-uniform in its train_share_range, and the task is
+    "links" with link_prob of `graph_config`, else "regression" with regression_prob, else
+    "classification". A link step holds out a number of edges that is its link_holdout share
+    of the edges of a graph with the step's number of nodes and a log-uniform average degree
+    in avg_degree_range, at most half of max_link_pairs and at most half of the edges of
+    the sparsest graph, and its train share of them are context positives (see
+    link_pair_counts); the numbers are in "link_counts". The number of train nodes, or of
+    context pairs, is in "num_train".
+    """
+    rng = random.Random(seed)
+
+    def log_uniform(low: float, high: float) -> float:
+        return math.exp(rng.uniform(math.log(low), math.log(high)))
+
+    num_nodes = round(log_uniform(nodes_config["min_nodes"], nodes_config["max_nodes"]))
+    train_share = log_uniform(*nodes_config["train_share_range"])
+    if rng.random() < graph_config["link_prob"]:
+        task = "links"
+    elif rng.random() < nodes_config["regression_prob"]:
+        task = "regression"
+    else:
+        task = "classification"
+    settings = {
+        "num_nodes": num_nodes,
+        "num_features": rng.randint(
+            nodes_config["min_features"], nodes_config["max_features"]
+        ),
+        "train_share": train_share,
+        "task": task,
+        "link_counts": None,
+        "num_train": round(num_nodes * train_share),
+    }
+    if task == "links":
+        min_degree, max_degree = graph_config["avg_degree_range"]
+        num_edges = round(num_nodes * log_uniform(min_degree, max_degree) / 2)
+        num_held, num_context = link_pair_counts(
+            num_edges,
+            log_uniform(*graph_config["link_holdout_range"]),
+            train_share,
+            graph_config["max_link_pairs"],
+        )
+        num_held = min(num_held, math.floor(num_nodes * min_degree / 4))
+        settings["link_counts"] = (num_held, min(num_context, num_held - 1))
+        settings["num_train"] = 2 * settings["link_counts"][1]
+    return settings
+
+
+def generate_step_graph(
+    node_generator: NodeGenerator,
+    graph_config: dict[str, object],
+    settings: dict[str, object],
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    int,
+    dict[str, object],
+]:
+    """Generate one graph with the `settings` of its training step (see sample_step_settings): its number of nodes and features, train share, task and link counts.
+
+    The graph is drawn with FEATURE_MARGIN more features than the step's number, since
+    constant features are dropped (see NodeGenerator.make_nodes), and its shuffled
+    features are cut to that number. Raise ValueError when it still has fewer.
+    """
+    num_features = settings["num_features"]
+    generator = copy.copy(node_generator)
+    generator.min_features = generator.max_features = num_features + FEATURE_MARGIN
+    generator.train_share_range = [settings["train_share"]] * 2
+    generator.regression_prob = float(settings["task"] == "regression")
+    graph_config = graph_config | {"link_prob": float(settings["task"] == "links")}
+    x, *rest = generate_graph(
+        generator, graph_config, settings["num_nodes"], settings["link_counts"]
+    )
+    if x.shape[1] < num_features:
+        raise ValueError(f"{x.shape[1]} features, fewer than {num_features}")
+    return (x[:, :num_features], *rest)
 
 
 if __name__ == "__main__":

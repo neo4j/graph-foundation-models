@@ -35,7 +35,7 @@ from evaluation.metrics import (
     standardize_targets,
     task_baselines,
 )
-from priors.generate_graph import generate_graph, sample_link_pairs
+from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
 
@@ -390,12 +390,11 @@ def _edge_split(
     """The graph `data` as a link task: `holdout_share` of its edges held out as pairs with as many non-edges, a share `hard_share` of them hard, `context_share` of the pairs as context pairs, at most `max_pairs` pairs (see sample_link_pairs)."""
     with distributed.fork_rng():
         torch.manual_seed(seed)
+        num_undirected = int((data.edge_index[0] < data.edge_index[1]).sum())
         edge_index, pairs, y, num_train = sample_link_pairs(
             data.edge_index,
             len(data.x),
-            holdout_share,
-            context_share,
-            max_pairs,
+            *link_pair_counts(num_undirected, holdout_share, context_share, max_pairs),
             hard_share,
         )
     x = standardize(reduce_features(data.x, len(data.x)), len(data.x))

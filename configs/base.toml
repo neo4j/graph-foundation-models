@@ -1,11 +1,11 @@
 [data.nodes]
-min_nodes = 128
+min_nodes = 2048
 max_nodes = 2048
 min_features = 2
 max_features = 100
 max_classes = 10
 regression_prob = 0.3
-train_share_range = [0.1, 0.8]
+train_share_range = [0.05, 0.8]
 contiguous_features_prob = 0.5
 sorted_features_prob = 0.5
 duplicate_features_prob = 0.1
@@ -121,22 +121,25 @@ max_grad_norm = 1.0
 [train]
 seed = 0
 num_steps = 100000
-num_workers = 3
+num_workers = 12
 batch_size = 64
+micro_batch_gib = 60.0
 eval_interval = 1000
 log_interval = 100
 checkpoint_interval = 5000
 checkpoint_encoder = false
 
 # Stage 2 trains after stage 1 with a fresh optimizer. Its settings replace the settings
-# of the same names in [data.nodes], [optimizer] and [train].
+# of the same names in [data.nodes], [optimizer] and [train]. The graphs of a training step
+# share their number of nodes, log-uniform in [min_nodes, max_nodes], their number of
+# features and their train share, so that the step batches them (see train.train_step).
 [stage2.nodes]
-min_nodes = 1024
+min_nodes = 256
 max_nodes = 20480
-train_share_range = [0.2, 0.8]
+train_share_range = [0.05, 0.8]
 
 [stage2.optimizer]
-learning_rate = 2.5e-5
+learning_rate = 1e-4
 
 [stage2.train]
 num_steps = 15000
