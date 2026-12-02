@@ -121,7 +121,7 @@ max_grad_norm = 10.0
 
 [train]
 seed = 0
-num_steps = 100000
+num_steps = 500000
 num_workers = 12
 batch_size = 64
 micro_batch_gib = 60.0
@@ -144,6 +144,6 @@ train_share_range = [0.05, 0.8]
 learning_rate = 1e-4
 
 [stage2.train]
-num_steps = 15000
+num_steps = 20000
 batch_size = 32
 checkpoint_encoder = true
