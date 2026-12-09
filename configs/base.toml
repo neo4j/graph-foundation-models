@@ -141,7 +141,7 @@ max_nodes = 20480
 train_share_range = [0.05, 0.8]
 
 [stage2.optimizer]
-learning_rate = 1e-4
+learning_rate = 5e-5
 
 [stage2.train]
 num_steps = 20000
