@@ -63,7 +63,15 @@ PYG_DATASETS = {
 }
 VALIDATION_DATASETS = ("cora", "amazon computers")
 VALIDATION_SPLIT_DATASETS = ("minesweeper",)
-BASIC_DATASETS = ("amazon-ratings", "pubmed", "questions", "wiki-cs")
+BASIC_DATASETS = (
+    "amazon-ratings",
+    "pubmed",
+    "questions",
+    "wiki-cs",
+    "minesweeper",
+    "tolokers",
+    "roman-empire",
+)
 HETEROPHILIC_DATASETS = (
     "roman-empire",
     "amazon-ratings",
@@ -252,17 +260,25 @@ def load_prior_graphs(
 
 
 def ordered_graph(
-    name: str, data: Data, order: torch.Tensor, num_train: int, num_test: int
+    name: str,
+    data: Data,
+    order: torch.Tensor,
+    num_train: int,
+    num_test: int,
+    *,
+    raw_targets: bool = False,
 ) -> Graph:
     """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
 
     The edge index follows the order. The features are reduced (see reduce_features) and
-    standardized, and a regression target is standardized, with the train nodes.
+    standardized using the train nodes. Set raw_targets to retain the original target units.
     """
     new_ids = torch.empty_like(order)
     new_ids[order] = torch.arange(len(order))
     x = standardize(reduce_features(data.x[order], num_train), num_train)
-    y = standardize_targets(data.y[order], num_train)
+    y = data.y[order]
+    if not raw_targets:
+        y = standardize_targets(y, num_train)
     return name, x, y, new_ids[data.edge_index], None, num_train, num_test
 
 
@@ -361,7 +377,7 @@ def load_pyg_graphs(
     validation_share: float = 0.0,
     num_splits: int = NUM_RANDOM_SPLITS,
 ) -> list[Graph]:
-    """PyG graphs, with the first `num_splits` of the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split)."""
+    """PyG graphs, with the first `num_splits` of the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split). On random Questions splits, omit the first binary feature as in GraphPFN."""
     graphs = []
     for name in names:
         data = _pyg_data(name)
@@ -371,6 +387,8 @@ def load_pyg_graphs(
                 for i in range(min(num_splits, data.train_mask.shape[1]))
             ]
         else:
+            if name == "questions":
+                data.x = data.x[:, 1:]
             splits = [
                 _stratified_split(name, data, seed, train_share, validation_share)
                 for seed in range(num_splits)
@@ -540,11 +558,17 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
 
 @torch.no_grad()
 def evaluate(
-    model: nn.Module, graphs: list[Graph], device: torch.device, seed: int = 0
+    model: nn.Module,
+    graphs: list[Graph],
+    device: torch.device,
+    seed: int = 0,
+    *,
+    raw_targets: bool = False,
 ) -> list[dict[str, object]]:
     """The record of the model on each graph. A graph that runs out of GPU memory is skipped with a warning.
 
     The feature IDs are drawn with a fixed seed, so the results of different steps can be compared.
+    For raw regression targets, standardize with the context labels and also report RMSE in original units.
     The random state of training does not change.
     """
     model.eval()
@@ -553,6 +577,9 @@ def evaluate(
         torch.manual_seed(seed)
         for graph in graphs:
             group, x, y, edge_index, pairs, num_train, num_test = graph
+            if raw_targets:
+                target_std = y[:num_train].std().item()
+                y = standardize_targets(y, num_train)
             if pairs is not None:
                 pairs = pairs.to(device)
             try:
@@ -566,5 +593,7 @@ def evaluate(
             metrics = model_metrics(
                 logits[:num_test], y[: num_train + num_test], num_train, model.bins
             )
+            if raw_targets:
+                metrics["rmse_raw"] = metrics["rmse"] * target_std
             records.append(graph_record(graph, metrics))
     return records

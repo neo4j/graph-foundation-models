@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from evaluation import graphs, ranking
+from evaluation import graphs, ranking, regression
 from evaluation.metrics import log_evaluation, num_classes
 from model.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
@@ -37,6 +37,21 @@ SUITES = {
         graphs.load_pyg_graphs,
         graphs.evaluate,
     ),
+    "basic_high": (
+        ("pubmed", "wiki-cs"),
+        partial(graphs.load_pyg_graphs, train_share=0.5, validation_share=0.25),
+        graphs.evaluate,
+    ),
+    "jia_benson": (
+        regression.JIA_BENSON_DATASETS,
+        regression.load_jia_benson,
+        graphs.evaluate,
+    ),
+    "bgnn": (
+        regression.BGNN_DATASETS,
+        regression.load_bgnn,
+        partial(graphs.evaluate, raw_targets=True),
+    ),
     "links": (
         graphs.LINK_DATASETS,
         partial(graphs.load_link_graphs, **graphs.BENCHMARK_LINK_SPLIT),
@@ -63,6 +78,11 @@ def load_splits(
     A dataset whose files are missing, such as a ranking dataset that is not in place,
     gives no splits, with a warning from the main process.
     """
+    if name == "roman-empire" and max_classes < 18:
+        logger.info(
+            f"{name}: 18 classes exceed the model limit of {max_classes}, skipped"
+        )
+        return []
     try:
         data = load([name])
     except FileNotFoundError as error:
