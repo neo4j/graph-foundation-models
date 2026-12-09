@@ -35,6 +35,7 @@ from evaluation.metrics import (
     standardize_targets,
     task_baselines,
 )
+from inference.ensemble import predict
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
@@ -539,31 +540,40 @@ def baseline_records(graphs: list[Graph]) -> dict[str, list[dict[str, object]]]:
 
 @torch.no_grad()
 def evaluate(
-    model: nn.Module, graphs: list[Graph], device: torch.device, seed: int = 0
+    model: nn.Module,
+    graphs: list[Graph],
+    device: torch.device,
+    seed: int = 0,
+    num_estimators: int = 1,
 ) -> list[dict[str, object]]:
     """The record of the model on each graph. A graph that runs out of GPU memory is skipped with a warning.
 
-    The feature IDs are drawn with a fixed seed, so the results of different steps can be compared.
+    With `num_estimators == 1`, runs one forward pass per graph on the supplied features.
+    With `num_estimators > 1`, runs ensembled inference through `inference.ensemble.predict`.
     The random state of training does not change.
     """
     model.eval()
     records = []
-    with distributed.fork_rng():
-        torch.manual_seed(seed)
-        for graph in graphs:
-            group, x, y, edge_index, pairs, num_train, num_test = graph
-            if pairs is not None:
-                pairs = pairs.to(device)
-            try:
-                logits = model(
-                    x.to(device), y[:num_train].to(device), edge_index.to(device), pairs
-                )
-            except torch.OutOfMemoryError:
-                logger.warning(f"{group}: out of GPU memory, skipped")
-                torch.cuda.empty_cache()
-                continue
-            metrics = model_metrics(
-                logits[:num_test], y[: num_train + num_test], num_train, model.bins
+    for graph in graphs:
+        group, x, y, edge_index, pairs, num_train, num_test = graph
+        try:
+            logits = predict(
+                model,
+                x,
+                y[:num_train],
+                edge_index,
+                pairs,
+                num_test,
+                device,
+                num_estimators=num_estimators,
+                seed=seed,
             )
-            records.append(graph_record(graph, metrics))
+        except torch.OutOfMemoryError:
+            logger.warning(f"{group}: out of GPU memory, skipped")
+            torch.cuda.empty_cache()
+            continue
+        metrics = model_metrics(
+            logits, y[: num_train + num_test], num_train, model.bins
+        )
+        records.append(graph_record(graph, metrics))
     return records

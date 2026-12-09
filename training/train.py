@@ -295,7 +295,7 @@ def build_optimizers(
 ) -> list[torch.optim.Optimizer]:
     """The optimizers of the model with the learning_rate and weight_decay of `optimizer_config`: AdamW for all parameters, or with `muon`, Muon for the hidden weights (see hidden_weights) and AdamW for the other parameters.
 
-    Muon (see training.muon) scales its update to the RMS of an AdamW update, 
+    Muon (see training.muon) scales its update to the RMS of an AdamW update,
     so both share the learning rate. With Muon, weight decay applies to matrices
     only, not to biases and scale coefficients.
     """
@@ -869,5 +869,11 @@ if __name__ == "__main__":
         )
         if distributed.is_main():
             torch.save(model.state_dict(), run_dir / f"graph_fm_{name}.pt")
-        benchmark(model, device, run_dir / "benchmark.jsonl", step)
+        benchmark(
+            model,
+            device,
+            run_dir / "benchmark.jsonl",
+            step,
+            num_estimators=config.get("inference", {}).get("num_estimators", 1),
+        )
     distributed.destroy()

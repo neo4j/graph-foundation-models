@@ -20,6 +20,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 
+from inference.transforms import standardize_f64
 from model.graph_fm import RegressionBins
 
 
@@ -52,13 +53,8 @@ def standardize_targets(y: torch.Tensor, num_train: int) -> torch.Tensor:
 
 
 def standardize(x: torch.Tensor, num_train: int) -> torch.Tensor:
-    """Drop the features that are constant in the first `num_train` nodes, the train nodes, and scale the other features with the mean and std of the train values that are not missing."""
-    x_train = x[:num_train]
-    counts = x_train.isfinite().sum(dim=0)
-    mean = x_train.nan_to_num().sum(dim=0) / counts
-    std = ((x_train - mean).nan_to_num() ** 2).sum(dim=0).div(counts - 1).sqrt()
-    keep = std > 0
-    return (x[:, keep] - mean[keep]) / std[keep]
+    """Drop the features that are constant in the first `num_train` nodes, the train nodes, scale the other features in float64 with the mean and std of the finite train values, and clamp to [-100, 100]."""
+    return standardize_f64(x, num_train).float()
 
 
 def num_classes(y: torch.Tensor) -> int:
@@ -159,6 +155,7 @@ def model_metrics(
 
     Classification uses the class probabilities, regression the bin probabilities and their mean.
     """
+    logits = logits.to(bins.centers.device)
     y = y.to(logits.device)
     y_train, y_test = y[:num_train], y[num_train:]
     if y.is_floating_point():
@@ -210,17 +207,23 @@ def format_metrics(metrics: dict[str, float]) -> str:
 
 
 def log_evaluation(
-    name: str, model_name: str, step: int, records: list[dict[str, object]], path: Path
+    name: str,
+    model_name: str,
+    step: int,
+    records: list[dict[str, object]],
+    path: Path,
+    metadata: dict[str, object] | None = None,
 ) -> None:
     """Log the mean metrics of each group of the validation set `name`, and append the record of each graph to the JSON lines file `path`.
 
     A group whose graphs share no metric, such as the mean over classification and
-    regression graphs, is not logged.
+    regression graphs, is not logged. Optional `metadata` is merged into each JSON line.
     """
     for group, metrics in group_means(records).items():
         if metrics:
             logger.info(f"  {name} {group}: {format_metrics(metrics)}")
+    extra = metadata or {}
     with open(path, "a") as f:
         for record in records:
-            line = {"set": name, "model": model_name, "step": step, **record}
+            line = {"set": name, "model": model_name, "step": step, **extra, **record}
             f.write(json.dumps(line) + "\n")

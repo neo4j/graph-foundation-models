@@ -80,6 +80,7 @@ def benchmark(
     suites: list[str] = tuple(SUITES),
     datasets: list[str] | None = None,
     max_nodes: int | None = None,
+    num_estimators: int = 1,
 ) -> None:
     """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
@@ -87,27 +88,39 @@ def benchmark(
     with more classes than the model, or with more nodes than `max_nodes`, are skipped
     (see load_splits), and so is a dataset that runs out of GPU memory, with a warning.
     In a distributed run, the splits are shared over the processes, and the records are
-    gathered and logged on the main process.
+    gathered and logged on the main process. Every record logs `num_estimators`.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
         records, num_splits = [], 0
+        uses_ensemble = evaluate is graphs.evaluate
+        eval_kwargs = {"num_estimators": num_estimators} if uses_ensemble else {}
         for name in names:
             data = distributed.main_first(
                 partial(load_splits, load, name, max_classes, max_nodes)
             )
             logger.info(f"{suite} {name}: {len(data)} splits")
             try:
-                records += evaluate(model, distributed.shard(data, num_splits), device)
+                records += evaluate(
+                    model, distributed.shard(data, num_splits), device, **eval_kwargs
+                )
             except torch.OutOfMemoryError:
                 logger.warning(f"{suite} {name}: out of GPU memory, skipped")
                 torch.cuda.empty_cache()
             num_splits += len(data)
         records = distributed.gather(records)
         if records and distributed.is_main():
-            log_evaluation(suite, "graph_fm", step, records, records_path)
+            suite_estimators = num_estimators if uses_ensemble else 1
+            log_evaluation(
+                suite,
+                "graph_fm",
+                step,
+                records,
+                records_path,
+                metadata={"num_estimators": suite_estimators},
+            )
 
 
 if __name__ == "__main__":
@@ -140,25 +153,49 @@ if __name__ == "__main__":
         default=None,
         help="Skip the datasets with more nodes than this. Default: none skipped.",
     )
+    parser.add_argument(
+        "--num-estimators",
+        type=int,
+        default=None,
+        help="Number of estimators (1 for single-pass baseline). Default: [inference].num_estimators from config, or 1.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="JSONL path for benchmark records. Default: benchmark.jsonl next to --checkpoint.",
+    )
     args = parser.parse_args()
 
     device = distributed.init()
-    with open(BASE_CONFIG_PATH.parent / args.config, "rb") as f:
+    config_path = (
+        args.config
+        if args.config.is_absolute() or args.config.exists()
+        else BASE_CONFIG_PATH.parent / args.config
+    )
+    with open(config_path, "rb") as f:
         config = tomllib.load(f)
     logging.basicConfig(
         level=logging.INFO if distributed.is_main() else logging.WARNING,
         format="%(message)s",
         stream=sys.stdout,
     )
+    num_estimators = (
+        args.num_estimators
+        if args.num_estimators is not None
+        else config.get("inference", {}).get("num_estimators", 1)
+    )
     max_classes = config["data"]["nodes"]["max_classes"]
     model = GraphFM(max_classes=max_classes, **config["model"]).to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
+    records_path = args.output or args.checkpoint.with_name("benchmark.jsonl")
     benchmark(
         model,
         device,
-        args.checkpoint.with_name("benchmark.jsonl"),
+        records_path,
         suites=args.suites,
         datasets=args.datasets,
         max_nodes=args.max_nodes,
+        num_estimators=num_estimators,
     )
     distributed.destroy()
