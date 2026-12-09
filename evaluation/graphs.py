@@ -302,8 +302,9 @@ def _mask_split(
 
 def load_graphland_graphs(
     names: tuple[str, ...] = GRAPHLAND_DATASETS,
+    split: str = "RL",
 ) -> list[Graph]:
-    """GraphLand graphs with their RL split, a random stratified 10%/10%/80% train/validation/test split.
+    """GraphLand graphs with the official masks of the requested transductive split.
 
     The validation nodes and the nodes without a label stay in the graph but are not
     scored. Numeric features are raw, with the missing values set to the most frequent value
@@ -312,17 +313,17 @@ def load_graphland_graphs(
     """
     graphs = []
     for name in names:
-        data = _graphland_data(name)
+        data = _graphland_data(name, split)
         graphs.append(_mask_split(name, data, data.train_mask, data.test_mask))
     return graphs
 
 
-def _graphland_data(name: str) -> Data:
-    """The GraphLand graph `name` with its RL split masks and raw features (see load_graphland_graphs)."""
+def _graphland_data(name: str, split: str = "RL") -> Data:
+    """The GraphLand graph `name` with its requested split masks and raw features (see load_graphland_graphs)."""
     dataset = GraphLandDataset(
         GRAPHLAND_DIR,
         name,
-        split="RL",
+        split=split,
         numerical_features_transform=None,
         fraction_features_transform=None,
         categorical_features_transform=None,

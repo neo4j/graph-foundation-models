@@ -22,6 +22,11 @@ SUITES = {
         graphs.load_graphland_graphs,
         graphs.evaluate,
     ),
+    "graphland_rh": (
+        graphs.GRAPHLAND_DATASETS,
+        partial(graphs.load_graphland_graphs, split="RH"),
+        graphs.evaluate,
+    ),
     "basic": (
         graphs.BASIC_DATASETS,
         partial(graphs.load_pyg_graphs, train_share=0.1, validation_share=0.1),
@@ -140,6 +145,12 @@ if __name__ == "__main__":
         default=None,
         help="Skip the datasets with more nodes than this. Default: none skipped.",
     )
+    parser.add_argument(
+        "--step",
+        type=int,
+        default=0,
+        help="Training step of the supplied checkpoint, recorded with the results.",
+    )
     args = parser.parse_args()
 
     device = distributed.init()
@@ -157,6 +168,7 @@ if __name__ == "__main__":
         model,
         device,
         args.checkpoint.with_name("benchmark.jsonl"),
+        step=args.step,
         suites=args.suites,
         datasets=args.datasets,
         max_nodes=args.max_nodes,
