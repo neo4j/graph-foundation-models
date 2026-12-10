@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 from torch.utils.data import DataLoader, Dataset, Subset
 from torch_geometric.data import Data
@@ -39,6 +38,7 @@ from evaluation.metrics import (
 )
 from evaluation.timing import TOTAL, ForwardTimer
 from inference.ensemble import predict
+from inference.transforms import MAX_FEATURES, MAX_RAW_FEATURES, pca_features
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
@@ -86,8 +86,6 @@ HETEROPHILIC_DATASETS = (
 VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
 VALIDATION_GRAPHLAND_DATASETS = ("tolokers-2", "artnet-views")
 LINK_DATASETS = ("cora", "citeseer", "pubmed")
-MAX_FEATURES = 200
-PCA_DIMS = 64
 NUM_RANDOM_SPLITS = 10
 GRAPHLAND_DATASETS = (
     "tolokers-2",
@@ -99,6 +97,9 @@ GRAPHLAND_DATASETS = (
     "city-roads-L",
     "twitch-views",
     "artnet-views",
+    "hm-categories",
+    "pokec-regions",
+    "web-topics",
 )
 NUM_NEIGHBOR_HOPS = 2
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
@@ -274,12 +275,12 @@ def ordered_graph(
 ) -> Graph:
     """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
 
-    The edge index follows the order. The features are reduced (see reduce_features) and
-    standardized using the train nodes. Set raw_targets to retain the original target units.
+    The edge index follows the order. The features are prepared for inference (see
+    load_features) using the train nodes. Set raw_targets to retain the original target units.
     """
     new_ids = torch.empty_like(order)
     new_ids[order] = torch.arange(len(order))
-    x = standardize(reduce_features(data.x[order], num_train), num_train)
+    x = load_features(data.x[order], num_train)
     y = data.y[order]
     if not raw_targets:
         y = standardize_targets(y, num_train)
@@ -363,16 +364,15 @@ def _pyg_data(name: str) -> Data:
 
 
 def reduce_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
-    """The node features `x` (num_nodes, num_features) reduced to PCA_DIMS dimensions when there are more than MAX_FEATURES, twice as many as the prior has at most.
+    """The node features `x` (num_nodes, num_features) reduced to PCA_DIMS principal components fit on the first `num_train` nodes when there are more than MAX_FEATURES, twice as many as the prior has at most."""
+    return x if x.shape[1] <= MAX_FEATURES else pca_features(x, num_train)
 
-    The randomized PCA is fit on the first `num_train` nodes, the train nodes, so that no
-    statistic of the other nodes enters the features.
-    """
-    if x.shape[1] <= MAX_FEATURES:
+
+def load_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
+    """The node features `x` (num_nodes, num_features) for inference: reduced (reduce_features) and standardized over the first `num_train` nodes, except that more than MAX_FEATURES and at most MAX_RAW_FEATURES features are passed as loaded, for inference.ensemble.predict to reduce and standardize per member."""
+    if MAX_FEATURES < x.shape[1] <= MAX_RAW_FEATURES:
         return x
-    pca = PCA(PCA_DIMS, svd_solver="randomized", random_state=0)
-    pca.fit(x[:num_train].numpy())
-    return torch.from_numpy(pca.transform(x.numpy())).float()
+    return standardize(reduce_features(x, num_train), num_train)
 
 
 def load_pyg_graphs(
@@ -418,7 +418,7 @@ def _edge_split(
             *link_pair_counts(num_undirected, holdout_share, context_share, max_pairs),
             hard_share,
         )
-    x = standardize(reduce_features(data.x, len(data.x)), len(data.x))
+    x = load_features(data.x, len(data.x))
     return name, x, y, edge_index, pairs, num_train, len(y) - num_train
 
 
@@ -574,7 +574,8 @@ def evaluate(
     The feature IDs of each graph are drawn with `seed`, so the results of different steps
     can be compared, or with the index of the graph when `seed` is None, so that the splits
     of a dataset are runs with different seeds. The logits are the mean over the ensemble
-    of `num_estimators` (see inference.ensemble.predict), one forward pass for 1. For raw
+    of `num_estimators` (see inference.ensemble.predict), one forward pass for 1, or the
+    decoded output code for more classes than the model has class embeddings. For raw
     regression targets, standardize with the context labels and also report RMSE in
     original units. With `timing`, the record also has the seconds of the prediction, of
     the forward passes by module group (see ForwardTimer) and of the metrics, and the peak

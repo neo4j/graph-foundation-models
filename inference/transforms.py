@@ -1,8 +1,15 @@
+import math
 import warnings
 
 import numpy as np
 import torch
+from sklearn.decomposition import PCA
 from sklearn.preprocessing import PowerTransformer
+
+
+MAX_FEATURES = 200
+MAX_RAW_FEATURES = 500
+PCA_DIMS = 64
 
 
 def _masked_mean_std(
@@ -107,3 +114,67 @@ def apply_flip_sign(x: torch.Tensor, active_cols: list[int], seed: int) -> torch
     out = x.clone()
     out[:, active_cols] = out[:, active_cols] * signs
     return out
+
+
+def pca_features(x: torch.Tensor, num_fit: int) -> torch.Tensor:
+    """The PCA_DIMS principal components of the features `x` (num_rows, num_features), with the randomized PCA fit on the first `num_fit` rows so that no statistic of the other rows enters the features."""
+    pca = PCA(PCA_DIMS, svd_solver="randomized", random_state=0)
+    pca.fit(x[:num_fit].numpy())
+    return torch.from_numpy(pca.transform(x.numpy())).float()
+
+
+CODEBOOK_DRAWS = 50
+
+
+def min_columns(num_classes: int, alphabet: int) -> int:
+    """The fewest codebook columns for `num_classes` classes with `alphabet` symbols: enough symbols to tell the classes apart, and enough focus columns for every class to be alone once."""
+    return max(
+        math.ceil(math.log(num_classes, alphabet)),
+        math.ceil(num_classes / (alphabet - 1)),
+    )
+
+
+def draw_codebook(
+    num_classes: int, num_columns: int, alphabet: int, generator: torch.Generator
+) -> torch.Tensor:
+    """One random codebook (num_classes, num_columns) of symbols in [0, alphabet).
+
+    The first min(num_classes, num_columns) columns are focus columns: column c gives
+    class c symbol 0 alone and splits the other classes at random into `alphabet - 1`
+    equal groups. The remaining columns split all classes at random into `alphabet`
+    equal groups.
+    """
+    codebook = torch.zeros(num_classes, num_columns, dtype=torch.long)
+    classes = torch.arange(num_classes)
+    for column in range(num_columns):
+        if column < num_classes:
+            others = classes[classes != column]
+            members = others[torch.randperm(len(others), generator=generator)]
+            groups = torch.tensor_split(members, alphabet - 1)
+            first_symbol = 1
+        else:
+            members = classes[torch.randperm(num_classes, generator=generator)]
+            groups = torch.tensor_split(members, alphabet)
+            first_symbol = 0
+        for symbol, group in enumerate(groups, start=first_symbol):
+            codebook[group, column] = symbol
+    return codebook
+
+
+def separation(codebook: torch.Tensor) -> tuple[float, float]:
+    """The minimum and the mean, over pairs of classes, of the number of columns in which the two classes differ."""
+    differences = (codebook[:, None] != codebook[None]).sum(-1).float()
+    off_diagonal = differences[~torch.eye(len(codebook), dtype=torch.bool)]
+    return off_diagonal.min().item(), off_diagonal.mean().item()
+
+
+def codebook(
+    num_classes: int, num_columns: int, alphabet: int, seed: int
+) -> torch.Tensor:
+    """The best separated of CODEBOOK_DRAWS random codebooks drawn from `seed`: the largest minimum, then mean, number of columns in which two classes differ."""
+    generator = torch.Generator().manual_seed(seed)
+    draws = [
+        draw_codebook(num_classes, num_columns, alphabet, generator)
+        for _ in range(CODEBOOK_DRAWS)
+    ]
+    return max(draws, key=separation)

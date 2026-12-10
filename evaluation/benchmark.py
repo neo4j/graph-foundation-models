@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from evaluation import graphs, ranking, regression
-from evaluation.metrics import log_evaluation, num_classes
+from evaluation.metrics import log_evaluation
 from model.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
 from training import distributed
@@ -71,31 +71,20 @@ logger = logging.getLogger(__name__)
 def load_splits(
     load: Callable[[list[str]], list],
     name: str,
-    max_classes: int,
     max_nodes: int | None,
 ) -> list:
-    """The splits of the dataset `name` from its loader `load` that the model can take: at most `max_classes` classes and `max_nodes` nodes.
+    """The splits of the dataset `name` from its loader `load` with at most `max_nodes` nodes.
 
     A dataset whose files are missing, such as a ranking dataset that is not in place,
     gives no splits, with a warning from the main process.
     """
-    if name == "roman-empire" and max_classes < 18:
-        logger.info(
-            f"{name}: 18 classes exceed the model limit of {max_classes}, skipped"
-        )
-        return []
     try:
         data = load([name])
     except FileNotFoundError as error:
         if distributed.is_main():
             logger.warning(f"{name}: {error}, skipped")
         return []
-    return [
-        d
-        for d in data
-        if num_classes(d[2]) <= max_classes
-        and (max_nodes is None or len(d[1]) <= max_nodes)
-    ]
+    return [d for d in data if max_nodes is None or len(d[1]) <= max_nodes]
 
 
 def benchmark(
@@ -116,12 +105,11 @@ def benchmark(
     the index of the split as the seed for None (see graphs.evaluate), with the ensemble
     of `num_estimators` on the node and link tasks (see inference.ensemble.predict; the
     ranking suite runs one pass), and the records have the time of each prediction.
-    Graphs with more classes than the model, or with more nodes than `max_nodes`, are
-    skipped (see load_splits), and so is a dataset that runs out of GPU memory, with a
-    warning. In a distributed run, the splits are shared over the processes, and the
-    records are gathered and logged on the main process.
+    Graphs with more nodes than `max_nodes` are skipped (see load_splits), and so is a
+    dataset that runs out of GPU memory, with a warning. In a distributed run, the splits
+    are shared over the processes, and the records are gathered and logged on the main
+    process.
     """
-    max_classes = model.in_context_learner.max_classes
     for suite in suites:
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
@@ -131,9 +119,7 @@ def benchmark(
         )
         for name in names:
             start = time.perf_counter()
-            data = distributed.main_first(
-                partial(load_splits, load, name, max_classes, max_nodes)
-            )
+            data = distributed.main_first(partial(load_splits, load, name, max_nodes))
             logger.info(
                 f"{suite} {name}: {len(data)} splits, loaded in "
                 f"{time.perf_counter() - start:.1f} s"

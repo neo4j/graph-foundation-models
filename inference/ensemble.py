@@ -2,9 +2,13 @@ import torch
 import torch.nn as nn
 
 from inference.transforms import (
+    MAX_FEATURES,
     active_columns,
     apply_flip_sign,
     apply_transform,
+    codebook,
+    min_columns,
+    pca_features,
     standardize_f64,
 )
 from training import distributed
@@ -29,45 +33,80 @@ def predict(
 ) -> torch.Tensor:
     """Run sequential inference on one graph with O(1) memory in `num_estimators`.
 
-    With `num_estimators == 1`, runs one forward pass on the supplied features unchanged.
-    With `num_estimators > 1`, cycles over TRANSFORMS (cached once per graph before sign
-    flips on columns with > MIN_UNIQUE finite train values) with OUTLIER_THRESHOLD log
-    squashing, fresh feature IDs via `seed + m`, cyclic class-code shifts on node
-    classification only (`pairs is None`), and target sign flips on regression. Returns
-    the mean test logits on CPU of shape `(num_test, num_outputs)`.
+    Features of more than MAX_FEATURES columns, passed as loaded, have two
+    representations: their PCA_DIMS principal components, fit on the train nodes, or on
+    all nodes for link tasks, and the columns as loaded. With `num_estimators == 1`,
+    runs one forward pass on the supplied features, the standardized principal
+    components for wide features. With `num_estimators > 1`, cycles over TRANSFORMS
+    (cached once per graph and representation before sign flips on columns with
+    > MIN_UNIQUE finite train values) with OUTLIER_THRESHOLD log squashing and, in
+    step with them, over the representations, so the principal components get the
+    identity and the raw columns the Yeo-Johnson transform, with fresh feature IDs via
+    `seed + m`, cyclic class-code shifts on node classification only (`pairs is None`),
+    and target sign flips on regression. Returns the mean test logits on CPU of shape
+    `(num_test, num_outputs)`.
+
+    Node classification with more classes than the model has class embeddings uses an
+    error-correcting output code: the members solve the columns of a codebook with
+    `num_estimators` columns, or the minimum number of columns if that is more, with
+    the ensemble pipeline above on the symbols. The returned logits are the sum over
+    the columns of the log-probability of the symbol of each class.
     """
     is_regression = y_train.is_floating_point()
     n_classes = 0 if is_regression else int(y_train.max()) + 1
+    alphabet = model.in_context_learner.max_classes
+    codes = None
+    if not is_regression and pairs is None and n_classes > alphabet:
+        num_columns = max(num_estimators, min_columns(n_classes, alphabet))
+        codes = codebook(n_classes, num_columns, alphabet, seed)
+        num_estimators = num_columns
     edge_dev = edge_index.to(device)
     pairs_dev = None if pairs is None else pairs.to(device)
+    num_fit = len(x) if pairs is not None else len(y_train)
+    x = x.cpu()
+    representations = [x]
+    if x.shape[1] > MAX_FEATURES:
+        representations = [pca_features(x, num_fit), x]
 
-    if num_estimators == 1:
+    if num_estimators == 1 and codes is None:
+        x_in = representations[0]
+        if len(representations) > 1:
+            x_in = standardize_f64(x_in, num_fit).float()
         with distributed.fork_rng():
             torch.manual_seed(seed)
-            raw_logits = model(x.to(device), y_train.to(device), edge_dev, pairs_dev)
+            raw_logits = model(x_in.to(device), y_train.to(device), edge_dev, pairs_dev)
         raw_logits = raw_logits[:num_test].float().cpu()
         return raw_logits if is_regression else raw_logits[:, :n_classes]
 
-    num_fit = len(x) if pairs is not None else len(y_train)
-    base_x = standardize_f64(x.cpu(), num_fit)
-    active_cols = active_columns(base_x, num_fit, MIN_UNIQUE)
+    base_xs = [standardize_f64(r, num_fit) for r in representations]
+    active_cols = [active_columns(b, num_fit, MIN_UNIQUE) for b in base_xs]
     y_train_cpu = y_train.cpu()
     num_transforms = len(TRANSFORMS)
 
-    transform_cache: dict[str, torch.Tensor] = {}
+    transform_cache: dict[tuple[int, int], torch.Tensor] = {}
     running_sum: torch.Tensor | None = None
 
     for m in range(num_estimators):
-        t_name = TRANSFORMS[m % num_transforms]
-        if t_name not in transform_cache:
-            transform_cache[t_name] = apply_transform(
-                base_x, num_fit, t_name, active_cols, OUTLIER_THRESHOLD
+        t_index = m % num_transforms
+        r_index = m % len(base_xs)
+        if (r_index, t_index) not in transform_cache:
+            transform_cache[r_index, t_index] = apply_transform(
+                base_xs[r_index],
+                num_fit,
+                TRANSFORMS[t_index],
+                active_cols[r_index],
+                OUTLIER_THRESHOLD,
             )
-        x_est = apply_flip_sign(transform_cache[t_name], active_cols, seed + m)
+        x_est = apply_flip_sign(
+            transform_cache[r_index, t_index], active_cols[r_index], seed + m
+        )
 
         shift_index = m // num_transforms + m % num_transforms
         flip_y = is_regression and (shift_index % 2 == 1)
-        if not is_regression and pairs is None:
+        if codes is not None:
+            perm = (torch.arange(alphabet) + shift_index) % alphabet
+            y_in = perm[codes[y_train_cpu, m]]
+        elif not is_regression and pairs is None:
             perm = (torch.arange(n_classes) + shift_index) % n_classes
             y_in = perm[y_train_cpu]
         else:
@@ -81,6 +120,8 @@ def predict(
         raw_logits = raw_logits[:num_test].float().cpu()
         if is_regression:
             logits_m = raw_logits.flip(-1) if flip_y else raw_logits
+        elif codes is not None:
+            logits_m = raw_logits[:, perm].log_softmax(1)[:, codes[:, m]]
         elif perm is not None:
             logits_m = raw_logits[:, perm]
         else:
@@ -88,4 +129,4 @@ def predict(
 
         running_sum = logits_m if running_sum is None else running_sum + logits_m
 
-    return running_sum / num_estimators
+    return running_sum if codes is not None else running_sum / num_estimators
