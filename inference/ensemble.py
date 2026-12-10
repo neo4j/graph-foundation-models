@@ -36,8 +36,6 @@ def predict(
     classification only (`pairs is None`), and target sign flips on regression. Returns
     the mean test logits on CPU of shape `(num_test, num_outputs)`.
     """
-    if num_estimators < 1:
-        raise ValueError(f"num_estimators must be positive, got {num_estimators}")
     is_regression = y_train.is_floating_point()
     n_classes = 0 if is_regression else int(y_train.max()) + 1
     edge_dev = edge_index.to(device)

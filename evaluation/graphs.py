@@ -1,6 +1,7 @@
 import logging
 import os
 import random
+import time
 import warnings
 from collections import defaultdict
 from functools import partial
@@ -28,6 +29,7 @@ from torch_geometric.utils import scatter, to_undirected
 from evaluation.metrics import (
     baseline_metrics,
     classification_metrics,
+    format_metrics,
     is_task,
     model_metrics,
     num_classes,
@@ -35,6 +37,7 @@ from evaluation.metrics import (
     standardize_targets,
     task_baselines,
 )
+from evaluation.timing import TOTAL, ForwardTimer
 from inference.ensemble import predict
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
@@ -64,7 +67,15 @@ PYG_DATASETS = {
 }
 VALIDATION_DATASETS = ("cora", "amazon computers")
 VALIDATION_SPLIT_DATASETS = ("minesweeper",)
-BASIC_DATASETS = ("amazon-ratings", "pubmed", "questions", "wiki-cs")
+BASIC_DATASETS = (
+    "amazon-ratings",
+    "pubmed",
+    "questions",
+    "wiki-cs",
+    "minesweeper",
+    "tolokers",
+    "roman-empire",
+)
 HETEROPHILIC_DATASETS = (
     "roman-empire",
     "amazon-ratings",
@@ -253,17 +264,25 @@ def load_prior_graphs(
 
 
 def ordered_graph(
-    name: str, data: Data, order: torch.Tensor, num_train: int, num_test: int
+    name: str,
+    data: Data,
+    order: torch.Tensor,
+    num_train: int,
+    num_test: int,
+    *,
+    raw_targets: bool = False,
 ) -> Graph:
     """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
 
     The edge index follows the order. The features are reduced (see reduce_features) and
-    standardized, and a regression target is standardized, with the train nodes.
+    standardized using the train nodes. Set raw_targets to retain the original target units.
     """
     new_ids = torch.empty_like(order)
     new_ids[order] = torch.arange(len(order))
     x = standardize(reduce_features(data.x[order], num_train), num_train)
-    y = standardize_targets(data.y[order], num_train)
+    y = data.y[order]
+    if not raw_targets:
+        y = standardize_targets(y, num_train)
     return name, x, y, new_ids[data.edge_index], None, num_train, num_test
 
 
@@ -303,8 +322,9 @@ def _mask_split(
 
 def load_graphland_graphs(
     names: tuple[str, ...] = GRAPHLAND_DATASETS,
+    split: str = "RL",
 ) -> list[Graph]:
-    """GraphLand graphs with their RL split, a random stratified 10%/10%/80% train/validation/test split.
+    """GraphLand graphs with the official masks of the requested transductive split.
 
     The validation nodes and the nodes without a label stay in the graph but are not
     scored. Numeric features are raw, with the missing values set to the most frequent value
@@ -313,17 +333,17 @@ def load_graphland_graphs(
     """
     graphs = []
     for name in names:
-        data = _graphland_data(name)
+        data = _graphland_data(name, split)
         graphs.append(_mask_split(name, data, data.train_mask, data.test_mask))
     return graphs
 
 
-def _graphland_data(name: str) -> Data:
-    """The GraphLand graph `name` with its RL split masks and raw features (see load_graphland_graphs)."""
+def _graphland_data(name: str, split: str = "RL") -> Data:
+    """The GraphLand graph `name` with its requested split masks and raw features (see load_graphland_graphs)."""
     dataset = GraphLandDataset(
         GRAPHLAND_DIR,
         name,
-        split="RL",
+        split=split,
         numerical_features_transform=None,
         fraction_features_transform=None,
         categorical_features_transform=None,
@@ -543,19 +563,38 @@ def evaluate(
     model: nn.Module,
     graphs: list[Graph],
     device: torch.device,
-    seed: int = 0,
+    seed: int | None = 0,
+    *,
     num_estimators: int = 1,
+    raw_targets: bool = False,
+    timing: bool = False,
 ) -> list[dict[str, object]]:
-    """The record of the model on each graph. A graph that runs out of GPU memory is skipped with a warning.
+    """The record of the model on each graph, with the index of the graph as "split" and its "seed". A graph that runs out of GPU memory is skipped with a warning.
 
-    With `num_estimators == 1`, runs one forward pass per graph on the supplied features.
-    With `num_estimators > 1`, runs ensembled inference through `inference.ensemble.predict`.
-    The random state of training does not change.
+    The feature IDs of each graph are drawn with `seed`, so the results of different steps
+    can be compared, or with the index of the graph when `seed` is None, so that the splits
+    of a dataset are runs with different seeds. The logits are the mean over the ensemble
+    of `num_estimators` (see inference.ensemble.predict), one forward pass for 1. For raw
+    regression targets, standardize with the context labels and also report RMSE in
+    original units. With `timing`, the record also has the seconds of the prediction, of
+    the forward passes by module group (see ForwardTimer) and of the metrics, and the peak
+    GPU memory in GiB, all logged. The random state of training does not change.
     """
     model.eval()
     records = []
-    for graph in graphs:
+    timer = ForwardTimer(model) if timing else None
+    cuda = device.type == "cuda"
+    for index, graph in enumerate(graphs):
+        graph_seed = index if seed is None else seed
         group, x, y, edge_index, pairs, num_train, num_test = graph
+        if raw_targets:
+            target_std = y[:num_train].std().item()
+            y = standardize_targets(y, num_train)
+        if timing:
+            timer.reset()
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
+        start = time.perf_counter()
         try:
             logits = predict(
                 model,
@@ -565,15 +604,39 @@ def evaluate(
                 pairs,
                 num_test,
                 device,
-                num_estimators=num_estimators,
-                seed=seed,
+                num_estimators,
+                graph_seed,
             )
         except torch.OutOfMemoryError:
             logger.warning(f"{group}: out of GPU memory, skipped")
             torch.cuda.empty_cache()
             continue
+        if timing:
+            seconds = timer.seconds() | {"predict": time.perf_counter() - start}
+        start = time.perf_counter()
         metrics = model_metrics(
             logits, y[: num_train + num_test], num_train, model.bins
         )
-        records.append(graph_record(graph, metrics))
+        if raw_targets:
+            metrics["rmse_raw"] = metrics["rmse"] * target_std
+        record = graph_record(graph, metrics) | {
+            "split": index,
+            "seed": graph_seed,
+            "num_estimators": num_estimators,
+        }
+        if timing:
+            seconds["metrics"] = time.perf_counter() - start
+            record["timing"] = seconds
+            if cuda:
+                record["gpu_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+            logger.info(
+                f"  {group} split {index} seed {graph_seed}: {len(x)} nodes, "
+                f"{edge_index.shape[1]} edges, {x.shape[1]} features, "
+                f"{num_train} train, {num_test} test, {num_estimators} estimators, "
+                f"{TOTAL} {seconds[TOTAL]:.3f} s ({format_metrics(seconds)}), "
+                f"gpu {record.get('gpu_gib', 0.0):.2f} GiB, {format_metrics(metrics)}"
+            )
+        records.append(record)
+    if timing:
+        timer.remove()
     return records

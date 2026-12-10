@@ -1,15 +1,16 @@
 import argparse
 import logging
 import sys
+import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 
-from evaluation import graphs, ranking
+from evaluation import graphs, ranking, regression
 from evaluation.metrics import log_evaluation, num_classes
 from model.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
@@ -22,6 +23,11 @@ SUITES = {
         graphs.load_graphland_graphs,
         graphs.evaluate,
     ),
+    "graphland_rh": (
+        graphs.GRAPHLAND_DATASETS,
+        partial(graphs.load_graphland_graphs, split="RH"),
+        graphs.evaluate,
+    ),
     "basic": (
         graphs.BASIC_DATASETS,
         partial(graphs.load_pyg_graphs, train_share=0.1, validation_share=0.1),
@@ -31,6 +37,21 @@ SUITES = {
         graphs.HETEROPHILIC_DATASETS,
         graphs.load_pyg_graphs,
         graphs.evaluate,
+    ),
+    "basic_high": (
+        ("pubmed", "wiki-cs"),
+        partial(graphs.load_pyg_graphs, train_share=0.5, validation_share=0.25),
+        graphs.evaluate,
+    ),
+    "jia_benson": (
+        regression.JIA_BENSON_DATASETS,
+        regression.load_jia_benson,
+        graphs.evaluate,
+    ),
+    "bgnn": (
+        regression.BGNN_DATASETS,
+        regression.load_bgnn,
+        partial(graphs.evaluate, raw_targets=True),
     ),
     "links": (
         graphs.LINK_DATASETS,
@@ -58,6 +79,11 @@ def load_splits(
     A dataset whose files are missing, such as a ranking dataset that is not in place,
     gives no splits, with a warning from the main process.
     """
+    if name == "roman-empire" and max_classes < 18:
+        logger.info(
+            f"{name}: 18 classes exceed the model limit of {max_classes}, skipped"
+        )
+        return []
     try:
         data = load([name])
     except FileNotFoundError as error:
@@ -80,47 +106,55 @@ def benchmark(
     suites: list[str] = tuple(SUITES),
     datasets: list[str] | None = None,
     max_nodes: int | None = None,
+    seeds: Sequence[int | None] = (0,),
     num_estimators: int = 1,
 ) -> None:
     """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
-    Each suite takes the `datasets` that belong to it, or all of its datasets. Graphs
-    with more classes than the model, or with more nodes than `max_nodes`, are skipped
-    (see load_splits), and so is a dataset that runs out of GPU memory, with a warning.
-    In a distributed run, the splits are shared over the processes, and the records are
-    gathered and logged on the main process. Every record logs `num_estimators`.
+    Each suite takes the `datasets` that belong to it, or all of its datasets. The splits
+    of each dataset are evaluated once per seed of `seeds`, the feature-ID seed, or with
+    the index of the split as the seed for None (see graphs.evaluate), with the ensemble
+    of `num_estimators` on the node and link tasks (see inference.ensemble.predict; the
+    ranking suite runs one pass), and the records have the time of each prediction.
+    Graphs with more classes than the model, or with more nodes than `max_nodes`, are
+    skipped (see load_splits), and so is a dataset that runs out of GPU memory, with a
+    warning. In a distributed run, the splits are shared over the processes, and the
+    records are gathered and logged on the main process.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
         records, num_splits = [], 0
-        uses_ensemble = evaluate is graphs.evaluate
-        eval_kwargs = {"num_estimators": num_estimators} if uses_ensemble else {}
+        kwargs = (
+            {} if evaluate is ranking.evaluate else {"num_estimators": num_estimators}
+        )
         for name in names:
+            start = time.perf_counter()
             data = distributed.main_first(
                 partial(load_splits, load, name, max_classes, max_nodes)
             )
-            logger.info(f"{suite} {name}: {len(data)} splits")
-            try:
-                records += evaluate(
-                    model, distributed.shard(data, num_splits), device, **eval_kwargs
-                )
-            except torch.OutOfMemoryError:
-                logger.warning(f"{suite} {name}: out of GPU memory, skipped")
-                torch.cuda.empty_cache()
+            logger.info(
+                f"{suite} {name}: {len(data)} splits, loaded in "
+                f"{time.perf_counter() - start:.1f} s"
+            )
+            for seed in seeds:
+                try:
+                    records += evaluate(
+                        model,
+                        distributed.shard(data, num_splits),
+                        device,
+                        seed,
+                        timing=True,
+                        **kwargs,
+                    )
+                except torch.OutOfMemoryError:
+                    logger.warning(f"{suite} {name}: out of GPU memory, skipped")
+                    torch.cuda.empty_cache()
             num_splits += len(data)
         records = distributed.gather(records)
         if records and distributed.is_main():
-            suite_estimators = num_estimators if uses_ensemble else 1
-            log_evaluation(
-                suite,
-                "graph_fm",
-                step,
-                records,
-                records_path,
-                metadata={"num_estimators": suite_estimators},
-            )
+            log_evaluation(suite, "graph_fm", step, records, records_path)
 
 
 if __name__ == "__main__":
@@ -154,16 +188,34 @@ if __name__ == "__main__":
         help="Skip the datasets with more nodes than this. Default: none skipped.",
     )
     parser.add_argument(
+        "--step",
+        type=int,
+        default=0,
+        help="Training step of the supplied checkpoint, recorded with the results.",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=[0],
+        help="Feature-ID seeds, one run of every split per seed. Default: 0.",
+    )
+    parser.add_argument(
+        "--split-seeds",
+        action="store_true",
+        help="One run per split, with the index of the split as its seed, instead of --seeds.",
+    )
+    parser.add_argument(
         "--num-estimators",
         type=int,
         default=None,
-        help="Number of estimators (1 for single-pass baseline). Default: [inference].num_estimators from config, or 1.",
+        help="Estimators of the ensemble, 1 for one forward pass. Default: [inference].num_estimators of the config, or 1.",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
-        help="JSONL path for benchmark records. Default: benchmark.jsonl next to --checkpoint.",
+        help="JSON lines file to append the records to. Default: benchmark.jsonl next to the checkpoint.",
     )
     args = parser.parse_args()
 
@@ -193,9 +245,11 @@ if __name__ == "__main__":
         model,
         device,
         records_path,
+        step=args.step,
         suites=args.suites,
         datasets=args.datasets,
         max_nodes=args.max_nodes,
+        seeds=[None] if args.split_seeds else args.seeds,
         num_estimators=num_estimators,
     )
     distributed.destroy()

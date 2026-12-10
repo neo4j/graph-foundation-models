@@ -10,8 +10,10 @@ entries that are left. The context pairs are at most MAX_LINK_PAIRS // 2 validat
 with as many uniform non-edges.
 """
 
+import logging
 import math
 import pickle
+import time
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +25,8 @@ from evaluation.graphs import MAX_LINK_PAIRS, Graph, graph_record, reduce_featur
 from evaluation.metrics import standardize
 from training import distributed
 
+
+logger = logging.getLogger(__name__)
 
 RANKING_DIR = Path(__file__).parents[1] / "data" / "ranking"
 RANKING_DATASETS = (
@@ -135,19 +139,28 @@ def ranking_metrics(
 
 
 def evaluate(
-    model: nn.Module, graphs: list[Graph], device: torch.device, seed: int = 0
+    model: nn.Module,
+    graphs: list[Graph],
+    device: torch.device,
+    seed: int | None = 0,
+    *,
+    timing: bool = False,
 ) -> list[dict[str, object]]:
-    """The record of the model on each ranking graph: Recall@K and NDCG@K (TOP_K) over the source nodes of the test edges.
+    """The record of the model on each ranking graph, with the index of the graph as "split" and its "seed": Recall@K and NDCG@K (TOP_K) over the source nodes of the test edges.
 
-    The node embeddings are computed once per graph, with the feature IDs drawn with a
-    fixed seed as in evaluation.graphs.evaluate. Each source node is scored against all
-    nodes in chunks of SOURCE_CHUNK sources, with its train edges removed from the ranking.
+    The node embeddings are computed once per graph, with the feature IDs drawn with
+    `seed`, or with the index of the graph for None, as in evaluation.graphs.evaluate.
+    Each source node is scored against all nodes in chunks of SOURCE_CHUNK sources, with
+    its train edges removed from the ranking. With `timing`, the record has the seconds
+    of the whole ranking of the graph, logged.
     """
     model.eval()
     records = []
     with distributed.fork_rng(), torch.no_grad():
-        torch.manual_seed(seed)
-        for graph in graphs:
+        for index, graph in enumerate(graphs):
+            graph_seed = index if seed is None else seed
+            torch.manual_seed(graph_seed)
+            start = time.perf_counter()
             group, x, y, edge_index, pairs, num_train, num_test = graph
             x, y, edge_index, pairs = (t.to(device) for t in (x, y, edge_index, pairs))
             num_nodes = len(x)
@@ -181,6 +194,16 @@ def evaluate(
                 f"recall@{TOP_K}": torch.cat(recalls).mean().item(),
                 f"ndcg@{TOP_K}": torch.cat(ndcgs).mean().item(),
             }
-            record = graph_record(graph, metrics)
-            records.append(record | {"num_sources": sum(len(r) for r in recalls)})
+            record = graph_record(graph, metrics) | {
+                "split": index,
+                "seed": graph_seed,
+                "num_sources": sum(len(r) for r in recalls),
+            }
+            if timing:
+                torch.cuda.synchronize(device)
+                record["timing"] = {"ranking": time.perf_counter() - start}
+                logger.info(
+                    f"  {group} split {index}: {record['timing']['ranking']:.3f} s"
+                )
+            records.append(record)
     return records

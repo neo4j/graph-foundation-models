@@ -16,7 +16,7 @@ from sklearn.ensemble import (
     RandomForestRegressor,
 )
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, r2_score, roc_auc_score
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 
@@ -120,15 +120,12 @@ def classification_metrics(
     return metrics
 
 
-def regression_metrics(
-    y_pred: torch.Tensor, y_train: torch.Tensor, y_test: torch.Tensor
-) -> dict[str, float]:
-    """RMSE and R² of the point predictions (num_test,) of one graph, in the standardized scale of the targets. R² is relative to the mean of the train targets."""
+def regression_metrics(y_pred: torch.Tensor, y_test: torch.Tensor) -> dict[str, float]:
+    """RMSE on standardized targets and R² relative to the test-target mean."""
     squared_errors = ((y_pred - y_test) ** 2).mean()
-    baseline_squared_errors = ((y_train.mean() - y_test) ** 2).mean()
     return {
         "rmse": squared_errors.sqrt().item(),
-        "r2": (1 - squared_errors / baseline_squared_errors).item(),
+        "r2": float(r2_score(y_test.cpu(), y_pred.cpu())),
     }
 
 
@@ -160,7 +157,7 @@ def model_metrics(
     y_train, y_test = y[:num_train], y[num_train:]
     if y.is_floating_point():
         probs = logits.softmax(dim=1)
-        return regression_metrics(bins.mean(probs), y_train, y_test) | bin_metrics(
+        return regression_metrics(bins.mean(probs), y_test) | bin_metrics(
             probs, y_test, bins
         )
     return classification_metrics(class_probabilities(logits, y_train), y_train, y_test)
@@ -180,7 +177,7 @@ def baseline_metrics(
     fitted = clone(baseline).fit(x[:num_train], y_train.numpy())
     if y.is_floating_point():
         y_pred = torch.from_numpy(fitted.predict(x[num_train:])).float()
-        return regression_metrics(y_pred, y_train, y_test)
+        return regression_metrics(y_pred, y_test)
     probs = torch.from_numpy(fitted.predict_proba(x[num_train:])).float()
     return classification_metrics(probs, y_train, y_test)
 
@@ -207,23 +204,17 @@ def format_metrics(metrics: dict[str, float]) -> str:
 
 
 def log_evaluation(
-    name: str,
-    model_name: str,
-    step: int,
-    records: list[dict[str, object]],
-    path: Path,
-    metadata: dict[str, object] | None = None,
+    name: str, model_name: str, step: int, records: list[dict[str, object]], path: Path
 ) -> None:
     """Log the mean metrics of each group of the validation set `name`, and append the record of each graph to the JSON lines file `path`.
 
     A group whose graphs share no metric, such as the mean over classification and
-    regression graphs, is not logged. Optional `metadata` is merged into each JSON line.
+    regression graphs, is not logged.
     """
     for group, metrics in group_means(records).items():
         if metrics:
             logger.info(f"  {name} {group}: {format_metrics(metrics)}")
-    extra = metadata or {}
     with open(path, "a") as f:
         for record in records:
-            line = {"set": name, "model": model_name, "step": step, **extra, **record}
+            line = {"set": name, "model": model_name, "step": step, **record}
             f.write(json.dumps(line) + "\n")
