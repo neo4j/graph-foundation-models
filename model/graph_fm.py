@@ -9,17 +9,28 @@ from torch_geometric.utils import softmax
 
 
 NODE_CHUNK = 4096
+EDGE_CHUNK = 2**20
+
+
+def map_chunks(
+    function: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+    dim: int,
+    size: int,
+) -> torch.Tensor:
+    """Apply `function` to chunks of at most `size` slices of `x` along `dim`, and concatenate the results along `dim`.
+
+    The slices must be independent in `function`. The results are the same as with one
+    chunk, but only one chunk of activations is in memory at a time.
+    """
+    return torch.cat([function(chunk) for chunk in x.split(size, dim)], dim)
 
 
 def map_node_chunks(
     function: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor, dim: int = 0
 ) -> torch.Tensor:
-    """Apply `function` to chunks of at most NODE_CHUNK nodes of `x` along `dim`, and concatenate the results along `dim`.
-
-    The nodes must be independent in `function`. The results are the same as with one chunk,
-    but only one chunk of activations is in memory at a time.
-    """
-    return torch.cat([function(chunk) for chunk in x.split(NODE_CHUNK, dim)], dim)
+    """Apply `function` to chunks of at most NODE_CHUNK nodes of `x` along `dim` (see map_chunks)."""
+    return map_chunks(function, x, dim, NODE_CHUNK)
 
 
 class TargetEmbedding(nn.Module):
@@ -227,10 +238,10 @@ class NeighborAttentionBlock(nn.Module):
     A node has one or more tokens, the first `num_cls_tokens` of which are its summary. The
     attention weights of a node pair come from the summaries of the two nodes, and all
     tokens of the source node are passed with these weights, or only its summary with
-    `cls_only`, so the memory is linear in the edges and in the tokens, and the FFN runs
-    in chunks of nodes. The queries are
-    scaled by the degree of their node (see LengthScale). Both steps add their output to
-    their input. As in AttentionBlock, the last linear layers of both steps start at zero,
+    `cls_only`, so the memory is linear in the edges and in the tokens. The attention
+    scores run in chunks of edges and the FFN in chunks of nodes, so the activations of
+    one chunk are in memory at a time. The queries are scaled by the degree of their node
+    (see LengthScale). Both steps add their output to their input. As in AttentionBlock, the last linear layers of both steps start at zero,
     so the block starts as the identity. A node without neighbors gets no attention output.
     """
 
@@ -291,7 +302,12 @@ class NeighborAttentionBlock(nn.Module):
         values = self.value_projection(normed).view(
             num_nodes, num_tokens, self.num_heads, head_dim
         )
-        scores = (queries[target] * keys[source]).sum(dim=-1) / math.sqrt(head_dim)
+        scores = map_chunks(
+            lambda edges: (queries[edges[:, 1]] * keys[edges[:, 0]]).sum(dim=-1),
+            edge_index.T,
+            0,
+            EDGE_CHUNK,
+        ) / math.sqrt(head_dim)
         weights = softmax(scores, target, num_nodes=num_nodes)
         attended = torch.cat(
             [
