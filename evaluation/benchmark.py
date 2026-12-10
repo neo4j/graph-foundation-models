@@ -1,8 +1,9 @@
 import argparse
 import logging
 import sys
+import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 
@@ -105,14 +106,17 @@ def benchmark(
     suites: list[str] = tuple(SUITES),
     datasets: list[str] | None = None,
     max_nodes: int | None = None,
+    seeds: Sequence[int | None] = (0,),
 ) -> None:
     """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
-    Each suite takes the `datasets` that belong to it, or all of its datasets. Graphs
-    with more classes than the model, or with more nodes than `max_nodes`, are skipped
-    (see load_splits), and so is a dataset that runs out of GPU memory, with a warning.
-    In a distributed run, the splits are shared over the processes, and the records are
-    gathered and logged on the main process.
+    Each suite takes the `datasets` that belong to it, or all of its datasets. The splits
+    of each dataset are evaluated once per seed of `seeds`, the feature-ID seed, or with
+    the index of the split as the seed for None (see graphs.evaluate), and the records
+    have the time of each forward pass. Graphs with more classes than the model, or with
+    more nodes than `max_nodes`, are skipped (see load_splits), and so is a dataset that
+    runs out of GPU memory, with a warning. In a distributed run, the splits are shared
+    over the processes, and the records are gathered and logged on the main process.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
@@ -120,15 +124,26 @@ def benchmark(
         names = [n for n in (datasets or all_names) if n in all_names]
         records, num_splits = [], 0
         for name in names:
+            start = time.perf_counter()
             data = distributed.main_first(
                 partial(load_splits, load, name, max_classes, max_nodes)
             )
-            logger.info(f"{suite} {name}: {len(data)} splits")
-            try:
-                records += evaluate(model, distributed.shard(data, num_splits), device)
-            except torch.OutOfMemoryError:
-                logger.warning(f"{suite} {name}: out of GPU memory, skipped")
-                torch.cuda.empty_cache()
+            logger.info(
+                f"{suite} {name}: {len(data)} splits, loaded in "
+                f"{time.perf_counter() - start:.1f} s"
+            )
+            for seed in seeds:
+                try:
+                    records += evaluate(
+                        model,
+                        distributed.shard(data, num_splits),
+                        device,
+                        seed,
+                        timing=True,
+                    )
+                except torch.OutOfMemoryError:
+                    logger.warning(f"{suite} {name}: out of GPU memory, skipped")
+                    torch.cuda.empty_cache()
             num_splits += len(data)
         records = distributed.gather(records)
         if records and distributed.is_main():
@@ -171,6 +186,24 @@ if __name__ == "__main__":
         default=0,
         help="Training step of the supplied checkpoint, recorded with the results.",
     )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=[0],
+        help="Feature-ID seeds, one run of every split per seed. Default: 0.",
+    )
+    parser.add_argument(
+        "--split-seeds",
+        action="store_true",
+        help="One run per split, with the index of the split as its seed, instead of --seeds.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="JSON lines file to append the records to. Default: benchmark.jsonl next to the checkpoint.",
+    )
     args = parser.parse_args()
 
     device = distributed.init()
@@ -187,10 +220,11 @@ if __name__ == "__main__":
     benchmark(
         model,
         device,
-        args.checkpoint.with_name("benchmark.jsonl"),
+        args.output or args.checkpoint.with_name("benchmark.jsonl"),
         step=args.step,
         suites=args.suites,
         datasets=args.datasets,
         max_nodes=args.max_nodes,
+        seeds=[None] if args.split_seeds else args.seeds,
     )
     distributed.destroy()

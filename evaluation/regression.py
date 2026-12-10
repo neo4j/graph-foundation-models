@@ -1,11 +1,12 @@
 """Node regression benchmarks from BGNN and Jia & Benson (KDD 2020).
 
 The loaders cache the authors' public source files under data/. Jia & Benson's
-node order follows read_network.jl. Their Julia split masks are in splits/.
+node order follows read_network.jl, and their 60/20/20 splits are drawn with numpy
+(see split_masks).
 """
 
-import gzip
 import json
+import math
 from itertools import combinations
 from pathlib import Path
 from zipfile import ZipFile
@@ -24,6 +25,8 @@ from evaluation.graphs import Graph, ordered_graph
 
 DATA_DIR = Path(__file__).parents[1] / "data"
 BGNN_DATASETS = ("house", "county-unemployment", "vk")
+NUM_SPLITS = 10
+TRAIN_SHARE = 0.6
 JIA_BENSON_DATASETS = (
     "county-income",
     "county-education",
@@ -203,8 +206,27 @@ def _twitch() -> Data:
     return _graph(x, np.log1p(targets["views"].to_numpy()), edges)
 
 
+def split_masks(num_nodes: int) -> np.ndarray:
+    """The 60/20/20 masks of NUM_SPLITS seeds, (NUM_SPLITS, num_nodes) with 0 for a train node, 1 for a validation node and 2 for a test node.
+
+    The masks follow rand_split of Jia & Benson: a random permutation, whose first
+    ceil(0.6 num_nodes) nodes are train nodes, the first half of the rest validation nodes
+    and the second half test nodes. Their Julia draws cannot be reproduced here, so each
+    mask is a fresh draw of numpy.random.default_rng with its index as the seed.
+    """
+    masks = np.empty((NUM_SPLITS, num_nodes), dtype=np.uint8)
+    num_train = math.ceil(TRAIN_SHARE * num_nodes)
+    num_validation = (num_nodes - num_train) // 2
+    for seed, mask in enumerate(masks):
+        order = np.random.default_rng(seed).permutation(num_nodes)
+        mask[order[:num_train]] = 0
+        mask[order[num_train : num_train + num_validation]] = 1
+        mask[order[num_train + num_validation :]] = 2
+    return masks
+
+
 def load_jia_benson(names: list[str]) -> list[Graph]:
-    """Load ten transductive splits per task using the reference Julia 1.0.5 masks."""
+    """Load the NUM_SPLITS transductive 60/20/20 splits of each task (see split_masks)."""
     graphs = []
     for name in names:
         source = "county" if name.startswith("county-") else name
@@ -214,9 +236,7 @@ def load_jia_benson(names: list[str]) -> list[Graph]:
             data = _twitch()
         else:
             data = _traffic(name)
-        with gzip.open(Path(__file__).with_name("splits") / f"{source}.bin.gz") as file:
-            masks = np.frombuffer(file.read(), dtype=np.uint8).reshape(10, len(data.y))
-        for mask in masks:
+        for mask in split_masks(len(data.y)):
             train, val, test = (np.flatnonzero(mask == i) for i in range(3))
             order = torch.from_numpy(np.concatenate([train, test, val]))
             split = data

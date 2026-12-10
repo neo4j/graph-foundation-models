@@ -1,6 +1,7 @@
 import logging
 import os
 import random
+import time
 import warnings
 from collections import defaultdict
 from functools import partial
@@ -28,6 +29,7 @@ from torch_geometric.utils import scatter, to_undirected
 from evaluation.metrics import (
     baseline_metrics,
     classification_metrics,
+    format_metrics,
     is_task,
     model_metrics,
     num_classes,
@@ -35,6 +37,7 @@ from evaluation.metrics import (
     standardize_targets,
     task_baselines,
 )
+from evaluation.timing import TOTAL, ForwardTimer
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
@@ -377,7 +380,7 @@ def load_pyg_graphs(
     validation_share: float = 0.0,
     num_splits: int = NUM_RANDOM_SPLITS,
 ) -> list[Graph]:
-    """PyG graphs, with the first `num_splits` of the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split). On random Questions splits, omit the first binary feature as in GraphPFN."""
+    """PyG graphs, with the first `num_splits` of the splits that come with the dataset, or with `train_share` `num_splits` random splits stratified by class (see _stratified_split)."""
     graphs = []
     for name in names:
         data = _pyg_data(name)
@@ -387,8 +390,6 @@ def load_pyg_graphs(
                 for i in range(min(num_splits, data.train_mask.shape[1]))
             ]
         else:
-            if name == "questions":
-                data.x = data.x[:, 1:]
             splits = [
                 _stratified_split(name, data, seed, train_share, validation_share)
                 for seed in range(num_splits)
@@ -561,39 +562,78 @@ def evaluate(
     model: nn.Module,
     graphs: list[Graph],
     device: torch.device,
-    seed: int = 0,
+    seed: int | None = 0,
     *,
     raw_targets: bool = False,
+    timing: bool = False,
 ) -> list[dict[str, object]]:
-    """The record of the model on each graph. A graph that runs out of GPU memory is skipped with a warning.
+    """The record of the model on each graph, with the index of the graph as "split" and its "seed". A graph that runs out of GPU memory is skipped with a warning.
 
-    The feature IDs are drawn with a fixed seed, so the results of different steps can be compared.
-    For raw regression targets, standardize with the context labels and also report RMSE in original units.
-    The random state of training does not change.
+    The feature IDs of each graph are drawn with `seed`, so the results of different steps
+    can be compared, or with the index of the graph when `seed` is None, so that the splits
+    of a dataset are runs with different seeds. For raw regression targets, standardize
+    with the context labels and also report RMSE in original units. With `timing`, the
+    record also has the seconds of the copy to the device, of the forward pass by module
+    group (see ForwardTimer) and of the metrics, and the peak GPU memory in GiB, all
+    logged. The random state of training does not change.
     """
     model.eval()
     records = []
+    timer = ForwardTimer(model) if timing else None
+    cuda = device.type == "cuda"
     with distributed.fork_rng():
-        torch.manual_seed(seed)
-        for graph in graphs:
+        for index, graph in enumerate(graphs):
+            graph_seed = index if seed is None else seed
+            torch.manual_seed(graph_seed)
             group, x, y, edge_index, pairs, num_train, num_test = graph
             if raw_targets:
                 target_std = y[:num_train].std().item()
                 y = standardize_targets(y, num_train)
+            if timing:
+                timer.reset()
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats(device)
+            start = time.perf_counter()
+            inputs = [t.to(device) for t in (x, y[:num_train], edge_index)]
             if pairs is not None:
                 pairs = pairs.to(device)
+            if cuda:
+                torch.cuda.synchronize(device)
+            copy_seconds = time.perf_counter() - start
             try:
-                logits = model(
-                    x.to(device), y[:num_train].to(device), edge_index.to(device), pairs
-                )
+                logits = model(*inputs, pairs)
             except torch.OutOfMemoryError:
                 logger.warning(f"{group}: out of GPU memory, skipped")
                 torch.cuda.empty_cache()
                 continue
+            if timing:
+                seconds = timer.seconds()
+            start = time.perf_counter()
             metrics = model_metrics(
                 logits[:num_test], y[: num_train + num_test], num_train, model.bins
             )
             if raw_targets:
                 metrics["rmse_raw"] = metrics["rmse"] * target_std
-            records.append(graph_record(graph, metrics))
+            record = graph_record(graph, metrics) | {
+                "split": index,
+                "seed": graph_seed,
+            }
+            if timing:
+                seconds |= {
+                    "copy": copy_seconds,
+                    "metrics": time.perf_counter() - start,
+                }
+                record["timing"] = seconds
+                if cuda:
+                    record["gpu_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+                logger.info(
+                    f"  {group} split {index} seed {graph_seed}: {len(x)} nodes, "
+                    f"{edge_index.shape[1]} edges, {x.shape[1]} features, "
+                    f"{num_train} train, {num_test} test, "
+                    f"{TOTAL} {seconds[TOTAL]:.3f} s ({format_metrics(seconds)}), "
+                    f"gpu {record.get('gpu_gib', 0.0):.2f} GiB, {format_metrics(metrics)}"
+                )
+            records.append(record)
+    if timing:
+        timer.remove()
     return records
