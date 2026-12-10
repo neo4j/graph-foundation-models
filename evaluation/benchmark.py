@@ -107,22 +107,28 @@ def benchmark(
     datasets: list[str] | None = None,
     max_nodes: int | None = None,
     seeds: Sequence[int | None] = (0,),
+    num_estimators: int = 1,
 ) -> None:
     """Evaluate the model on the real graphs of the benchmark `suites` (see SUITES: the datasets, the loader and the evaluation of each suite) and append the records to `records_path` with the training `step`.
 
     Each suite takes the `datasets` that belong to it, or all of its datasets. The splits
     of each dataset are evaluated once per seed of `seeds`, the feature-ID seed, or with
-    the index of the split as the seed for None (see graphs.evaluate), and the records
-    have the time of each forward pass. Graphs with more classes than the model, or with
-    more nodes than `max_nodes`, are skipped (see load_splits), and so is a dataset that
-    runs out of GPU memory, with a warning. In a distributed run, the splits are shared
-    over the processes, and the records are gathered and logged on the main process.
+    the index of the split as the seed for None (see graphs.evaluate), with the ensemble
+    of `num_estimators` on the node and link tasks (see inference.ensemble.predict; the
+    ranking suite runs one pass), and the records have the time of each prediction.
+    Graphs with more classes than the model, or with more nodes than `max_nodes`, are
+    skipped (see load_splits), and so is a dataset that runs out of GPU memory, with a
+    warning. In a distributed run, the splits are shared over the processes, and the
+    records are gathered and logged on the main process.
     """
     max_classes = model.in_context_learner.max_classes
     for suite in suites:
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
         records, num_splits = [], 0
+        kwargs = (
+            {} if evaluate is ranking.evaluate else {"num_estimators": num_estimators}
+        )
         for name in names:
             start = time.perf_counter()
             data = distributed.main_first(
@@ -140,6 +146,7 @@ def benchmark(
                         device,
                         seed,
                         timing=True,
+                        **kwargs,
                     )
                 except torch.OutOfMemoryError:
                     logger.warning(f"{suite} {name}: out of GPU memory, skipped")
@@ -199,6 +206,12 @@ if __name__ == "__main__":
         help="One run per split, with the index of the split as its seed, instead of --seeds.",
     )
     parser.add_argument(
+        "--num-estimators",
+        type=int,
+        default=None,
+        help="Estimators of the ensemble, 1 for one forward pass. Default: [inference].num_estimators of the config, or 1.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -207,24 +220,36 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     device = distributed.init()
-    with open(BASE_CONFIG_PATH.parent / args.config, "rb") as f:
+    config_path = (
+        args.config
+        if args.config.is_absolute() or args.config.exists()
+        else BASE_CONFIG_PATH.parent / args.config
+    )
+    with open(config_path, "rb") as f:
         config = tomllib.load(f)
     logging.basicConfig(
         level=logging.INFO if distributed.is_main() else logging.WARNING,
         format="%(message)s",
         stream=sys.stdout,
     )
+    num_estimators = (
+        args.num_estimators
+        if args.num_estimators is not None
+        else config.get("inference", {}).get("num_estimators", 1)
+    )
     max_classes = config["data"]["nodes"]["max_classes"]
     model = GraphFM(max_classes=max_classes, **config["model"]).to(device)
     model.load_state_dict(torch.load(args.checkpoint, map_location=device))
+    records_path = args.output or args.checkpoint.with_name("benchmark.jsonl")
     benchmark(
         model,
         device,
-        args.output or args.checkpoint.with_name("benchmark.jsonl"),
+        records_path,
         step=args.step,
         suites=args.suites,
         datasets=args.datasets,
         max_nodes=args.max_nodes,
         seeds=[None] if args.split_seeds else args.seeds,
+        num_estimators=num_estimators,
     )
     distributed.destroy()

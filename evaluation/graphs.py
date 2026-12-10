@@ -38,6 +38,7 @@ from evaluation.metrics import (
     task_baselines,
 )
 from evaluation.timing import TOTAL, ForwardTimer
+from inference.ensemble import predict
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
@@ -564,6 +565,7 @@ def evaluate(
     device: torch.device,
     seed: int | None = 0,
     *,
+    num_estimators: int = 1,
     raw_targets: bool = False,
     timing: bool = False,
 ) -> list[dict[str, object]]:
@@ -571,69 +573,70 @@ def evaluate(
 
     The feature IDs of each graph are drawn with `seed`, so the results of different steps
     can be compared, or with the index of the graph when `seed` is None, so that the splits
-    of a dataset are runs with different seeds. For raw regression targets, standardize
-    with the context labels and also report RMSE in original units. With `timing`, the
-    record also has the seconds of the copy to the device, of the forward pass by module
-    group (see ForwardTimer) and of the metrics, and the peak GPU memory in GiB, all
-    logged. The random state of training does not change.
+    of a dataset are runs with different seeds. The logits are the mean over the ensemble
+    of `num_estimators` (see inference.ensemble.predict), one forward pass for 1. For raw
+    regression targets, standardize with the context labels and also report RMSE in
+    original units. With `timing`, the record also has the seconds of the prediction, of
+    the forward passes by module group (see ForwardTimer) and of the metrics, and the peak
+    GPU memory in GiB, all logged. The random state of training does not change.
     """
     model.eval()
     records = []
     timer = ForwardTimer(model) if timing else None
     cuda = device.type == "cuda"
-    with distributed.fork_rng():
-        for index, graph in enumerate(graphs):
-            graph_seed = index if seed is None else seed
-            torch.manual_seed(graph_seed)
-            group, x, y, edge_index, pairs, num_train, num_test = graph
-            if raw_targets:
-                target_std = y[:num_train].std().item()
-                y = standardize_targets(y, num_train)
-            if timing:
-                timer.reset()
-                if cuda:
-                    torch.cuda.reset_peak_memory_stats(device)
-            start = time.perf_counter()
-            inputs = [t.to(device) for t in (x, y[:num_train], edge_index)]
-            if pairs is not None:
-                pairs = pairs.to(device)
+    for index, graph in enumerate(graphs):
+        graph_seed = index if seed is None else seed
+        group, x, y, edge_index, pairs, num_train, num_test = graph
+        if raw_targets:
+            target_std = y[:num_train].std().item()
+            y = standardize_targets(y, num_train)
+        if timing:
+            timer.reset()
             if cuda:
-                torch.cuda.synchronize(device)
-            copy_seconds = time.perf_counter() - start
-            try:
-                logits = model(*inputs, pairs)
-            except torch.OutOfMemoryError:
-                logger.warning(f"{group}: out of GPU memory, skipped")
-                torch.cuda.empty_cache()
-                continue
-            if timing:
-                seconds = timer.seconds()
-            start = time.perf_counter()
-            metrics = model_metrics(
-                logits[:num_test], y[: num_train + num_test], num_train, model.bins
+                torch.cuda.reset_peak_memory_stats(device)
+        start = time.perf_counter()
+        try:
+            logits = predict(
+                model,
+                x,
+                y[:num_train],
+                edge_index,
+                pairs,
+                num_test,
+                device,
+                num_estimators,
+                graph_seed,
             )
-            if raw_targets:
-                metrics["rmse_raw"] = metrics["rmse"] * target_std
-            record = graph_record(graph, metrics) | {
-                "split": index,
-                "seed": graph_seed,
-            }
-            if timing:
-                seconds |= {
-                    "copy": copy_seconds,
-                    "metrics": time.perf_counter() - start,
-                }
-                record["timing"] = seconds
-                if cuda:
-                    record["gpu_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
-                logger.info(
-                    f"  {group} split {index} seed {graph_seed}: {len(x)} nodes, "
-                    f"{edge_index.shape[1]} edges, {x.shape[1]} features, "
-                    f"{num_train} train, {num_test} test, "
-                    f"{TOTAL} {seconds[TOTAL]:.3f} s ({format_metrics(seconds)}), "
-                    f"gpu {record.get('gpu_gib', 0.0):.2f} GiB, {format_metrics(metrics)}"
-                )
-            records.append(record)
+        except torch.OutOfMemoryError:
+            logger.warning(f"{group}: out of GPU memory, skipped")
+            torch.cuda.empty_cache()
+            continue
+        if timing:
+            seconds = timer.seconds() | {"predict": time.perf_counter() - start}
+        start = time.perf_counter()
+        metrics = model_metrics(
+            logits, y[: num_train + num_test], num_train, model.bins
+        )
+        if raw_targets:
+            metrics["rmse_raw"] = metrics["rmse"] * target_std
+        record = graph_record(graph, metrics) | {
+            "split": index,
+            "seed": graph_seed,
+            "num_estimators": num_estimators,
+        }
+        if timing:
+            seconds["metrics"] = time.perf_counter() - start
+            record["timing"] = seconds
+            if cuda:
+                record["gpu_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+            logger.info(
+                f"  {group} split {index} seed {graph_seed}: {len(x)} nodes, "
+                f"{edge_index.shape[1]} edges, {x.shape[1]} features, "
+                f"{num_train} train, {num_test} test, {num_estimators} estimators, "
+                f"{TOTAL} {seconds[TOTAL]:.3f} s ({format_metrics(seconds)}), "
+                f"gpu {record.get('gpu_gib', 0.0):.2f} GiB, {format_metrics(metrics)}"
+            )
+        records.append(record)
     if timing:
         timer.remove()
     return records

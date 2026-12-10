@@ -147,3 +147,6 @@ learning_rate = 5e-5
 num_steps = 20000
 batch_size = 32
 checkpoint_encoder = true
+
+[inference]
+num_estimators = 8
