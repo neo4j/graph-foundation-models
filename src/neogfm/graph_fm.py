@@ -563,13 +563,11 @@ class GraphFM(
             num_icl_blocks,
         )
 
-    def encode_nodes(
-        self, x: torch.Tensor, node_targets: torch.Tensor, edge_index: torch.Tensor
-    ) -> torch.Tensor:
+    def encode_nodes(self, x: torch.Tensor, node_targets: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
         """The node embeddings (num_graphs, num_nodes, embed_dim) of the graphs with node features `x` (num_graphs, num_nodes, num_features) and edges `edge_index` (2, num_edges), before the neighbor blocks.
 
         The first nodes of each graph are its train nodes, with `node_targets`
-        (num_graphs, num_train). With no targets, as in a link task, all nodes are observed.
+        (num_graphs, num_train). With no targets, all nodes are observed.
         """
         num_observed = node_targets.shape[1] or x.shape[1]
         embeddings = self.cell_embedding(x, node_targets)
@@ -582,6 +580,24 @@ class GraphFM(
         for block in self.neighbor_blocks:
             nodes = block(nodes[:, :, None], num_observed, edge_index)[:, :, 0]
         return nodes
+
+    def embed_nodes(
+        self,
+        x: torch.Tensor,
+        edge_index: torch.Tensor,
+        node_targets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The node embeddings (num_graphs, num_nodes, embed_dim) of the graphs with node features `x` (num_graphs, num_nodes, num_features) and edges `edge_index` (2, num_edges), after the encoder and neighbor blocks.
+
+        When `node_targets` (num_graphs, num_train) is given, the first nodes of each
+        graph are its train nodes and keep their target embeddings. With no targets,
+        all nodes are observed.
+        """
+        if node_targets is None:
+            node_targets = torch.empty(x.shape[0], 0, dtype=torch.long, device=x.device)
+        nodes = self.encode_nodes(x, node_targets, edge_index)
+        num_observed = x.shape[1] if node_targets.shape[1] == 0 else node_targets.shape[1]
+        return self.aggregate(nodes, num_observed, edge_index)
 
     def pair_logits(
         self, nodes: torch.Tensor, y_train: torch.Tensor, pairs: torch.Tensor
@@ -629,6 +645,5 @@ class GraphFM(
             return self.in_context_learner(
                 nodes, y_train, edge_index, self.neighbor_blocks
             )
-        nodes = self.encode_nodes(x, y_train[:, :0], edge_index)
-        nodes = self.aggregate(nodes, x.shape[1], edge_index)
+        nodes = self.embed_nodes(x, edge_index)
         return self.pair_logits(nodes, y_train, pairs)
