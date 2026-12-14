@@ -1,18 +1,16 @@
 [project]
 name = "neo4j-gfm"
 version = "0.1.0"
-description = "neo4gfm"
+description = "Neo4j Graph foundation model"
+readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "numpy==2.5.4",
     "torch==2.14.1",
     "scikit-learn==1.9.1",
-    "tabicl==2.2.0",
-    "pandas==3.0.6",
     "torch_geometric==2.8.1",
-    "relbench==3.0.2",
-    "matplotlib==3.11.2",
-    "networkx==3.7"
+    "huggingface-hub==2.7.0",
+    "safetensors==0.8.0",
 ]
 
 [build-system]
@@ -22,6 +20,9 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "ruff==0.17.1",
+    "pandas==3.0.6",
+    "matplotlib==3.11.2",
+    "networkx==3.7",
 ]
 
 [tool.ruff]
