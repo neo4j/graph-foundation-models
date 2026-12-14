@@ -10,6 +10,7 @@ from torch_geometric.utils import softmax
 
 NODE_CHUNK = 4096
 EDGE_CHUNK = 2**20
+PAIR_CHUNK = 65_536
 
 
 def map_chunks(
@@ -575,8 +576,22 @@ class GraphFM(nn.Module):
     def pair_logits(
         self, nodes: torch.Tensor, y_train: torch.Tensor, pairs: torch.Tensor
     ) -> torch.Tensor:
-        """The logits over the two classes of the `pairs` (num_graphs, 2, num_pairs) of nodes with embeddings `nodes` (num_graphs, num_nodes, embed_dim), after the first context pairs of each graph with labels `y_train` (num_graphs, num_train), 1 for an edge."""
-        return self.in_context_learner(self.pair_encoder(nodes, pairs), y_train)
+        """The logits over the two classes of the `pairs` (num_graphs, 2, num_pairs) of nodes with embeddings `nodes` (num_graphs, num_nodes, embed_dim), after the first context pairs of each graph with labels `y_train` (num_graphs, num_train), 1 for an edge.
+
+        The pairs after the context are scored in chunks of PAIR_CHUNK, each with the context.
+        """
+        num_train = y_train.shape[1]
+        context = self.pair_encoder(nodes, pairs[:, :, :num_train])
+        return torch.cat(
+            [
+                self.in_context_learner(
+                    torch.cat([context, self.pair_encoder(nodes, chunk)], dim=1),
+                    y_train,
+                ).contiguous()
+                for chunk in pairs[:, :, num_train:].split(PAIR_CHUNK, dim=2)
+            ],
+            dim=1,
+        )
 
     def forward(
         self,

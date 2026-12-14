@@ -542,7 +542,7 @@ def gradient_noise(
 
     The noise scale is the batch size where the noise and the signal of the mean gradient are equal.
     The estimates are unbiased, from the squared norms of the batch gradients and of the
-    micro-batch gradients with their sizes (McCandlish et al., 2018), averaged over the
+    micro-batch gradients with their sizes, averaged over the
     micro-batches smaller than the batch, and nan without any. A negative signal means
     that the signal is too small to measure. Also return the largest micro-batch gradient norm.
     """
