@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from evaluation import graphs, ranking, regression
+from evaluation import graphs, link_prediction, regression
 from evaluation.metrics import log_evaluation
 from model.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
@@ -53,15 +53,10 @@ SUITES = {
         regression.load_bgnn,
         partial(graphs.evaluate, raw_targets=True),
     ),
-    "links": (
-        graphs.LINK_DATASETS,
-        partial(graphs.load_link_graphs, **graphs.BENCHMARK_LINK_SPLIT),
-        graphs.evaluate,
-    ),
-    "ranking": (
-        ranking.RANKING_DATASETS,
-        ranking.load_ranking_graphs,
-        ranking.evaluate,
+    "link_prediction": (
+        link_prediction.LINK_PREDICTION_DATASETS,
+        link_prediction.load_link_prediction_graphs,
+        link_prediction.evaluate,
     ),
 }
 
@@ -75,8 +70,8 @@ def load_splits(
 ) -> list:
     """The splits of the dataset `name` from its loader `load` with at most `max_nodes` nodes.
 
-    A dataset whose files are missing, such as a ranking dataset that is not in place,
-    gives no splits, with a warning from the main process.
+    A dataset whose files are missing gives no splits, with a warning from the main
+    process.
     """
     try:
         data = load([name])
@@ -103,8 +98,8 @@ def benchmark(
     Each suite takes the `datasets` that belong to it, or all of its datasets. The splits
     of each dataset are evaluated once per seed of `seeds`, the feature-ID seed, or with
     the index of the split as the seed for None (see graphs.evaluate), with the ensemble
-    of `num_estimators` on the node and link tasks (see inference.ensemble.predict; the
-    ranking suite runs one pass), and the records have the time of each prediction.
+    of `num_estimators` (see inference.ensemble.predict), and the records have the time
+    of each prediction.
     Graphs with more nodes than `max_nodes` are skipped (see load_splits), and so is a
     dataset that runs out of GPU memory, with a warning. In a distributed run, the splits
     are shared over the processes, and the records are gathered and logged on the main
@@ -114,9 +109,6 @@ def benchmark(
         all_names, load, evaluate = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
         records, num_splits = [], 0
-        kwargs = (
-            {} if evaluate is ranking.evaluate else {"num_estimators": num_estimators}
-        )
         for name in names:
             start = time.perf_counter()
             data = distributed.main_first(partial(load_splits, load, name, max_nodes))
@@ -132,11 +124,11 @@ def benchmark(
                         device,
                         seed,
                         timing=True,
-                        **kwargs,
+                        num_estimators=num_estimators,
                     )
                 except torch.OutOfMemoryError:
                     logger.warning(f"{suite} {name}: out of GPU memory, skipped")
-                    torch.cuda.empty_cache()
+            torch.cuda.empty_cache()
             num_splits += len(data)
         records = distributed.gather(records)
         if records and distributed.is_main():

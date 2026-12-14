@@ -499,7 +499,7 @@ def neighbor_means(
 def label_propagation_probs(
     y_train: torch.Tensor, edge_index: torch.Tensor, num_nodes: int
 ) -> torch.Tensor:
-    """Class probabilities of the test nodes from the train labels spread over the edges (Zhou et al., 2004).
+    """Class probabilities of the test nodes from the train labels spread over the edges.
 
     The train nodes come first. Test nodes that no label reaches get the class shares of the
     train nodes.

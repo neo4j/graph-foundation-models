@@ -1,6 +1,6 @@
-"""Node regression benchmarks from BGNN and Jia & Benson (KDD 2020).
+"""Node regression benchmarks from the BGNN and the Jia-Benson released datasets.
 
-The loaders cache the authors' public source files under data/. Jia & Benson's
+The loaders cache the public source files under data/. The Jia-Benson
 node order follows read_network.jl, and their 60/20/20 splits are drawn with numpy
 (see split_masks).
 """
@@ -48,7 +48,7 @@ def _cached_file(path: Path, url: str) -> Path:
 
 
 def _source(name: str) -> Path:
-    """Return one raw file from Jia & Benson's released datasets."""
+    """Return one raw file from the Jia-Benson released datasets."""
     return _cached_file(
         DATA_DIR / "gnn-residual-correlation" / "datasets" / name,
         f"{JIA_BENSON_URL}/{name}",
@@ -209,7 +209,7 @@ def _twitch() -> Data:
 def split_masks(num_nodes: int) -> np.ndarray:
     """The 60/20/20 masks of NUM_SPLITS seeds, (NUM_SPLITS, num_nodes) with 0 for a train node, 1 for a validation node and 2 for a test node.
 
-    The masks follow rand_split of Jia & Benson: a random permutation, whose first
+    The masks follow rand_split of the Jia-Benson code: a random permutation, whose first
     ceil(0.6 num_nodes) nodes are train nodes, the first half of the rest validation nodes
     and the second half test nodes. Their Julia draws cannot be reproduced here, so each
     mask is a fresh draw of numpy.random.default_rng with its index as the seed.
