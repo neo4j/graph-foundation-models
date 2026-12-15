@@ -11,9 +11,11 @@ from functools import partial
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.metrics import roc_auc_score
+from torch_geometric.nn import SAGEConv
 
 from evaluation import graphs, regression
 from evaluation.benchmark import load_splits
@@ -22,9 +24,11 @@ from evaluation.metrics import (
     BASELINES,
     REGRESSION_BASELINES,
     baseline_metrics,
+    classification_metrics,
     format_metrics,
     log_evaluation,
     model_metrics,
+    regression_metrics,
     standardize_targets,
 )
 from neogfm.ensemble import embed, predict
@@ -75,7 +79,6 @@ SUITES = {
         False,
     ),
 }
-MODES = ("features", "kfold")
 PAIR_COMPARISON = ("graph_fm", "embed link mlp", "embed link hgbt")
 COSINE_COMPARISON = (
     "embed cosine",
@@ -83,9 +86,11 @@ COSINE_COMPARISON = (
     "embed diag_pos cosine",
 )
 LINK_MODELS = PAIR_COMPARISON + COSINE_COMPARISON
+NODE_MODELS = ("graph_fm", "graphsage", "embed features", "embed kfold")
 TOP_K = 20
 
 logger = logging.getLogger(__name__)
+
 
 def _rows(edge_index: torch.Tensor, rows: torch.Tensor, num_nodes: int) -> torch.Tensor:
     """The dense boolean rows `rows` (num_rows, num_nodes) of the adjacency matrix of `edge_index`."""
@@ -96,8 +101,9 @@ def _rows(edge_index: torch.Tensor, rows: torch.Tensor, num_nodes: int) -> torch
     )
     return adjacency.index_select(0, rows).to_dense() > 0
 
+
 def ranking_metrics(
-        top: torch.Tensor, targets: torch.Tensor
+    top: torch.Tensor, targets: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Recall@K and NDCG@K (num_sources,) of the ranked candidates `top` (num_sources, K) given the boolean test `targets` (num_sources, num_nodes).
 
@@ -109,6 +115,7 @@ def ranking_metrics(
     gains = 1 / torch.log2(torch.arange(top.shape[1], device=top.device) + 2)
     ideal = gains.cumsum(dim=0)[num_targets.clamp(max=top.shape[1]) - 1]
     return hits.sum(dim=1) / num_targets, (hits * gains).sum(dim=1) / ideal
+
 
 def fit_positive_diagonal(
     embeddings: torch.Tensor,
@@ -319,26 +326,105 @@ def evaluate_links(
     return records
 
 
-@torch.no_grad()
-def evaluate(
+class GraphSAGE(nn.Module):
+    """Two GraphSAGE layers with a linear head, for supervised node classification."""
+
+    def __init__(
+        self, num_features: int, num_outputs: int, hidden_dim: int, dropout: float
+    ):
+        super().__init__()
+        self.dropout = dropout
+        self.conv1 = SAGEConv(num_features, hidden_dim)
+        self.conv2 = SAGEConv(hidden_dim, hidden_dim)
+        self.head = nn.Linear(hidden_dim, num_outputs)
+
+    def forward(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+        """Return the logits (num_nodes, num_outputs) of all nodes."""
+        hidden = self.conv1(x, edge_index).relu()
+        hidden = F.dropout(hidden, self.dropout, self.training)
+        return self.head(self.conv2(hidden, edge_index))
+
+
+def train_graphsage(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    edge_index: torch.Tensor,
+    num_train: int,
+    num_test: int,
+    seed: int,
+    *,
+    hidden_dim: int = 256,
+    dropout: float = 0.5,
+    lr: float = 0.01,
+    weight_decay: float = 5e-4,
+    max_epochs: int = 200,
+) -> dict[str, float]:
+    """Train a supervised GraphSAGE on the train nodes and return its test metrics at the best validation epoch.
+
+    Classification minimizes cross-entropy and picks the epoch by validation
+    accuracy; regression minimizes MSE and picks the epoch by validation RMSE. The
+    validation nodes after the test nodes pick the epoch. The model sees the
+    features, the edges and the train labels, like the other models of the
+    comparison. Missing feature values are 0, as for the HGBT baseline.
+    """
+    num_scored = num_train + num_test
+    is_regression = y.is_floating_point()
+    num_outputs = 1 if is_regression else int(y.max()) + 1
+    x = x.nan_to_num()
+    torch.manual_seed(seed)
+    model = GraphSAGE(x.shape[1], num_outputs, hidden_dim, dropout)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    best_score = math.inf if is_regression else -1.0
+    best_output = None
+    for _ in range(max_epochs):
+        model.train()
+        logits = model(x, edge_index)[:num_train]
+        if is_regression:
+            loss = F.mse_loss(logits.squeeze(dim=1), y[:num_train].float())
+        else:
+            loss = F.cross_entropy(logits, y[:num_train])
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        model.eval()
+        with torch.no_grad():
+            logits = model(x, edge_index)
+            if is_regression:
+                score = (logits[num_scored:, 0] - y[num_scored:]).pow(2).mean().sqrt()
+                improved = score < best_score
+                output = logits[num_train:num_scored, 0]
+            else:
+                score = (
+                    (logits[num_scored:].argmax(dim=1) == y[num_scored:]).float().mean()
+                )
+                improved = score > best_score
+                output = logits[num_train:num_scored].softmax(dim=1)
+            if improved:
+                best_score = score.item()
+                best_output = output
+    if is_regression:
+        return regression_metrics(best_output, y[num_train:num_scored])
+    return classification_metrics(best_output, y[:num_train], y[num_train:num_scored])
+
+
+def evaluate_nodes(
     model: GraphFM,
     graph_list: list[Graph],
     device: torch.device,
     seed: int | None = 0,
     *,
-    mode: str = "features",
     folds: int = 5,
+    num_estimators: int = 1,
     raw_targets: bool = False,
-) -> list[dict[str, object]]:
-    """Extract node embeddings for each node graph and score HGBT on them.
+) -> dict[str, list[dict[str, object]]]:
+    """Evaluate the node models on each node graph: full GraphFM and supervised GraphSAGE, and HGBT on the embeddings.
 
-    Mode "features" embeds without targets; mode "kfold" passes train targets with
-    hold-out `folds`. Feature IDs use `seed`, or the graph index when `seed` is None.
-    For raw regression targets, standardizes with the train targets and also records
-    RMSE in original units.
+    The embeddings come without targets and with hold-out `folds` targets. Feature IDs
+    use `seed`, or the graph index when `seed` is None. For raw regression targets,
+    standardizes with the train targets and also records RMSE in original units.
     """
     model.eval()
-    records = []
+    records: dict[str, list[dict[str, object]]] = defaultdict(list)
     for index, graph in enumerate(graph_list):
         group, x, y, edge_index, _, num_train, num_test = graph
         graph_seed = index if seed is None else seed
@@ -346,42 +432,107 @@ def evaluate(
         if raw_targets:
             target_std = y[:num_train].std().item()
             y = standardize_targets(y, num_train)
-        y_train = y[:num_train] if mode == "kfold" else None
-        num_folds = folds if mode == "kfold" else 1
+
         start = time.perf_counter()
         try:
-            embeddings = embed(
-                model,
-                x,
-                edge_index,
-                device,
-                y_train=y_train,
-                folds=num_folds,
-                seed=graph_seed,
-            )
+            with torch.no_grad():
+                logits = predict(
+                    model,
+                    x,
+                    y[:num_train],
+                    edge_index,
+                    None,
+                    num_test,
+                    device,
+                    num_estimators,
+                    graph_seed,
+                )
         except torch.OutOfMemoryError:
             logger.warning(f"{group}: out of GPU memory, skipped")
             torch.cuda.empty_cache()
-            continue
-        embed_seconds = time.perf_counter() - start
+            logits = None
+        if logits is not None:
+            gfm_metrics = model_metrics(
+                logits, y[: num_train + num_test], num_train, model.bins
+            )
+            if raw_targets:
+                gfm_metrics["rmse_raw"] = gfm_metrics["rmse"] * target_std
+            records["graph_fm"].append(
+                graph_record(graph, gfm_metrics)
+                | {
+                    "split": index,
+                    "seed": graph_seed,
+                    "num_estimators": num_estimators,
+                    "timing": {"predict": time.perf_counter() - start},
+                }
+            )
+            logger.info(
+                f"  {group} split {index} seed {graph_seed} (graph_fm): "
+                f"{format_metrics(gfm_metrics)}"
+            )
         start = time.perf_counter()
-        metrics = node_metrics(embeddings, y, num_train, num_test)
-        if raw_targets:
-            metrics["rmse_raw"] = metrics["rmse"] * target_std
-        downstream_seconds = time.perf_counter() - start
-        record = graph_record(graph, metrics) | {
-            "split": index,
-            "seed": graph_seed,
-            "mode": mode,
-            "folds": num_folds,
-            "timing": {"embed": embed_seconds, "downstream": downstream_seconds},
-        }
-        logger.info(
-            f"  {group} split {index} seed {graph_seed} ({mode}): "
-            f"embed {embed_seconds:.2f}s, downstream {downstream_seconds:.2f}s, "
-            f"{format_metrics(metrics)}"
+        sage_metrics = train_graphsage(
+            x, y, edge_index, num_train, num_test, graph_seed
         )
-        records.append(record)
+        if raw_targets:
+            sage_metrics["rmse_raw"] = sage_metrics["rmse"] * target_std
+        records["graphsage"].append(
+            graph_record(graph, sage_metrics)
+            | {
+                "split": index,
+                "seed": graph_seed,
+                "timing": {"train": time.perf_counter() - start},
+            }
+        )
+        logger.info(
+            f"  {group} split {index} seed {graph_seed} (graphsage): "
+            f"{format_metrics(sage_metrics)}"
+        )
+
+        for model_name, y_train, num_folds in (
+            ("embed features", None, 1),
+            ("embed kfold", y[:num_train], folds),
+        ):
+            start = time.perf_counter()
+            try:
+                with torch.no_grad():
+                    embeddings = embed(
+                        model,
+                        x,
+                        edge_index,
+                        device,
+                        y_train=y_train,
+                        folds=num_folds,
+                        seed=graph_seed,
+                    )
+            except torch.OutOfMemoryError:
+                logger.warning(f"{group}: out of GPU memory, skipped")
+                torch.cuda.empty_cache()
+                continue
+            embed_seconds = time.perf_counter() - start
+            start = time.perf_counter()
+            metrics = node_metrics(embeddings, y, num_train, num_test)
+            if raw_targets:
+                metrics["rmse_raw"] = metrics["rmse"] * target_std
+            downstream_seconds = time.perf_counter() - start
+            records[model_name].append(
+                graph_record(graph, metrics)
+                | {
+                    "split": index,
+                    "seed": graph_seed,
+                    "mode": model_name.removeprefix("embed "),
+                    "folds": num_folds,
+                    "timing": {
+                        "embed": embed_seconds,
+                        "downstream": downstream_seconds,
+                    },
+                }
+            )
+            logger.info(
+                f"  {group} split {index} seed {graph_seed} ({model_name}): "
+                f"embed {embed_seconds:.2f}s, downstream {downstream_seconds:.2f}s, "
+                f"{format_metrics(metrics)}"
+            )
     return records
 
 
@@ -392,54 +543,25 @@ def benchmark(
     step: int = 0,
     suites: Sequence[str] = tuple(SUITES),
     datasets: Sequence[str] | None = None,
-    modes: Sequence[str] = MODES,
     folds: int = 5,
     num_estimators: int = 8,
     max_nodes: int | None = None,
     seeds: Sequence[int | None] = (0,),
 ) -> None:
-    """Evaluate downstream models on GraphFM embeddings across `suites` and append records to `records_path`.
+    """Evaluate the embedding comparisons across `suites` and append records to `records_path`.
 
-    Node suites evaluate HGBT on each mode in `modes`. The `links` suite evaluates
-    PAIR_COMPARISON and COSINE_COMPARISON. Records are appended in the benchmark jsonl
-    format.
+    Node suites evaluate full GraphFM and supervised GraphSAGE on classification, and
+    HGBT on the embeddings without and with hold-out `folds` targets. The `links` suite
+    evaluates PAIR_COMPARISON and COSINE_COMPARISON. Records are appended in the
+    benchmark jsonl format.
     """
     for suite in suites:
         all_names, load, raw_targets = SUITES[suite]
         names = [n for n in (datasets or all_names) if n in all_names]
-        if suite == "links":
-            records_by_model: dict[str, list[dict[str, object]]] = {
-                m: [] for m in LINK_MODELS
-            }
-            num_splits = 0
-            for name in names:
-                start = time.perf_counter()
-                data = distributed.main_first(
-                    partial(load_splits, load, name, max_nodes)
-                )
-                logger.info(
-                    f"{suite} {name}: {len(data)} splits, loaded in "
-                    f"{time.perf_counter() - start:.1f} s"
-                )
-                sharded = distributed.shard(data, num_splits)
-                for seed in seeds:
-                    link_records = evaluate_links(
-                        model,
-                        sharded,
-                        device,
-                        seed,
-                        num_estimators=num_estimators,
-                    )
-                    for model_name, recs in link_records.items():
-                        records_by_model[model_name] += recs
-                num_splits += len(data)
-            for model_name in LINK_MODELS:
-                gathered = distributed.gather(records_by_model[model_name])
-                if gathered and distributed.is_main():
-                    log_evaluation(suite, model_name, step, gathered, records_path)
-            continue
-
-        records_by_mode = {mode: [] for mode in modes}
+        model_names = LINK_MODELS if suite == "links" else NODE_MODELS
+        records_by_model: dict[str, list[dict[str, object]]] = {
+            m: [] for m in model_names
+        }
         num_splits = 0
         for name in names:
             start = time.perf_counter()
@@ -449,22 +571,33 @@ def benchmark(
                 f"{time.perf_counter() - start:.1f} s"
             )
             sharded = distributed.shard(data, num_splits)
-            for mode in modes:
-                for seed in seeds:
-                    records_by_mode[mode] += evaluate(
+            for seed in seeds:
+                graph_records = (
+                    evaluate_links(
                         model,
                         sharded,
                         device,
                         seed,
-                        mode=mode,
+                        num_estimators=num_estimators,
+                    )
+                    if suite == "links"
+                    else evaluate_nodes(
+                        model,
+                        sharded,
+                        device,
+                        seed,
                         folds=folds,
+                        num_estimators=num_estimators,
                         raw_targets=raw_targets,
                     )
+                )
+                for model_name, recs in graph_records.items():
+                    records_by_model[model_name] += recs
             num_splits += len(data)
-        for mode, mode_records in records_by_mode.items():
-            gathered = distributed.gather(mode_records)
+        for model_name in model_names:
+            gathered = distributed.gather(records_by_model[model_name])
             if gathered and distributed.is_main():
-                log_evaluation(suite, f"embed {mode}", step, gathered, records_path)
+                log_evaluation(suite, model_name, step, gathered, records_path)
 
 
 if __name__ == "__main__":
@@ -492,23 +625,16 @@ if __name__ == "__main__":
         help="Dataset names, each taken by the suite it belongs to. Default: all of each suite.",
     )
     parser.add_argument(
-        "--modes",
-        nargs="+",
-        default=list(MODES),
-        choices=list(MODES),
-        help="Embedding modes to evaluate on node suites. Default: features kfold.",
-    )
-    parser.add_argument(
         "--folds",
         type=int,
         default=5,
-        help="Hold-out folds for kfold mode. Default: 5.",
+        help="Hold-out folds for kfold embeddings on node suites. Default: 5.",
     )
     parser.add_argument(
         "--num-estimators",
         type=int,
         default=8,
-        help="Estimators for full GraphFM on links. Default: 8.",
+        help="Estimators for full GraphFM. Default: 8.",
     )
     parser.add_argument(
         "--max-nodes",
@@ -566,7 +692,6 @@ if __name__ == "__main__":
         step=args.step,
         suites=args.suites,
         datasets=args.datasets,
-        modes=args.modes,
         folds=args.folds,
         num_estimators=args.num_estimators,
         max_nodes=args.max_nodes,
