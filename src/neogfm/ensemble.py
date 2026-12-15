@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 
+from neogfm.graph_fm import GraphFM
 from neogfm.transforms import (
     MAX_FEATURES,
     active_columns,
@@ -138,3 +139,99 @@ def predict(
         running_sum = logits_m if running_sum is None else running_sum + logits_m
 
     return running_sum if codes is not None else running_sum / num_estimators
+
+
+@torch.no_grad()
+def embed(
+    model: GraphFM,
+    x: torch.Tensor,
+    edge_index: torch.Tensor,
+    device: torch.device,
+    y_train: torch.Tensor | None = None,
+    folds: int = 1,
+    seed: int = 0,
+) -> torch.Tensor:
+    """Embed all nodes of one graph without the InContextLearner.
+
+    Features with more than MAX_FEATURES columns are reduced to their standardized
+    PCA_DIMS principal components, fit on the train nodes, or on all nodes when no
+    targets are given.
+
+    With `y_train` None or empty, or with `folds == 1`, runs one forward pass with
+    feature IDs drawn from `seed`. Train nodes keep their target embeddings when
+    `y_train` is given.
+
+    With `y_train` given and `folds > 1`, splits the train nodes into `folds`
+    hold-out folds drawn from `seed`. Each fold labels all train nodes except the
+    held-out chunk and runs with the same feature IDs drawn from `seed`. Each train
+    node gets its embedding from the fold where it was held out, and each remaining
+    node gets the mean of its embeddings across all folds.
+
+    When integer `y_train` has more classes than the model has class embeddings,
+    encodes the classes with a codebook of `min_columns` columns and averages the
+    embeddings across the columns.
+
+    Returns a float32 tensor on CPU of shape `(num_nodes, embed_dim)`.
+    """
+    if y_train is not None and len(y_train) == 0:
+        y_train = None
+    num_nodes = len(x)
+    num_fit = num_nodes if y_train is None else len(y_train)
+    x_in = x.cpu()
+    if x_in.shape[1] > MAX_FEATURES:
+        x_in = standardize_f64(pca_features(x_in, num_fit), num_fit).float()
+    edge_dev = edge_index.to(device)
+
+    if y_train is not None and not y_train.is_floating_point():
+        n_classes = int(y_train.max()) + 1
+        alphabet = model.in_context_learner.max_classes
+        if n_classes > alphabet:
+            codes = codebook(
+                n_classes, min_columns(n_classes, alphabet), alphabet, seed
+            )
+            y_cpu = y_train.cpu()
+            return torch.stack(
+                [
+                    embed(model, x_in, edge_dev, device, codes[y_cpu, c], folds, seed)
+                    for c in range(codes.shape[1])
+                ]
+            ).mean(0)
+
+    x_dev = x_in.to(device)
+
+    if y_train is None or folds == 1:
+        targets = None if y_train is None else y_train[None].to(device)
+        with fork_rng():
+            torch.manual_seed(seed)
+            embeddings = model.embed_nodes(x_dev[None], edge_dev, targets)[0]
+        return embeddings.float().cpu()
+
+    num_train = len(y_train)
+    if folds > num_train:
+        raise ValueError(f"{folds} folds, more than {num_train} train nodes")
+
+    generator = torch.Generator().manual_seed(seed)
+    chunks = torch.tensor_split(torch.randperm(num_train, generator=generator), folds)
+    test_nodes = torch.arange(num_train, num_nodes)
+    y_train_dev = y_train.to(device)
+    embeddings = torch.zeros(num_nodes, model.node_encoder.cls_tokens.numel())
+
+    for m, held_out in enumerate(chunks):
+        labeled = torch.cat([c for i, c in enumerate(chunks) if i != m])
+        num_labeled = len(labeled)
+        perm_dev = torch.cat([labeled, held_out, test_nodes]).to(device)
+        inv_perm = torch.empty_like(perm_dev)
+        inv_perm[perm_dev] = torch.arange(num_nodes, device=device)
+        with fork_rng():
+            torch.manual_seed(seed)
+            fold_emb = model.embed_nodes(
+                x_dev[perm_dev][None],
+                inv_perm[edge_dev],
+                y_train_dev[perm_dev[:num_labeled]][None],
+            )[0]
+        fold_emb = fold_emb.float().cpu()
+        embeddings[held_out] = fold_emb[num_labeled:num_train]
+        embeddings[num_train:] += fold_emb[num_train:]
+
+    embeddings[num_train:] /= folds
+    return embeddings
