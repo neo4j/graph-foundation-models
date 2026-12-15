@@ -42,7 +42,7 @@ from evaluation.metrics import (
     model_metrics,
     standardize_targets,
 )
-from neo4j_gfm.graph_fm import GraphFM, RegressionBins
+from neogfm.graph_fm import GraphFM, RegressionBins
 from priors.generate_graph import (
     generate_step_graph,
     sample_batch_settings,

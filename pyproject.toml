@@ -1,5 +1,5 @@
 [project]
-name = "neo4j-gfm"
+name = "neogfm"
 version = "0.1.0"
 description = "Neo4j Graph foundation model"
 readme = "README.md"

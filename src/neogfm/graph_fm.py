@@ -509,7 +509,7 @@ class PairEncoder(nn.Module):
 class GraphFM(
     nn.Module,
     PyTorchModelHubMixin,
-    library_name="neo4j-gfm",
+    library_name="neogfm",
     repo_url="https://github.com/brs96/neo4j-graph-foundation-models",
     pipeline_tag="graph-ml",
     license="apache-2.0",

@@ -7,7 +7,7 @@ from functools import partial
 import torch
 import torch.nn as nn
 
-from neo4j_gfm.graph_fm import FeatureBlock, GraphFM, NeighborAttentionBlock, NodeBlock
+from neogfm.graph_fm import FeatureBlock, GraphFM, NeighborAttentionBlock, NodeBlock
 
 
 ENCODER_GROUPS = {

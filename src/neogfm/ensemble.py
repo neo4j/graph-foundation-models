@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 
-from neo4j_gfm.transforms import (
+from neogfm.transforms import (
     MAX_FEATURES,
     active_columns,
     apply_flip_sign,

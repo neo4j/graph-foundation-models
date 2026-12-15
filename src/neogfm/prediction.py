@@ -1,8 +1,8 @@
 import torch
 
-from neo4j_gfm.ensemble import predict
-from neo4j_gfm.graph_fm import GraphFM
-from neo4j_gfm.transforms import load_features
+from neogfm.ensemble import predict
+from neogfm.graph_fm import GraphFM
+from neogfm.transforms import load_features
 
 
 @torch.no_grad()

@@ -20,7 +20,7 @@ from sklearn.metrics import average_precision_score, r2_score, roc_auc_score
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 
-from neo4j_gfm.graph_fm import RegressionBins
+from neogfm.graph_fm import RegressionBins
 
 
 BASELINES = {

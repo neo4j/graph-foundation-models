@@ -52,8 +52,8 @@ from evaluation.metrics import (
     classification_metrics,
     format_metrics,
 )
-from neo4j_gfm.ensemble import predict
-from neo4j_gfm.transforms import load_features
+from neogfm.ensemble import predict
+from neogfm.transforms import load_features
 
 
 logger = logging.getLogger(__name__)
@@ -505,7 +505,7 @@ def evaluate(
 
     The logits of all pairs after the context are the mean over the ensemble of
     `num_estimators` with the feature IDs drawn with `seed`, or with the index of the
-    graph for None (see neo4j_gfm.ensemble.predict). The score of a candidate pair is
+    graph for None (see neogfm.ensemble.predict). The score of a candidate pair is
     its log-odds of an edge. With `timing`, the record has the seconds of the prediction
     and of the metrics and the peak GPU memory in GiB, all logged.
     """

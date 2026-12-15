@@ -36,8 +36,8 @@ from evaluation.metrics import (
     task_baselines,
 )
 from evaluation.timing import TOTAL, ForwardTimer
-from neo4j_gfm.ensemble import fork_rng, predict
-from neo4j_gfm.transforms import load_features
+from neogfm.ensemble import fork_rng, predict
+from neogfm.transforms import load_features
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
@@ -561,7 +561,7 @@ def evaluate(
     The feature IDs of each graph are drawn with `seed`, so the results of different steps
     can be compared, or with the index of the graph when `seed` is None, so that the splits
     of a dataset are runs with different seeds. The logits are the mean over the ensemble
-    of `num_estimators` (see neo4j_gfm.ensemble.predict), one forward pass for 1, or the
+    of `num_estimators` (see neogfm.ensemble.predict), one forward pass for 1, or the
     decoded output code for more classes than the model has class embeddings. For raw
     regression targets, standardize with the context labels and also report RMSE in
     original units. With `timing`, the record also has the seconds of the prediction, of
