@@ -123,6 +123,18 @@ def pca_features(x: torch.Tensor, num_fit: int) -> torch.Tensor:
     return torch.from_numpy(pca.transform(x.numpy())).float()
 
 
+def reduce_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
+    """The node features `x` (num_nodes, num_features) reduced to PCA_DIMS principal components fit on the first `num_train` nodes when there are more than MAX_FEATURES, twice as many as the prior has at most."""
+    return x if x.shape[1] <= MAX_FEATURES else pca_features(x, num_train)
+
+
+def load_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
+    """The node features `x` (num_nodes, num_features) for inference: reduced (reduce_features) and standardized over the first `num_train` nodes, except that more than MAX_FEATURES and at most MAX_RAW_FEATURES features are passed as loaded, for ensemble.predict to reduce and standardize per member."""
+    if MAX_FEATURES < x.shape[1] <= MAX_RAW_FEATURES:
+        return x
+    return standardize_f64(reduce_features(x, num_train), num_train).float()
+
+
 CODEBOOK_DRAWS = 50
 
 

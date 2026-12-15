@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 
-from inference.transforms import (
+from neo4j_gfm.transforms import (
     MAX_FEATURES,
     active_columns,
     apply_flip_sign,
@@ -11,12 +11,20 @@ from inference.transforms import (
     pca_features,
     standardize_f64,
 )
-from training import distributed
 
 
 TRANSFORMS = ("identity", "yeo_johnson")
 OUTLIER_THRESHOLD = 4.0
 MIN_UNIQUE = 4
+
+
+def fork_rng():
+    """A context that restores the random state of the CPU, and of the current GPU if there is one, on exit.
+
+    torch.random.fork_rng alone would initialize and fork every GPU of the machine.
+    """
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+    return torch.random.fork_rng(devices=devices)
 
 
 @torch.no_grad()
@@ -72,7 +80,7 @@ def predict(
         x_in = representations[0]
         if len(representations) > 1:
             x_in = standardize_f64(x_in, num_fit).float()
-        with distributed.fork_rng():
+        with fork_rng():
             torch.manual_seed(seed)
             raw_logits = model(x_in.to(device), y_train.to(device), edge_dev, pairs_dev)
         raw_logits = raw_logits[:num_test].float().cpu()
@@ -113,7 +121,7 @@ def predict(
             perm = None
             y_in = -y_train_cpu if flip_y else y_train_cpu
 
-        with distributed.fork_rng():
+        with fork_rng():
             torch.manual_seed(seed + m)
             raw_logits = model(x_est.to(device), y_in.to(device), edge_dev, pairs_dev)
 

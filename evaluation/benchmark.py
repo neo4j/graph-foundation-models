@@ -12,7 +12,7 @@ import torch.nn as nn
 
 from evaluation import graphs, link_prediction, regression
 from evaluation.metrics import log_evaluation
-from model.graph_fm import GraphFM
+from neo4j_gfm.graph_fm import GraphFM
 from priors.generate_nodes import BASE_CONFIG_PATH
 from training import distributed
 
@@ -98,7 +98,7 @@ def benchmark(
     Each suite takes the `datasets` that belong to it, or all of its datasets. The splits
     of each dataset are evaluated once per seed of `seeds`, the feature-ID seed, or with
     the index of the split as the seed for None (see graphs.evaluate), with the ensemble
-    of `num_estimators` (see inference.ensemble.predict), and the records have the time
+    of `num_estimators` (see neo4j_gfm.ensemble.predict), and the records have the time
     of each prediction.
     Graphs with more nodes than `max_nodes` are skipped (see load_splits), and so is a
     dataset that runs out of GPU memory, with a warning. In a distributed run, the splits

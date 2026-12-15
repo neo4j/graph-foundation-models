@@ -34,15 +34,6 @@ def init() -> torch.device:
     return device
 
 
-def fork_rng():
-    """A context that restores the random state of the CPU, and of the current GPU if there is one, on exit.
-
-    torch.random.fork_rng alone would initialize and fork every GPU of the machine.
-    """
-    devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
-    return torch.random.fork_rng(devices=devices)
-
-
 def destroy() -> None:
     """Leave the process group, if there is one."""
     if dist.is_initialized():

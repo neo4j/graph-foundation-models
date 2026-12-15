@@ -20,8 +20,7 @@ from sklearn.metrics import average_precision_score, r2_score, roc_auc_score
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 
-from inference.transforms import standardize_f64
-from model.graph_fm import RegressionBins
+from neo4j_gfm.graph_fm import RegressionBins
 
 
 BASELINES = {
@@ -50,11 +49,6 @@ def standardize_targets(y: torch.Tensor, num_train: int) -> torch.Tensor:
         return y
     y_train = y[:num_train]
     return (y - y_train.mean()) / y_train.std()
-
-
-def standardize(x: torch.Tensor, num_train: int) -> torch.Tensor:
-    """Drop the features that are constant in the first `num_train` nodes, the train nodes, scale the other features in float64 with the mean and std of the finite train values, and clamp to [-100, 100]."""
-    return standardize_f64(x, num_train).float()
 
 
 def num_classes(y: torch.Tensor) -> int:

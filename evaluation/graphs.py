@@ -32,13 +32,12 @@ from evaluation.metrics import (
     is_task,
     model_metrics,
     num_classes,
-    standardize,
     standardize_targets,
     task_baselines,
 )
 from evaluation.timing import TOTAL, ForwardTimer
-from inference.ensemble import predict
-from inference.transforms import MAX_FEATURES, MAX_RAW_FEATURES, pca_features
+from neo4j_gfm.ensemble import fork_rng, predict
+from neo4j_gfm.transforms import load_features
 from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
 from priors.generate_nodes import NodeGenerator
 from training import distributed
@@ -363,18 +362,6 @@ def _pyg_data(name: str) -> Data:
     return data
 
 
-def reduce_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
-    """The node features `x` (num_nodes, num_features) reduced to PCA_DIMS principal components fit on the first `num_train` nodes when there are more than MAX_FEATURES, twice as many as the prior has at most."""
-    return x if x.shape[1] <= MAX_FEATURES else pca_features(x, num_train)
-
-
-def load_features(x: torch.Tensor, num_train: int) -> torch.Tensor:
-    """The node features `x` (num_nodes, num_features) for inference: reduced (reduce_features) and standardized over the first `num_train` nodes, except that more than MAX_FEATURES and at most MAX_RAW_FEATURES features are passed as loaded, for inference.ensemble.predict to reduce and standardize per member."""
-    if MAX_FEATURES < x.shape[1] <= MAX_RAW_FEATURES:
-        return x
-    return standardize(reduce_features(x, num_train), num_train)
-
-
 def load_pyg_graphs(
     names: tuple[str, ...],
     train_share: float | None = None,
@@ -409,7 +396,7 @@ def _edge_split(
     max_pairs: int | None,
 ) -> Graph:
     """The graph `data` as a link task: `holdout_share` of its edges held out as pairs with as many non-edges, a share `hard_share` of them hard, `context_share` of the pairs as context pairs, at most `max_pairs` pairs (see sample_link_pairs)."""
-    with distributed.fork_rng():
+    with fork_rng():
         torch.manual_seed(seed)
         num_undirected = int((data.edge_index[0] < data.edge_index[1]).sum())
         edge_index, pairs, y, num_train = sample_link_pairs(
@@ -574,7 +561,7 @@ def evaluate(
     The feature IDs of each graph are drawn with `seed`, so the results of different steps
     can be compared, or with the index of the graph when `seed` is None, so that the splits
     of a dataset are runs with different seeds. The logits are the mean over the ensemble
-    of `num_estimators` (see inference.ensemble.predict), one forward pass for 1, or the
+    of `num_estimators` (see neo4j_gfm.ensemble.predict), one forward pass for 1, or the
     decoded output code for more classes than the model has class embeddings. For raw
     regression targets, standardize with the context labels and also report RMSE in
     original units. With `timing`, the record also has the seconds of the prediction, of

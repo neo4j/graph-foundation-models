@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from huggingface_hub import PyTorchModelHubMixin
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.utils import softmax
 
@@ -505,7 +506,14 @@ class PairEncoder(nn.Module):
         return self.projection(torch.cat([u * v, u + v], dim=-1))
 
 
-class GraphFM(nn.Module):
+class GraphFM(
+    nn.Module,
+    PyTorchModelHubMixin,
+    library_name="neo4j-gfm",
+    repo_url="https://github.com/brs96/neo4j-graph-foundation-models",
+    pipeline_tag="graph-ml",
+    license="apache-2.0",
+):
     """Graph foundation model that predicts the targets of the test nodes, or of the test node pairs, from the train ones in context.
 
     The cells of the node features are embedded (CellEmbedding) and encoded into node
@@ -515,6 +523,8 @@ class GraphFM(nn.Module):
     InContextLearner, between its transformer blocks, and for a link task before a
     PairEncoder turns the node embeddings into pair embeddings, which the same
     InContextLearner predicts.
+    The Hub mixin adds `from_pretrained`, `save_pretrained` and `push_to_hub`, which store
+    the weights as safetensors and the arguments of `__init__` as config.json.
     """
 
     def __init__(
