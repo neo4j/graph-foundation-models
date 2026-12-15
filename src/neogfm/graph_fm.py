@@ -510,7 +510,7 @@ class GraphFM(
     nn.Module,
     PyTorchModelHubMixin,
     library_name="neogfm",
-    repo_url="https://github.com/brs96/neo4j-graph-foundation-models",
+    repo_url="https://github.com/neo4j/graph-foundation-models",
     pipeline_tag="graph-ml",
     license="apache-2.0",
 ):
