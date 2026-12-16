@@ -34,7 +34,8 @@ from neogfm import GraphFM, predict_nodes
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model = GraphFM.from_pretrained("neo4j/NeoGFM").to(device)
 
-data = HeterophilousGraphDataset("data", "Tolokers")[0]  # 11,758 nodes, 519,000 edges, 10 features
+# 11,758 nodes, 519,000 edges, 10 features
+data = HeterophilousGraphDataset("data", "Tolokers")[0]
 context = data.train_mask[:, 0].nonzero().flatten()  # 5,879 labeled nodes
 query = data.test_mask[:, 0].nonzero().flatten()  # 2,940 test nodes
 # About 27 s on CPU

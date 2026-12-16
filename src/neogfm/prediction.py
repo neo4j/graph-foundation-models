@@ -1,6 +1,6 @@
 import torch
 
-from neogfm.ensemble import predict
+from neogfm.ensemble import embed, predict
 from neogfm.graph_fm import GraphFM
 from neogfm.transforms import load_features
 
@@ -110,3 +110,24 @@ def predict_links(
         seed,
     )
     return logits.softmax(dim=1)[:, 1]
+
+
+@torch.no_grad()
+def embed_nodes(
+    model: GraphFM, x: torch.Tensor, edge_index: torch.Tensor, seed: int = 0
+) -> torch.Tensor:
+    """Embed all nodes of one graph without targets, on the device of `model`, for use in any downstream model.
+
+    Args:
+        model: the pretrained model.
+        x: node features (num_nodes, num_features), NaN for a missing value.
+        edge_index: edges (2, num_edges), used as given. Give both directions of each
+            edge.
+        seed: seed of the feature IDs.
+
+    Returns:
+        The node embeddings (num_nodes, num_cls_tokens * embed_dim), from one forward
+        pass of the node encoder and the neighbor blocks (see ensemble.embed).
+    """
+    device = next(model.parameters()).device
+    return embed(model, load_features(x.float(), len(x)), edge_index, device, seed=seed)
