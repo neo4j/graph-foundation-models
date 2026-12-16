@@ -18,7 +18,12 @@ EDGE_COLOR = "#a8a7a2"
 POSITIVE_COLOR, NEGATIVE_COLOR = "#2a78d6", "#d8352b"
 NUM_SHOWN_PAIRS = 25
 REGRESSION_COLORMAP = plt.get_cmap("Blues")
-TOPOLOGY_NAMES = {"dc_sbm": "SBM", "geometric": "geometric", "growth": "growth"}
+TOPOLOGY_NAMES = {
+    "dc_sbm": "SBM",
+    "geometric": "geometric",
+    "growth": "growth",
+    "affiliation": "affiliation",
+}
 DAG_NAMES = {"layered": "layered", "cauchy": "cauchy", "growing_network": "growing"}
 UNIT_NAMES = dict(
     zip(UNIT_TYPES, ["mlp", "tree", "prod", "lin", "quad", "gp", "disc", "em"])
@@ -26,15 +31,16 @@ UNIT_NAMES = dict(
 TASK_CONFIGS = {
     "classification": {"regression_prob": 0.0, "max_classes": len(CLASS_COLORS)},
     "regression": {"regression_prob": 1.0},
-    "links": {},
+    "links": {"regression_prob": 0.0},
 }
 SETTING_NAMES = (
-    "topology: SBM, geometric or growth, with 'DC-' for degree weights",
-    "average degree",
+    "topology: SBM, geometric, growth or affiliation, with 'DC-' for degree weights",
+    "target average degree",
     "topology parameter: block size / mixing share, with 'p' for partner blocks (SBM); "
-    "rewiring probability and dimensions (geometric); triad closure probability (growth)",
+    "rewiring probability and dimensions when sampled without covariates (geometric); "
+    "triad closure probability (growth); membership rate (affiliation)",
     "coupling: 'nod' with the share of each covariate source (x features, y target, z hidden) "
-    "for a topology from the nodes; 'top' or 'cau' with the mean neighbor weight, share of "
+    "for a topology from the nodes; 'top' or 'cau' with the number of neighbor weight groups, share of "
     "variables and max rounds for nodes that aggregate over a topology sampled first or "
     "from the causes; "
     "'ind' for independent",
@@ -63,8 +69,8 @@ CAPTIONS = {
     "links": (
         "Each pair of panels is one graph with {num_nodes} nodes from the graph prior, as a link task. Left: node "
         "feature 1 against feature 2, standardized. Right: the edges that the model sees in gray, drawn with a "
-        "force-directed layout of all edges, with {num_pairs} of the held-out edges (positive pairs) in blue and "
-        "{num_pairs} of the sampled non-edges (negative pairs) in red."
+        "force-directed layout of all edges, with up to {num_pairs} of the held-out edges (positive pairs) in blue and "
+        "up to {num_pairs} of the sampled non-edges (negative pairs) in red."
     ),
 }
 
@@ -102,10 +108,12 @@ def settings_values(
         parameter = f"{graph['block_size']:.0f}/{graph['mixing']:.2g}{'p' if graph['block_partner'] else ''}"
     elif graph_type == "geometric":
         parameter = f"{graph['rewire_prob']:.2g}"
-        if graph["coupling"] != "nodes":
+        if graph["coupling"] in (None, "topology"):
             parameter += f" {graph['num_dims']}D"
-    else:
+    elif graph_type == "growth":
         parameter = f"{graph['triad_prob']:.2g}"
+    else:
+        parameter = f"{graph['memberships']:.2g}"
     if graph["coupling"] == "nodes":
         shares = graph["covariate_shares"]
         coupling = f"nod {shares_text({name: shares[name] for name in sorted(shares)})}"
@@ -113,7 +121,7 @@ def settings_values(
         coupling = "ind"
     else:
         coupling = (
-            f"{graph['coupling'][:3]} {graph['neighbor_weight']:.2g} "
+            f"{graph['coupling'][:3]} {graph['neighbor_weight_groups']} "
             f"{graph['neighbor_share']:.2g} {graph['neighbor_steps']}"
         )
     unit_types = [

@@ -36,9 +36,7 @@ model = GraphFM.from_pretrained("neo4j/NeoGFM").to(device)
 data = Planetoid("data", "Cora")[0]
 context = data.train_mask.nonzero().flatten()
 query = data.test_mask.nonzero().flatten()
-probs = predict_nodes(
-    model, data.x, data.edge_index, data.y[context], context, query
-)
+probs = predict_nodes(model, data.x, data.edge_index, data.y[context], context, query)
 accuracy = (probs.argmax(dim=1) == data.y[query]).float().mean()
 ```
 
