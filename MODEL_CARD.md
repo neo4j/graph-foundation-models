@@ -48,11 +48,16 @@ print(f"Tolokers AUC: {roc_auc_score(data.y[query], probs[:, 1]):.3f}")
 ## Link prediction
 
 ```python
+import torch
+from sklearn.metrics import roc_auc_score
 from torch_geometric import seed_everything
 from torch_geometric.datasets import Planetoid
 from torch_geometric.transforms import RandomLinkSplit
 
-from neogfm import predict_links
+from neogfm import GraphFM, predict_links
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = GraphFM.from_pretrained("neo4j/NeoGFM").to(device)
 
 data = Planetoid("data", "Cora")[0]  # 2,708 nodes, 5,278 edges, 1,433 features
 seed_everything(0)

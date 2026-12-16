@@ -21,7 +21,6 @@ build-backend = "uv_build"
 dev = [
     "ruff==0.17.1",
     "pandas==3.0.6",
-    "matplotlib==3.11.2",
     "networkx==3.7",
 ]
 
