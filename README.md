@@ -2,6 +2,7 @@
 
 A graph foundation model for node classification, node regression, link prediction and embeddings, trained entirely on synthetic graphs. 
 
+- Paper: https://arxiv.org/abs/2612.25112
 - Model weights: https://huggingface.co/neo4j/NeoGFM
 - Parameters: 33.5M
 - Training data: Synthetically generated graphs
@@ -64,6 +65,10 @@ probs = predict_links(
 print(f"Cora link AUC: {roc_auc_score(query.edge_label, probs):.3f}")
 ```
 
+
+## Citation
+
+NeoGFM: A Prior-Fitted Graph Foundation Model for Node and Link Tasks, https://arxiv.org/abs/2612.25112
 
 ## License
 

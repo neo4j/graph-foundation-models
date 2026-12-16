@@ -10,6 +10,7 @@ tags:
 
 A graph foundation model for node classification, regression and link prediction, trained entirely on synthetic graphs. 
 
+- Paper: https://arxiv.org/abs/2612.25112
 - Code: https://github.com/neo4j/graph-foundation-models
 - Parameters: 33.5M
 - Training data: Synthetically generated graphs
@@ -77,6 +78,10 @@ print(f"Cora link AUC: {roc_auc_score(query.edge_label, probs):.3f}")
 
 The context pairs are labeled edges and non-edges. They must not be among the observed
 edges.
+
+## Citation
+
+NeoGFM: A Prior-Fitted Graph Foundation Model for Node and Link Tasks, https://arxiv.org/abs/2612.25112
 
 ## License
 
