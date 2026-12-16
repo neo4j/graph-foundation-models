@@ -20,8 +20,6 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "ruff==0.17.1",
-    "pandas==3.0.6",
-    "networkx==3.7",
 ]
 
 [tool.ruff]
