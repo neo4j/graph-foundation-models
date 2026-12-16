@@ -117,8 +117,12 @@ def apply_flip_sign(x: torch.Tensor, active_cols: list[int], seed: int) -> torch
 
 
 def pca_features(x: torch.Tensor, num_fit: int) -> torch.Tensor:
-    """The PCA_DIMS principal components of the features `x` (num_rows, num_features), with the randomized PCA fit on the first `num_fit` rows so that no statistic of the other rows enters the features."""
-    pca = PCA(PCA_DIMS, svd_solver="randomized", random_state=0)
+    """The PCA_DIMS principal components of the features `x` (num_rows, num_features), with the randomized PCA fit on the first `num_fit` rows so that no statistic of the other rows enters the features.
+
+    If the extreme low context case, with fewer than PCA_DIMS fit rows, keep the `num_fit - 1` components that the centered fit rows can span.
+    """
+    num_components = PCA_DIMS if num_fit >= PCA_DIMS else num_fit - 1
+    pca = PCA(num_components, svd_solver="randomized", random_state=0)
     pca.fit(x[:num_fit].numpy())
     return torch.from_numpy(pca.transform(x.numpy())).float()
 
