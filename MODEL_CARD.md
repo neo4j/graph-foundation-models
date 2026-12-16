@@ -8,10 +8,10 @@ tags:
 
 # NeoGFM
 
-A graph foundation model for node classification, regression and link prediction, trained entirely on synthetic graphs. 
+A graph foundation model for node classification, node regression, link prediction and embedding generation, trained entirely on synthetic graphs. 
 
-- Paper: https://arxiv.org/abs/2612.25112
 - Code: https://github.com/neo4j/graph-foundation-models
+- Paper: https://arxiv.org/abs/2612.25112
 - Parameters: 33.5M
 - Training data: Synthetically generated graphs
 
@@ -44,9 +44,6 @@ probs = predict_nodes(model, data.x, data.edge_index, data.y[context], context, 
 print(f"Tolokers AUC: {roc_auc_score(data.y[query], probs[:, 1]):.3f}")
 ```
 
-For classes, `predict_nodes` returns the probabilities of the classes of the train
-targets in sorted order. For float targets, it returns regression predictions in the
-units of the train targets.
 
 ## Link prediction
 
@@ -76,12 +73,6 @@ probs = predict_links(
 print(f"Cora link AUC: {roc_auc_score(query.edge_label, probs):.3f}")
 ```
 
-The context pairs are labeled edges and non-edges. They must not be among the observed
-edges.
-
-## Citation
-
-NeoGFM: A Prior-Fitted Graph Foundation Model for Node and Link Tasks, https://arxiv.org/abs/2612.25112
 
 ## License
 
