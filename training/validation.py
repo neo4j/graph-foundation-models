@@ -1,7 +1,6 @@
 import logging
 import os
 import random
-import time
 import warnings
 from collections import defaultdict
 from functools import partial
@@ -14,33 +13,28 @@ from sklearn.exceptions import ConvergenceWarning
 from torch.utils.data import DataLoader, Dataset, Subset
 from torch_geometric.data import Data
 from torch_geometric.datasets import (
-    Actor,
     Amazon,
-    Coauthor,
     GraphLandDataset,
     HeterophilousGraphDataset,
     Planetoid,
-    WikiCS,
 )
 from torch_geometric.nn.models import LabelPropagation
 from torch_geometric.utils import scatter, to_undirected
 
-from evaluation.metrics import (
+from neogfm.ensemble import fork_rng, predict
+from neogfm.transforms import load_features
+from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
+from priors.generate_nodes import NodeGenerator
+from training import distributed
+from training.metrics import (
     baseline_metrics,
     classification_metrics,
-    format_metrics,
     is_task,
     model_metrics,
     num_classes,
     standardize_targets,
     task_baselines,
 )
-from evaluation.timing import TOTAL, ForwardTimer
-from neogfm.ensemble import fork_rng, predict
-from neogfm.transforms import load_features
-from priors.generate_graph import generate_graph, link_pair_counts, sample_link_pairs
-from priors.generate_nodes import NodeGenerator
-from training import distributed
 
 
 logger = logging.getLogger(__name__)
@@ -50,56 +44,15 @@ GRAPHLAND_DIR = Path(__file__).parents[1] / "data" / "graphland"
 PYG_DIR = Path(__file__).parents[1] / "data" / "pyg"
 PYG_DATASETS = {
     "cora": partial(Planetoid, PYG_DIR, "Cora"),
-    "citeseer": partial(Planetoid, PYG_DIR, "CiteSeer"),
-    "pubmed": partial(Planetoid, PYG_DIR, "PubMed"),
-    "coauthor cs": partial(Coauthor, PYG_DIR, "CS"),
-    "coauthor physics": partial(Coauthor, PYG_DIR, "Physics"),
-    "actor": partial(Actor, PYG_DIR / "actor"),
     "amazon computers": partial(Amazon, PYG_DIR, "Computers"),
     "amazon photo": partial(Amazon, PYG_DIR, "Photo"),
-    "wiki-cs": partial(WikiCS, PYG_DIR / "wiki-cs", is_undirected=True),
-    "roman-empire": partial(HeterophilousGraphDataset, PYG_DIR, "Roman-empire"),
-    "amazon-ratings": partial(HeterophilousGraphDataset, PYG_DIR, "Amazon-ratings"),
     "minesweeper": partial(HeterophilousGraphDataset, PYG_DIR, "Minesweeper"),
-    "tolokers": partial(HeterophilousGraphDataset, PYG_DIR, "Tolokers"),
-    "questions": partial(HeterophilousGraphDataset, PYG_DIR, "Questions"),
 }
 VALIDATION_DATASETS = ("cora", "amazon computers")
 VALIDATION_SPLIT_DATASETS = ("minesweeper",)
-BASIC_DATASETS = (
-    "amazon-ratings",
-    "pubmed",
-    "questions",
-    "wiki-cs",
-    "minesweeper",
-    "tolokers",
-    "roman-empire",
-)
-HETEROPHILIC_DATASETS = (
-    "roman-empire",
-    "amazon-ratings",
-    "minesweeper",
-    "tolokers",
-    "questions",
-)
 VALIDATION_LINK_DATASETS = ("cora", "amazon photo")
 VALIDATION_GRAPHLAND_DATASETS = ("tolokers-2", "artnet-views")
-LINK_DATASETS = ("cora", "citeseer", "pubmed")
 NUM_RANDOM_SPLITS = 10
-GRAPHLAND_DATASETS = (
-    "tolokers-2",
-    "city-reviews",
-    "artnet-exp",
-    "hm-prices",
-    "avazu-ctr",
-    "city-roads-M",
-    "city-roads-L",
-    "twitch-views",
-    "artnet-views",
-    "hm-categories",
-    "pokec-regions",
-    "web-topics",
-)
 NUM_NEIGHBOR_HOPS = 2
 PRIOR_FEATURE_RANGES = {"few features": (2, 10), "many features": (30, 100)}
 PRIOR_TASKS = ("binary", "multiclass", "regression", "links", "hard links")
@@ -111,11 +64,6 @@ PRIOR_WORKERS = 8
 LINK_HOLDOUT_SHARE = 0.1
 LINK_CONTEXT_SHARE = 0.5
 MAX_LINK_PAIRS = 4096
-BENCHMARK_LINK_SPLIT = {
-    "holdout_share": 0.15,
-    "context_share": 1 / 3,
-    "max_pairs": None,
-}
 
 Graph = tuple[
     str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int, int
@@ -269,20 +217,16 @@ def ordered_graph(
     order: torch.Tensor,
     num_train: int,
     num_test: int,
-    *,
-    raw_targets: bool = False,
 ) -> Graph:
     """The graph `data` with its nodes in `order`: the first `num_train` are the train nodes and the next `num_test` the test nodes.
 
     The edge index follows the order. The features are prepared for inference (see
-    load_features) using the train nodes. Set raw_targets to retain the original target units.
+    load_features) using the train nodes, and regression targets are standardized with them.
     """
     new_ids = torch.empty_like(order)
     new_ids[order] = torch.arange(len(order))
     x = load_features(data.x[order], num_train)
-    y = data.y[order]
-    if not raw_targets:
-        y = standardize_targets(y, num_train)
+    y = standardize_targets(data.y[order], num_train)
     return name, x, y, new_ids[data.edge_index], None, num_train, num_test
 
 
@@ -320,11 +264,8 @@ def _mask_split(
     return ordered_graph(name, data, order, int(train_mask.sum()), int(test_mask.sum()))
 
 
-def load_graphland_graphs(
-    names: tuple[str, ...] = GRAPHLAND_DATASETS,
-    split: str = "RL",
-) -> list[Graph]:
-    """GraphLand graphs with the official masks of the requested transductive split.
+def load_graphland_graphs(names: tuple[str, ...]) -> list[Graph]:
+    """GraphLand graphs with the official masks of the RL transductive split.
 
     The validation nodes and the nodes without a label stay in the graph but are not
     scored. Numeric features are raw, with the missing values set to the most frequent value
@@ -333,17 +274,17 @@ def load_graphland_graphs(
     """
     graphs = []
     for name in names:
-        data = _graphland_data(name, split)
+        data = _graphland_data(name)
         graphs.append(_mask_split(name, data, data.train_mask, data.test_mask))
     return graphs
 
 
-def _graphland_data(name: str, split: str = "RL") -> Data:
-    """The GraphLand graph `name` with its requested split masks and raw features (see load_graphland_graphs)."""
+def _graphland_data(name: str) -> Data:
+    """The GraphLand graph `name` with its RL split masks and raw features (see load_graphland_graphs)."""
     dataset = GraphLandDataset(
         GRAPHLAND_DIR,
         name,
-        split=split,
+        split="RL",
         numerical_features_transform=None,
         fraction_features_transform=None,
         categorical_features_transform=None,
@@ -417,11 +358,7 @@ def load_link_graphs(
     context_share: float = LINK_CONTEXT_SHARE,
     max_pairs: int | None = MAX_LINK_PAIRS,
 ) -> list[Graph]:
-    """PyG or GraphLand graphs, as link tasks with `num_splits` random edge splits, with a share `hard_share` of hard negatives (see _edge_split).
-
-    The defaults are the validation split; BENCHMARK_LINK_SPLIT is the 85%/5%/10%
-    train/validation/test edge split with the validation edges as context.
-    """
+    """PyG or GraphLand graphs, as link tasks with `num_splits` random edge splits, with a share `hard_share` of hard negatives (see _edge_split)."""
     graphs = []
     for name in names:
         data = _pyg_data(name) if name in PYG_DATASETS else _graphland_data(name)
@@ -553,8 +490,6 @@ def evaluate(
     seed: int | None = 0,
     *,
     num_estimators: int = 1,
-    raw_targets: bool = False,
-    timing: bool = False,
 ) -> list[dict[str, object]]:
     """The record of the model on each graph, with the index of the graph as "split" and its "seed". A graph that runs out of GPU memory is skipped with a warning.
 
@@ -562,27 +497,14 @@ def evaluate(
     can be compared, or with the index of the graph when `seed` is None, so that the splits
     of a dataset are runs with different seeds. The logits are the mean over the ensemble
     of `num_estimators` (see neogfm.ensemble.predict), one forward pass for 1, or the
-    decoded output code for more classes than the model has class embeddings. For raw
-    regression targets, standardize with the context labels and also report RMSE in
-    original units. With `timing`, the record also has the seconds of the prediction, of
-    the forward passes by module group (see ForwardTimer) and of the metrics, and the peak
-    GPU memory in GiB, all logged. The random state of training does not change.
+    decoded output code for more classes than the model has class embeddings. The random
+    state of training does not change.
     """
     model.eval()
     records = []
-    timer = ForwardTimer(model) if timing else None
-    cuda = device.type == "cuda"
     for index, graph in enumerate(graphs):
         graph_seed = index if seed is None else seed
         group, x, y, edge_index, pairs, num_train, num_test = graph
-        if raw_targets:
-            target_std = y[:num_train].std().item()
-            y = standardize_targets(y, num_train)
-        if timing:
-            timer.reset()
-            if cuda:
-                torch.cuda.reset_peak_memory_stats(device)
-        start = time.perf_counter()
         try:
             logits = predict(
                 model,
@@ -599,32 +521,11 @@ def evaluate(
             logger.warning(f"{group}: out of GPU memory, skipped")
             torch.cuda.empty_cache()
             continue
-        if timing:
-            seconds = timer.seconds() | {"predict": time.perf_counter() - start}
-        start = time.perf_counter()
         metrics = model_metrics(
             logits, y[: num_train + num_test], num_train, model.bins
         )
-        if raw_targets:
-            metrics["rmse_raw"] = metrics["rmse"] * target_std
-        record = graph_record(graph, metrics) | {
-            "split": index,
-            "seed": graph_seed,
-            "num_estimators": num_estimators,
-        }
-        if timing:
-            seconds["metrics"] = time.perf_counter() - start
-            record["timing"] = seconds
-            if cuda:
-                record["gpu_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
-            logger.info(
-                f"  {group} split {index} seed {graph_seed}: {len(x)} nodes, "
-                f"{edge_index.shape[1]} edges, {x.shape[1]} features, "
-                f"{num_train} train, {num_test} test, {num_estimators} estimators, "
-                f"{TOTAL} {seconds[TOTAL]:.3f} s ({format_metrics(seconds)}), "
-                f"gpu {record.get('gpu_gib', 0.0):.2f} GiB, {format_metrics(metrics)}"
-            )
-        records.append(record)
-    if timing:
-        timer.remove()
+        records.append(
+            graph_record(graph, metrics)
+            | {"split": index, "seed": graph_seed, "num_estimators": num_estimators}
+        )
     return records

@@ -22,8 +22,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.utils import parameters_to_vector
 
-from evaluation.benchmark import benchmark
-from evaluation.graphs import (
+from neogfm.graph_fm import GraphFM, RegressionBins
+from priors.generate_graph import (
+    generate_step_graph,
+    sample_batch_settings,
+    sample_step_settings,
+)
+from priors.generate_nodes import NodeGenerator
+from training import distributed
+from training.metrics import (
+    format_metrics,
+    log_evaluation,
+    mean_metrics,
+    model_metrics,
+    standardize_targets,
+)
+from training.muon import Muon
+from training.validation import (
     VALIDATION_DATASETS,
     VALIDATION_GRAPHLAND_DATASETS,
     VALIDATION_LINK_DATASETS,
@@ -35,22 +50,6 @@ from evaluation.graphs import (
     load_prior_graphs,
     load_pyg_graphs,
 )
-from evaluation.metrics import (
-    format_metrics,
-    log_evaluation,
-    mean_metrics,
-    model_metrics,
-    standardize_targets,
-)
-from neogfm.graph_fm import GraphFM, RegressionBins
-from priors.generate_graph import (
-    generate_step_graph,
-    sample_batch_settings,
-    sample_step_settings,
-)
-from priors.generate_nodes import NodeGenerator
-from training import distributed
-from training.muon import Muon
 
 
 CONFIGS_DIR = Path(__file__).parents[1] / "configs"
@@ -869,11 +868,4 @@ if __name__ == "__main__":
         )
         if distributed.is_main():
             torch.save(model.state_dict(), run_dir / f"graph_fm_{name}.pt")
-        benchmark(
-            model,
-            device,
-            run_dir / "benchmark.jsonl",
-            step,
-            num_estimators=config.get("inference", {}).get("num_estimators", 1),
-        )
     distributed.destroy()
